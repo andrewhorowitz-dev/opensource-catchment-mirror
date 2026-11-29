@@ -1,0 +1,213 @@
+/**
+ * AccountCoordinator — the framework-independent core of the
+ * per-tenant-account Durable Object (spec §7).
+ *
+ * One coordinator per tenant-account. It is the two-in-one layer:
+ *  1. Coordination: all syncs for the account are serialized through a
+ *     single-writer chain, so concurrent pushes cannot race and clobber
+ *     the stored cursors.
+ *  2. Hot cache: it holds the sync cursors, the freshness signals, and
+ *     a recent window of items in front of the durable store.
+ *
+ * It also owns the revocation semantics (spec §9.4): on revocation a
+ * notice issues and the account freezes at once — nothing new is
+ * accepted and no updates are applied, EXCEPT deletions, which always
+ * continue. A revoked account can only shrink.
+ */
+
+import type {
+  AccountId,
+  CachedItem,
+  Change,
+  FeedId,
+  HealthSignals,
+  SyncCursors,
+  TenantId,
+} from './types.js';
+import { computeFreshness, type FreshnessVerdict } from './freshness.js';
+
+/** Minimal key-value storage, satisfied by Durable Object storage. */
+export interface KeyValueStorage {
+  get<T>(key: string): Promise<T | undefined>;
+  put(key: string, value: unknown): Promise<void>;
+  delete(key: string): Promise<boolean>;
+}
+
+/** In-memory KeyValueStorage, for tests and local development. */
+export class MemoryStorage implements KeyValueStorage {
+  private readonly map = new Map<string, unknown>();
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.map.get(key) as T | undefined;
+  }
+  async put(key: string, value: unknown): Promise<void> {
+    this.map.set(key, value);
+  }
+  async delete(key: string): Promise<boolean> {
+    return this.map.delete(key);
+  }
+}
+
+export interface RevocationNotice {
+  type: 'revocation_notice';
+  tenantId: TenantId;
+  accountId: AccountId;
+  /** Epoch ms at which the freeze took effect. */
+  at: number;
+  reason: 'user' | 'token-death';
+}
+
+export class FrozenAccountError extends Error {
+  constructor(kind: Change['kind']) {
+    super(`account is revoked and frozen: ${kind} changes are not accepted; deletions always continue`);
+    this.name = 'FrozenAccountError';
+  }
+}
+
+const CURSORS_KEY = 'cursors';
+const SIGNALS_KEY = 'signals';
+const REVOKED_KEY = 'revoked';
+const WINDOW_KEY = 'window';
+
+/** Cap on the hot-cache recent window held by the coordinator. */
+export const RECENT_WINDOW_LIMIT = 200;
+
+const DEFAULT_SIGNALS: HealthSignals = {
+  lastSuccessfulSyncAt: null,
+  lastFailedSyncAt: null,
+  consecutiveFailures: 0,
+  apiHealthy: true,
+  connectionState: 'unknown',
+  expectedCadenceMs: 15 * 60 * 1000,
+};
+
+export class AccountCoordinator {
+  private chain: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    readonly tenantId: TenantId,
+    readonly accountId: AccountId,
+    private readonly storage: KeyValueStorage,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /**
+   * Serialize an operation through the single-writer chain. Concurrent
+   * calls execute one at a time, in call order; a failing operation
+   * does not break the chain for later callers.
+   */
+  serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(fn, fn);
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async getCursors(): Promise<SyncCursors> {
+    return (await this.storage.get<SyncCursors>(CURSORS_KEY)) ?? {};
+  }
+
+  /**
+   * Advance a feed's cursors. Only the sync path calls this (spec
+   * §8.3); cursor movement is monotonic for numeric historyIds —
+   * a backward move is rejected unless it goes through re-baseline.
+   */
+  async advanceCursors(feed: FeedId, next: SyncCursors, opts: { rebaseline?: boolean } = {}): Promise<void> {
+    await this.serialize(() => this.advanceCursorsLocked(feed, next, opts));
+  }
+
+  /** advanceCursors without the lock — call ONLY inside serialize(). */
+  async advanceCursorsLocked(feed: FeedId, next: SyncCursors, opts: { rebaseline?: boolean } = {}): Promise<void> {
+    const current = await this.getCursors();
+    if (!opts.rebaseline && next.historyId !== undefined && current.historyId !== undefined) {
+      if (BigInt(next.historyId) < BigInt(current.historyId)) {
+        throw new Error(
+          `refusing backward historyId movement for ${feed}: ${current.historyId} -> ${next.historyId} (use the re-baseline path)`,
+        );
+      }
+    }
+    await this.storage.put(CURSORS_KEY, { ...current, ...next });
+  }
+
+  async getSignals(): Promise<HealthSignals> {
+    return (await this.storage.get<HealthSignals>(SIGNALS_KEY)) ?? { ...DEFAULT_SIGNALS };
+  }
+
+  async recordSyncSuccess(expectedCadenceMs?: number): Promise<void> {
+    const signals = await this.getSignals();
+    await this.storage.put(SIGNALS_KEY, {
+      ...signals,
+      lastSuccessfulSyncAt: this.now(),
+      consecutiveFailures: 0,
+      connectionState: 'connected' as const,
+      ...(expectedCadenceMs !== undefined ? { expectedCadenceMs } : {}),
+    });
+  }
+
+  async recordSyncFailure(opts: { apiHealthy?: boolean } = {}): Promise<void> {
+    const signals = await this.getSignals();
+    await this.storage.put(SIGNALS_KEY, {
+      ...signals,
+      lastFailedSyncAt: this.now(),
+      consecutiveFailures: signals.consecutiveFailures + 1,
+      ...(opts.apiHealthy !== undefined ? { apiHealthy: opts.apiHealthy } : {}),
+    });
+  }
+
+  async freshness(feedSignals?: Partial<HealthSignals>): Promise<FreshnessVerdict> {
+    const signals = { ...(await this.getSignals()), ...feedSignals };
+    return computeFreshness(signals, this.now());
+  }
+
+  async isRevoked(): Promise<boolean> {
+    return (await this.storage.get<boolean>(REVOKED_KEY)) ?? false;
+  }
+
+  /**
+   * Revoke the account: issue the notice and freeze immediately.
+   * The physical purge is separate, lowest-tier queued work (§9.4);
+   * this method performs only the freeze and the notice.
+   */
+  async revoke(reason: RevocationNotice['reason']): Promise<RevocationNotice> {
+    await this.storage.put(REVOKED_KEY, true);
+    const signals = await this.getSignals();
+    await this.storage.put(SIGNALS_KEY, { ...signals, connectionState: 'revoked' as const });
+    return { type: 'revocation_notice', tenantId: this.tenantId, accountId: this.accountId, at: this.now(), reason };
+  }
+
+  /**
+   * Apply a change to the hot-cache window, honoring the freeze:
+   * while revoked, creates and updates are refused and deletions are
+   * applied. Returns the window after the change.
+   */
+  async applyChange(change: Change): Promise<CachedItem[]> {
+    return this.serialize(() => this.applyChangeLocked(change));
+  }
+
+  /** applyChange without the lock — call ONLY inside serialize(). */
+  async applyChangeLocked(change: Change): Promise<CachedItem[]> {
+    if ((await this.isRevoked()) && change.kind !== 'delete') {
+      throw new FrozenAccountError(change.kind);
+    }
+    const window = await this.getWindow();
+    const idx = window.findIndex(
+      (i) => i.feed === change.item.feed && i.id === change.item.id,
+    );
+    if (change.kind === 'delete') {
+      if (idx >= 0) window.splice(idx, 1);
+    } else if (idx >= 0) {
+      window[idx] = change.item;
+    } else {
+      window.push(change.item);
+    }
+    const trimmed = window.slice(-RECENT_WINDOW_LIMIT);
+    await this.storage.put(WINDOW_KEY, trimmed);
+    return trimmed;
+  }
+
+  async getWindow(feed?: FeedId): Promise<CachedItem[]> {
+    const window = (await this.storage.get<CachedItem[]>(WINDOW_KEY)) ?? [];
+    return feed ? window.filter((i) => i.feed === feed) : window;
+  }
+}

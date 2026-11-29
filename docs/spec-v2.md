@@ -1,0 +1,334 @@
+# Sync Middleware — Spec v2 (2026-11-29)
+
+Status: DESIGN SETTLED. v2 supersedes the v1 spec of the same date. It folds in: the five roster reviewer memos (Security, Compliance, Trust & Safety, Legal, Marketing — 29 Nov 2026), the Gemini second-opinion review of the same morning, and Andrew's design rulings of Nov 29, 2026 (~10:34–11:28 EST), which govern wherever they differ from v1 or the memos. Not yet built. Build phasing is §19.
+
+Working name: "the collector" / "google collector" is internal shorthand only. The public naming rules are in §17 and §18; in particular, public and policy text does not call this subsystem "shared" (see §17).
+
+## 1. Purpose
+
+Replace the fleet's many independent Google-API polling jobs (the 08:21 mail digests, the every-15-minute comms watch, the 30-minute security watch, calendar scans, and the rest) with one ingestion layer that keeps a cache of each connected account's Google data current. Every reader consumes the cache through the read contract (§11); no reader calls Google directly. The motivating failure is the common Gmail connector rate limit being drained by the morning cluster of jobs, truncating runs (Nov 28–29, 2026).
+
+The subsystem is built for reuse from the first commit: one common codebase, imported per host and per feed (§6), multi-user in its architecture (§4), and designed so its mechanism can later be published as an open-source package (§18).
+
+## 2. Design principles
+
+- **One codebase, imported never forked.** The sync engine lives in a single source of truth. Hosts import it pinned; CI checks the pin (§18). No host carries a private variant of sync behavior.
+- **No special cases.** Rules are generic per feed, per account, per tenant. There are no named carve-outs for any person or any single reader; a mechanism that only works because of a special case is the wrong mechanism.
+- **Guarantees, not scale.** The properties this design claims are mechanical and checkable: the retention ceilings (§13), deletion/modification propagation (§9), the freshness contract (§10), and the read contract (§11). Nothing in the design or its description claims users, customers, or adoption that do not exist.
+- **Google stays the source of truth.** The cache is a mirror. Turning the layer off degrades readers; it never loses data (§21).
+
+## 3. Feeds and mechanisms
+
+Four Google feeds, plus a second ingestion class for sources that arrive through Andrew's own pipelines. Sync is **per account** for every Google feed: each connected account has its own watches, cursors, and sync state, because Google's cursors do not span accounts. Cross-account and cross-feed views are built at the read layer (§15), never by merging sync.
+
+### 3.1 Mail (Gmail)
+
+- Per account, after one-time OAuth consent, the host calls `users.watch()` scoped to the INBOX (`labelIds: [INBOX]`), so Google publishes change notifications to a Cloud Pub/Sub topic. `gmail-api-push@system.gserviceaccount.com` must hold Pub/Sub Publisher on the topic, or the watch registers successfully and nothing ever arrives. One watch per mailbox per project; re-calling replaces it.
+- A push subscription delivers to the common webhook surface (§6.3). The handler authenticates the delivery (§8.2), enqueues, and returns 200. The sync worker drains the queue and calls `users.history.list` from the account's stored historyId, fetching only new/changed messages.
+- Message fetches are batched (Batch API) or concurrency-capped (≤10). The binding quota is Gmail's per-user per-second burst limit (~250 quota units/s), not daily volume.
+- Watch registrations expire after 7 days; a daily renewal job re-calls `users.watch()` per account.
+- A stale historyId (HTTP 404) triggers a **bounded re-baseline**: `messages.list` with `newer_than:30d` reconciled against the cache (§9.3), then adoption of the newest historyId. A fallback is never a literal full-history re-sync.
+
+### 3.2 Calendar
+
+- `events.watch` push notifications go directly to the webhook (no Pub/Sub). The payload is headers-only; the initial `sync` handshake is answered 200 with no parsing. Channel TTL is at most ~30 days, so channels are renewed on schedule like Gmail watches.
+- Incremental sync uses the per-account syncToken. A stale syncToken (HTTP 410 Gone) triggers a bounded re-sync over a time window, adopting the final `nextSyncToken`.
+- Webhook endpoints require a Google-verified domain (§7).
+
+### 3.3 Tasks
+
+- Google Tasks has no push and no sync token. A single scheduled poller per account keeps the cache current using `updatedMin` **with `showDeleted=true`**; omitting `showDeleted` leaves deleted tasks as ghosts in the cache. One poller, many readers.
+
+### 3.4 Notes
+
+- Notes sync via Google Drive/Docs: `changes.list` with a startPageToken, plus Drive push notifications filtered in the Worker by file/folder/mimeType (a Drive watch fires for every file change, including autosave noise).
+- A stale startPageToken (400/410) triggers `changes.getStartPageToken` plus a targeted delta audit.
+- Google Keep is excluded: it has no usable API for personal accounts. The notes store itself is an open question (§20).
+
+### 3.5 Private-pipe feeds (no Google)
+
+Sources that already flow through Andrew's own pipelines plug into the same cache directly: Bridge texts (phone capture → receiver Worker → Firestore), Home Helper samples/logs (signed posts → hooks Worker), location (phone → location cache). These feeds are **not** part of the Google sync package (§18) and carry no Google consent or scopes. Every cached item records its ingestion class permanently; private-pipe content is default-excluded from family-facing and any future tenant-facing surfaces (§15.3).
+
+## 4. Accounts, tenants, and identity
+
+- **Multi-login.** One or more Google logins can be connected per tenant. Each login is a first-class account: its own consent, tokens, watches/pollers per feed. Every cached item carries its tenant and its account.
+- **Identity is keyed by the Google `sub` ID**, never by the email string, which kills alias/rename confusion. Starting accounts: fourpshot@gmail.com, andrewhorowitz3@gmail.com, andrew@andrewdhorowitz.com (Workspace; Andrew is admin).
+- **Multi-user architecture from the first commit.** Tenants, per-tenant consent/tokens/keys, and tenant isolation are foundational (§14.2). Andrew is tenant one, not the design center. Tenancy is *enabled* only for Andrew until the gates in §5.3 are passed.
+- **Clients hold no keys.** A client — including Andrew acting as a client — never creates, holds, or hands out any key beyond their Google OAuth consent. Access is gated by identity (§6.3): an invited Google identity, checked by `sub`. All internal keys (envelope key-encryption key, service accounts) are operator-side and invisible to clients.
+- **Connect flow rigor.** Binding an account to a tenant is an attack surface and is built like sign-in: strict OAuth `state`/nonce validation, an explicit confirmation showing which account is being bound to which tenant, a plain per-feed statement of what will be cached and for how long, a "is this account used by anyone else?" prompt (a yes warns and recommends scoping down), and an audit record of every bind and unbind.
+- **Workspace rule.** Workspace integration is per-mailbox OAuth consent only — never domain-wide delegation, never admin-granted access to other users' data (§14.4). The OAuth client must be marked Trusted in the Workspace org's API controls for the andrew@andrewdhorowitz.com account; that setting is a deployment-checklist item and an external dependency of that feed's health.
+
+## 5. Verification and compliance posture
+
+### 5.1 Where verification attaches
+
+Google verification attaches to the **OAuth client and the scopes it requests** — not to hosting shape, not to where the code runs. Importing common logic shares code; it never shares compliance status. Each host that goes public requests its own verification for its own scopes. This spec does not describe any arrangement as avoiding verification; where an obligation does not yet apply, it is **deferred, with the reason recorded** — and the reason is always that no offering to others has occurred.
+
+### 5.2 The operative mechanism today
+
+What permits the current build is the **unverified-app allowance** on project family-routines-app: its consent screen is **In Production but unverified** (standing decision, Nov 9, 2026), which carries the "unverified app" warning and a **100-user cap** on authorizations. That posture holds only while its preconditions hold, and the preconditions are design constraints, monitored rather than assumed:
+
+1. Every authorizing user is Andrew (his three accounts), and total authorizations stay far under the cap. Authorized-user count per client is a health signal (§15.2); an unknown authorizing user triggers the response in §5.4.
+2. No third party ever connects their own Google account through this client.
+3. The posture is re-examined the moment any precondition changes.
+
+Scope weight is recorded per feed, because scope — not feed — sets the verification burden: `gmail.readonly` is a **restricted** scope; `drive.readonly` (required for the notes corpus) is **restricted**; Calendar and Tasks read-only scopes are **sensitive**. All scopes are read-only and the narrowest workable per feed (§14.4).
+
+### 5.3 Gates
+
+- **First non-Andrew authorization** (any person, including family, connecting an account through this client) is a hard gate requiring a fresh compliance decision *before* it is built — including verification, and a CASA security assessment if restricted scopes are involved for external users; the controller/processor role question and the minors policy (minors are data subjects in a parent's account, never account holders) answered with counsel; and a service privacy policy published.
+- **Public offering** (Shape A, §6.1) is a separate, later decision that additionally requires: the entity decision (LLC vs sole proprietor is undecided as of this spec), a full legal document set (terms of service, service-specific privacy policy, data-processing terms, sub-processor list, liability language for safety-adjacent readers), and the Trust & Safety gate for client-facing use (connection notification emails to the connected account, one-click revoke-with-purge, and no sender-keyed alerting feature offered to tenants without a fresh Trust & Safety review).
+- **Monetization** of this layer, if it ever happens, is a counsel checkpoint, not a pricing toggle.
+
+### 5.4 Unknown-user response
+
+If monitoring (§5.2) detects an authorization by an unknown identity: revoke that authorization, purge that tenant's tokens and cached data (§13.4), and surface the event to Andrew the same day.
+
+## 6. Hosting shapes and hosts
+
+### 6.1 Two shapes, one codebase
+
+- **Shape A — standalone service:** the middleware deployed as its own Worker, serving a client API. Not offered to anyone yet; gated by §5.3.
+- **Shape B — imported instance:** the same code imported as a module into another Worker, running as a private instance inside that host. In design terms such a host has two components (its own Worker code and the middleware); operationally it is one deployed Worker, the middleware running in-process with no service hop.
+
+### 6.2 Per-host, per-feed imports
+
+Each host imports only the feed modules it uses, and carries only those feeds' scopes — least privilege falls out of the structure:
+
+| Host | Modules imported | Notes |
+|---|---|---|
+| Family Board | Calendar | Feed scoped per-calendar, default-deny (§15.3). Runs as a Shape B instance inside the Family Board Worker. |
+| Status Board | Tasks | Same import pattern as Family Board's calendar module. |
+| Bridge | Mail, Calendar, Tasks, Notes | The maximal configuration — see §6.4. |
+
+If two hosts need the same feed, both import the same module and each runs its own instance under its own consent and policy (§6.5).
+
+### 6.3 One webhook surface, invite-only
+
+There is one common webhook surface for push and change notifications across hosts. Access to it is strictly gated and **invite-only**: the gate is identity-based (invited Google identities, by `sub` — §4), not key-based. The gate is the enforcement mechanism behind "not offered yet": non-offering is a control, not an intention. Google's own deliveries are separately authenticated (§8.2) — the gate governs clients; verification governs Google.
+
+### 6.4 Bridge is a configuration, not a codebase
+
+Bridge's collector is not a special variant of the subsystem. It is the **maximal configuration** of the ordinary one: all four Google feed modules imported, all of Andrew's logins connected, retention set to the system maximum (§13.2). In addition, Bridge receives its own **private-pipe feeds** (§3.5) — texts, samples, location — which are Bridge's own ingestion, plug into the same tabs-and-health surface, and are not part of the Google package.
+
+### 6.5 Duplicated sync is accepted; common state is not
+
+Where two hosts' scopes overlap (e.g. Family Board and Bridge both syncing family calendars), each syncs its own copy under its own policy. A host never reads another host's instance — in particular, Family Board never reads Bridge's collector. Duplicated sync costs quota, which is ample at this scale; collapsing the copies would break tenant isolation and the per-host policy model (§13.1).
+
+## 7. Storage and the layer ladder
+
+- **Firestore** is the durable, queryable system of record, accessed from Workers via the REST API with service-account JWT (existing fleet practice), not the Node SDK. Every item carries tenant, account (`sub`), feed, ingestion class, source timestamps, and sync provenance. Consent screen, verified domains, Pub/Sub topic, and OAuth client all live in one project (assumed family-routines-app, §20).
+- **Durable Objects — one per tenant-account — are the two-in-one layer** in front of Firestore:
+  1. *Coordination:* a Durable Object is single-threaded, so it serializes all syncs for its account. Concurrent pushes cannot race and clobber the stored historyId or syncToken. The Object also owns the hourly reconciliation wake-up via its alarms (§10.3).
+  2. *Hot cache:* it holds the sync cursors, the freshness state (§10.1), and the recent window of items, so common reads never touch Firestore.
+- **Read ladder**, fastest to slowest: on-device cache (Bridge / Family Board local copies) → Worker memory (volatile; a bonus, never a promise) → Durable Object → Firestore → Google's APIs (the bottom layer the design exists to shield; reads never go there directly, §11).
+- **Queues are transport only.** Cloudflare Queues carry change notifications from handlers to sync workers. A queue is never a read layer and stores nothing queryable.
+- A Durable Object is not cross-account queryable; aggregation across accounts happens over Firestore at the read layer (§15.1).
+
+## 8. Ingestion mechanics
+
+### 8.1 Notify is decoupled from sync
+
+Push and webhook handlers validate, enqueue (Cloudflare Queues), and return 200 immediately; sync workers drain the queue. This prevents Worker timeouts from turning into Google retry storms. Notifications are treated as hints only: a notification never specifies *what* to fetch, only *that* a registered resource changed; truth is always pulled from Google with stored credentials.
+
+### 8.2 Ingestion is authenticated, both directions
+
+- **Pub/Sub push:** every delivery's OIDC JWT is verified — signature, issuer, audience, and the push service account's identity — before any processing.
+- **Calendar/Drive webhooks:** channel IDs are high-entropy random values treated as bearer secrets. Every notification's channel ID and resource ID are verified against the stored registration before anything is enqueued; per-channel rate limits apply; notifications for unknown channels are treated as probing and alerted on.
+- Queue messages carry only an opaque reference (registered channel/resource ID). The sync worker re-resolves it against stored registrations and derives tenant/account context itself — never from message fields. Every sync operation carries an idempotency key. Dead-letter contents contain account identifiers and are access-restricted with short retention.
+- All rejection responses are identical and minimal — no tenant/account/channel existence oracles, including by timing.
+
+### 8.3 Cursor integrity
+
+Sync cursors (historyId, syncToken, startPageToken) are security-critical state: only the sync path writes them, through the tenant-scoped data layer (§14.2). Movement is monotonic; backward movement is rejected except via the explicit re-baseline path (§9.3), and every re-baseline is logged and alerted on.
+
+### 8.4 Burst throttling
+
+Gmail's per-user per-second burst limit (~250 quota units/s) is the binding quota; daily quotas do not bind at this scale. Fetches are batched or concurrency-capped per §3.1. Watch out for forced-sync abuse: authenticated-but-forged notifications are capped by §8.2's verification and rate limits.
+
+## 9. Sync semantics
+
+### 9.1 Per-account sync
+
+Each account syncs independently, through its own Durable Object (§7). No sync state, cursor, or watch is shared between accounts or hosts.
+
+### 9.2 Deletion and modification propagate — for every class
+
+Deletions and modifications at the source are applied to the cache as first-class sync operations for **all** Google data classes — mail, calendar, tasks, notes. No feed class is exempt. Gmail deletion/label events from `history.list` are applied; Drive removals are applied; Tasks deletions arrive via `showDeleted=true` polling (§3.3). The cache must never become a shadow archive of data the user deleted at Google.
+
+### 9.3 Re-baseline reconciliation
+
+A bounded re-baseline (§3.1) reconciles in both directions: it upserts what the window contains **and** deletes cached items in the window that the source no longer returns. Items outside the window are governed by the retention ceilings (§13.2), which are the backstop that guarantees out-of-window deletions are eventually honored.
+
+### 9.4 Revocation
+
+Revocation sits on top of propagation as a **bulk delete**, with immediate effect and patient work:
+
+- On revocation (by the user, or detected via `invalid_grant` / token death), a **revocation notice** issues.
+- The account **freezes at once**: nothing new is accepted and no updates are applied — **except deletions, which always continue**. Source deletions keep propagating, and the purge proceeds. A revoked account can only shrink.
+- The purge itself (tokens destroyed, cached items deleted, watches/pollers stopped) is queued work at the lowest priority tier (§12), chunked under the anti-starvation rule. The freeze is immediate; the physical purge completes in queue order.
+- A calendar being unshared triggers the same treatment for that calendar: purge, not merely stopped sync.
+- Revocation and purge completion are visible in the Health tab (§15.2).
+
+## 10. Freshness contract
+
+### 10.1 Freshness is computed, not assumed
+
+Each feed's freshness is a **dynamic** state computed from live signals — API health, connection state, and internal error reports — never a fixed TTL. Per-account, per-feed last-successful-sync is mandatory metadata, and the Durable Object holds the current freshness verdict for its account (§7).
+
+### 10.2 Alarm-grade readers check before acting
+
+Any reader whose output drives real-world action (alerts, alarms, leave-times, pickups) checks freshness before acting. If the feed is not fresh, the reader treats the state as **unknown** — never as "all quiet." An empty result from a dead feed is the one output this system must never produce. The rule is generic: it applies to every alarm-grade reader identically, with no named carve-outs for any person or feed.
+
+### 10.3 Hourly reconciliation, jittered
+
+At least hourly, each instance wakes into Pub/Sub and verifies nothing was missed, re-syncing any gap — so a dropped push is caught within the hour. "Hourly" is jittered: each instance schedules its next refresh at **60 minutes ± a random 5 minutes**, so instances never wake in lockstep and never burst Google or Pub/Sub on the hour.
+
+## 11. Read contract
+
+Callers see one interface and no layers. Every read is served from the Durable Object cache; a caller never reads the bottom layer (Google) directly, and values found by a bottom-layer pull are never handed straight back — they land in the cache first and the caller is then served from there. A fill makes a read slower, never different in shape. Concurrent misses for one account collapse into a single pull via the Durable Object's serialization (§7).
+
+A read has exactly three outcomes:
+
+1. **An almost immediate answer** — good or bad, but strictly from the caller's own data. Never another tenant's, never synthesized.
+2. **Reasonable retry** — while a fill is in flight, the call waits and retries rather than failing early.
+3. **A timeout error** — one of two distinguishable errors, and the caller can tell which it got:
+   - **WORK IN PROGRESS** — the fill is underway; worth a retry, soon.
+   - **SOMETHING WORSE** — a genuine system-health problem; retry later.
+
+An empty or fabricated answer dressed as data is impossible by contract: silence-as-data is precisely the failure the freshness contract (§10) exists to kill.
+
+## 12. Queue priority and anti-starvation
+
+Work is processed in three priority tiers, and no others:
+
+1. **Active users** — first, always. The system serves the people already in it before it grows.
+2. **New-user backfill** — lower. A baseline sync never displaces an active user's work.
+3. **Bulk revocation purge** — last, behind even backfill (§9.4).
+
+**Anti-starvation:** if an update or delete event exceeds a threshold number of updates — the parameter `BURST_THRESHOLD`, whose value is set at build time (§20) — that batch is chunked and interleaved at the lowest effective priority so ordinary work keeps flowing between its slices. This applies to all feeds and all tenants. A side benefit: a mass change (the Nov 26, 2026 precedent — thousands of calendar instances cancelled by an external sync process) cannot slam through in one motion; the enforced slow drain is the window in which it can be flagged as anomalous.
+
+## 13. Retention and data lifecycle
+
+### 13.1 Per-host policy, as configuration
+
+Each host declares its own retention, use, and storage policy, and the declaration is **module configuration** — set when the host imports, never by forking code. A host with no declared policy does not run the module. Each host's privacy policy (§16) states its own module's data handling, in its own words, because the host actually controls its instance's storage.
+
+### 13.2 System-max ceilings
+
+The common code enforces retention ceilings. A host may configure **lower** limits, never higher. The Bridge collector (§6.4) sits at the maximum tier:
+
+| Data class | Ceiling |
+|---|---|
+| Completed tasks | Trimmed once 3 days old |
+| Calendar events | Trimmed once more than a week past |
+| Notes | Trimmed after 30 days unmodified |
+| Mail | **Open** — no ceiling set; see §20. Do not invent one. |
+
+### 13.3 Sensitivity class for minors' data
+
+Kid-related content (Kids calendar, per-kid mirrors, any event naming Andrew's daughters, comms-watch material) is a named sensitivity class in the schema: shortest retention in the cache, excluded from any tenant-facing surface, and purged when source access is revoked or the source item is deleted.
+
+### 13.4 Deletion, purge, and decommission
+
+- Deletion propagation per §9.2; revocation purge per §9.4. Purges are logged and visible in the Health tab.
+- **Decommission:** disabling or replacing the layer includes deleting the cache contents and the stored refresh tokens, verified — not merely stopping the Workers. When ingestion is off, the cache marks itself closed (a generation/epoch marker) and readers refuse it rather than reading frozen data as live.
+
+## 14. Security requirements
+
+These are build requirements, in the spec before code — not discoveries for during the build.
+
+### 14.1 Token custody
+
+Refresh tokens are the crown jewels: long-lived standing access to every connected account. They are stored under **per-tenant (ideally per-account) envelope encryption**: a data-encryption key per tenant wraps the tokens; the key-encryption key lives outside Firestore, as an operator-side secret, and never in the cache store. Tokens never appear in logs, error messages, health output, or queue payloads. Key rotation and tenant offboarding (destroy the tenant's key material, delete documents, enumerate backup/export copies) are designed procedures, tested in the pilot. A written breach-response note (who is notified, in what order, within what window) is part of the build deliverables.
+
+### 14.2 Mechanical tenant isolation
+
+Tenant isolation is mechanical, not remembered. Data is structured in per-tenant subcollections behind a **single tenant-scoped data-access layer that cannot issue an unscoped query**; no other code path touches Firestore directly. Automated cross-tenant isolation tests (a cross-tenant read attempt must return nothing) run in CI as a merge gate. Credentials are split by function: the ingestion writer and the reader path use different service accounts with least-privilege access.
+
+### 14.3 Tokens behind a narrow interface (Shape B)
+
+Inside a Shape B host, the token vault and sync engine sit behind a strict internal boundary: host code never receives a refresh token. The interface returns short-lived access tokens or performs the Google call itself. Before any import lands, the host Worker is audited to the middleware's security standard (endpoints, secrets, logging) — a host incident must not become a middleware incident. If a host's surface grows, the option to split the instance into its own Worker stays open.
+
+### 14.4 Scope discipline
+
+Scopes are enumerated per feed, read-only everywhere, narrowest workable: mail read-only (restricted), calendar read-only (sensitive), tasks read-only (sensitive), Drive limited to the notes corpus where the API allows — if `changes.list` forces `drive.readonly` (restricted), that is recorded as an accepted risk with its reason. Reader jobs and apps get no Google scopes at all; they read the cache. **Workspace domain-wide delegation is prohibited** in this design under all circumstances.
+
+### 14.5 Access paths and logging
+
+- Bridge and other apps reach the cache only through a reader API with per-device, per-tenant, read-only, revocable credentials (the fleet's It's Me owner-key pattern is the model) — never through Firestore with a service account. The Health tab sits behind the same owner authentication as the fleet's other debug faces.
+- Logging policy: identifiers and cursors may be logged (hashed where feasible); message content and credentials never. Log retention is short and log access is restricted like cache access.
+- No message bodies or event details in notification/push bodies — lock-screen-safe summaries only; full content sits behind the app's biometric gate. Family-facing displays apply the standing redaction filter to anything cache-derived, with Andrew shown what was removed. Alerts about a person quote verbatim, name the account the item came from, and link to the item in context — never a bare snippet.
+
+## 15. Consumer surfaces
+
+### 15.1 Reader jobs and unified views
+
+Server-side reader jobs (digests, comms watch, security watch, travel/time-to-leave, calendar-change watch, Experian sweep) read the cache under §11 instead of calling Google. Sync is per account (§9.1); **aggregation happens at the read layer**. A unified view across a user's accounts is a host app's stated purpose, declared in that app's policy (§16) — the user who consents to that app has consented to that aggregation, so it needs no extra gate. New purposes for cached data beyond those declared require a policy/consent review before they ship.
+
+### 15.2 Bridge console and Health
+
+- Tabs: **Mail, Calendar, Tasks, Notes** — one per feed, with a **section per login** inside each (account name and address on every section header). These sit beside Bridge's existing tabs.
+- **Health tab:** one section per app/Worker, showing up/down, last seen, and errors — never processing times (standing rule). The primary signal per feed is **age of last successful sync**, with an explicit stale state past the freshness contract's verdict; a feed is never rendered healthy on "no errors" alone. Health also carries the authorized-user count per OAuth client (§5.2) and revocation/purge status (§9.4).
+- The phone is not in the ingestion path: Google-feed data originates on Google's servers, so ingestion runs with the phone off.
+
+### 15.3 Family Board feed scoping
+
+The middleware's consumer API requires an explicit **per-calendar allowlist per consumer, default-deny**. Family Board's instance may receive only the calendars Andrew has named for it — never Primary wholesale. The **[never-share] tag is enforced inside the middleware itself**: tagged material is never emitted to any consumer other than Andrew's own private surfaces, regardless of which calendar it sits on. Private-pipe content (§3.5) is default-excluded from family-facing surfaces, and any new consumer must declare which ingestion classes it may read.
+
+## 16. Privacy deliverable
+
+Per the standing change-spec rule, policy work ships in the same pass as the code that changes data handling:
+
+- Each host's privacy policy is updated to describe **its own module's** data handling: data types cached, storage location and providers (Cloudflare, Google Cloud/Firestore), the host's configured retention (§13.1), deletion and revocation behavior (§9), and an affirmative Limited Use conformance statement for restricted-scope data.
+- The consent-screen surface (app name, homepage, policy URL, scope list) is reviewed in the same pass so what users see matches what the app actually does.
+- The standalone middleware, if ever offered, carries its own policy, written at the §5.3 offering gate.
+
+## 17. Public description and claims discipline
+
+Public copy describes this subsystem in terms of **layers (in general) and guarantees** — the mechanically true properties in §2 — in the builder's voice. "A maintained, tested subsystem" is the honest phrasing. Rules:
+
+- **Never call a host the middleware's "client"** in public copy. Family Board is not a customer; the middleware *powers* Family Board's calendar feed, or *runs inside* it.
+- **"Multi-tenant"** may appear only with **"designed to, currently in private use"** attached in the same sentence. Architecture facts are not market facts.
+- **Nothing is listed as a product, platform, or client offering** — on any surface — until it is actually offered (the §5.3 gate). Before that, the subsystem belongs in the builder's-voice tier (andrewdhorowitz.dev), not the best-of product tier (andrewdhorowitz.com).
+- **Avoid the word "shared"** for the subsystem in public and policy text: in Google's vocabulary, "shared" means data given to third parties, and it invites disclosure questions that have nothing to do with code reuse. Say **"common"** or **"reused."** (Each host holds its own copy under its own policy; the only third-party data sharing anywhere in the fleet remains the separately disclosed, opt-in cases.)
+- **Don't borrow scale from vendors.** "Runs on Cloudflare Workers and Google Pub/Sub" is a technical fact; "enterprise-grade platform" is not. Credit lines stay in the established form: built by Andrew, a person — no team, no "we," no labs.
+- **Claims ladder:** public wording may only describe the stage actually reached — design (nothing public, or a build-log note), built and running privately (present tense about Andrew's own use only), proven over time (measured reliability facts, "just me" stated plainly), offered (only after the §5.3 gate, with verification done).
+
+## 18. Open-source package
+
+Elements of the Google collector become an **open-source package**: the sync mechanism only — the per-feed sync modules, the Durable Object coordinator pattern, the read and freshness contracts, retention-ceiling enforcement. Excluded, permanently: credentials and real token material, tenant configuration, invite lists, operator deployment wiring, and all private-pipe code (§3.5).
+
+- **The package is code, not compliance.** Anyone who deploys it needs their own Google OAuth client and their own verification for restricted scopes; the README states this plainly.
+- **Hosts import it pinned; CI checks the pin.** "Imported, never forked" is enforced mechanically, not by memory.
+- **Publication is a separate decision gate**, and requires a security pass first — the package will be read by people looking for holes; its protections are architecture, not secrets, and the pass is what proves it.
+- **The package name must not imply Google endorsement.** "Google collector" is an internal working name only; the public name is cleared for trademark and Google branding before it hardens (§20).
+- **Working home (provisional):** the GitHub org **andrewhorowitz-dev**. This is Andrew's to reverse; the package does not move until he confirms.
+- License is chosen at the publication gate, not in this spec.
+
+## 19. Build phasing
+
+- **Phase 0 — Spec and skeleton.** This spec v2; the repository and package skeleton; the name decided and cleared (§17, §18).
+- **Phase 1 — Mail module + Bridge collector.** The mail module (§3.1) built and running in Bridge's maximal configuration (§6.4); reader jobs migrated to the read contract (§11), in the order settled at §20.5.
+- **Phase 2 — Calendar module + Family Board instance.** The calendar module (§3.2) imported into the Family Board Worker as its Shape B instance, with the §15.3 allowlist and [never-share] enforcement live from the first sync.
+- **Phase 3 — Tasks module + Status Board instance.** The tasks module (§3.3) imported into Status Board.
+- **Phase 4 — Notes module.** Built only after the notes-store decision (§20.2).
+- **Phase 5 — Open-source publication pass.** Separate go (§18): security pass, name clearance, license, README with the code-not-compliance statement.
+
+Each phase ships with its privacy-policy update in the same pass (§16) and passes the standing fleet reviews.
+
+## 20. Open questions
+
+1. **Mail retention ceiling.** No ceiling has been set for mail (§13.2). Andrew's ruling required; nothing is invented here in the meantime.
+2. **Notes store.** Docs/Drive is assumed (§3.4); Google Keep is impossible (no consumer API). Confirm the store before Phase 4.
+3. **Package name.** Unsettled. Must clear trademark and Google-branding checks before it hardens into a repo, Worker, or consent screen (§18).
+4. **Project placement.** family-routines-app is assumed (consent screen In Production, billing enabled, co-location requirement §7). Confirm before Phase 1.
+5. **Reader-job migration order within Phase 1.** The mail digests and the comms watch are the rate-limit sufferers and the natural first migrants; the exact order is to be settled at Phase 1 kickoff.
+6. **`BURST_THRESHOLD` value** (§12). The parameter exists; its number is set at build time from observed burst sizes.
+
+## 21. Limits & risk (layers-of-reuse rule)
+
+- **Hosted pieces:** Cloud Pub/Sub (push delivery; free tier covers this volume), Cloudflare Workers Paid (in place since Nov 22, 2026), Cloudflare Queues, Cloudflare Durable Objects, Firestore (the fleet already lives there; bounded re-baselines protect write quotas). Per-piece free-tier limits and exit costs are recorded at build time per the standing rule.
+- **Exit cost:** the cache is a mirror, never the source of truth — Google remains authoritative for every Google feed, and the private pipes keep their own stores. Turning the layer off degrades readers to direct pulls, not data loss. Decommission follows §13.4.
+- **Google-level risks are inherited, not prevented.** Google can revoke tokens, enforce the user cap, reclassify scopes, change or retire APIs, or tighten policy from underneath any client architecture; a compromised Google account feeds a faithfully compromised cache. The design's answer is bounded exposure (retention ceilings — the cache always holds less than the account), fast detection (the freshness contract and hourly reconciliation surface a Google-side failure as SOMETHING WORSE within the hour), and cheap exit (above). No claim stronger than that is made anywhere.
+- **Concentration risk** is the standing exposure: one store aggregating mail, calendar, tasks, notes, and (in Bridge) texts and location is a richer target than any single account it mirrors. §14 (envelope encryption, mechanical isolation, split credentials, authenticated ingestion) is the mitigation set, and it is why those requirements are in the spec rather than in a later hardening pass.
