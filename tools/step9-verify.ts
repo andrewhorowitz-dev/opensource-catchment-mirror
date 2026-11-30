@@ -51,6 +51,29 @@ async function getJson(
   return { status: res.status, body };
 }
 
+async function postJson(
+  deps: Step9Deps,
+  url: string,
+  payload: unknown,
+): Promise<{ status: number; body: Json | null }> {
+  const res = await deps.fetchFn(url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${deps.accessToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json().catch(() => null)) as Json | null;
+  return { status: res.status, body };
+}
+
+interface PolicyBinding {
+  role: string;
+  members: string[];
+}
+
+function policyBindings(body: Json | null): PolicyBinding[] {
+  return (body as { bindings?: PolicyBinding[] } | null)?.bindings ?? [];
+}
+
 function saEmail(deps: Step9Deps, name: string): string {
   return `${name}@${deps.projectId}.iam.gserviceaccount.com`;
 }
@@ -127,38 +150,83 @@ export async function runStep9Checks(deps: Step9Deps): Promise<{ checks: CheckRe
     push(`iam:sa:${name}`, sa.status === 200 ? 'pass' : 'fail', `HTTP ${sa.status}`);
   }
 
-  // 7. Project role bindings for the split service accounts.
-  const projectPolicy = await getJson(deps, `https://cloudresourcemanager.googleapis.com/v1/${project}:getIamPolicy`);
-  const projectBindings =
-    (projectPolicy.body as { bindings?: { role: string; members: string[] }[] } | null)?.bindings ?? [];
-  const hasRole = (email: string, role: string) =>
-    projectBindings.some((b) => b.role === role && b.members.includes(`serviceAccount:${email}`));
-  const anyRole = (email: string) =>
-    projectBindings.some((b) => b.members.includes(`serviceAccount:${email}`));
-  push(
-    'iam:ingest-writer-role',
-    hasRole(saEmail(deps, 'cm-ingest-writer'), 'roles/datastore.user') ? 'pass' : 'fail',
-    'expects roles/datastore.user',
+  // 7. Role bindings for the split service accounts, read from two
+  //    IAM policy surfaces: the project policy and the Firestore
+  //    (default) database policy. A datastore role on EITHER surface
+  //    grants the access. Bindings inherited from a folder/org
+  //    ancestor appear on NEITHER surface — a known blind spot,
+  //    named in the check details.
+  //
+  //    The CRM v1 getIamPolicy method is POST-only, and the read
+  //    must ask for policy version 3 or conditional bindings stay
+  //    invisible. A surface that cannot be read (non-200) proves
+  //    nothing either way, so a check that depends on it reports
+  //    not-verifiable WITH the HTTP code — never fail, and never
+  //    pass, on an empty default. (The previous GET read of the
+  //    project policy silently failed exactly this way and reported
+  //    healthy projects as FAIL.)
+  const policyRequest = { options: { requestedPolicyVersion: 3 } };
+  const projectPolicy = await postJson(
+    deps,
+    `https://cloudresourcemanager.googleapis.com/v1/${project}:getIamPolicy`,
+    policyRequest,
   );
-  push(
-    'iam:reader-role',
-    hasRole(saEmail(deps, 'cm-reader'), 'roles/datastore.viewer') ? 'pass' : 'fail',
-    'expects roles/datastore.viewer',
+  const dbPolicy = await getJson(
+    deps,
+    `https://firestore.googleapis.com/v1/${project}/databases/(default):getIamPolicy?options.requestedPolicyVersion=3`,
   );
-  push(
-    'iam:pubsub-push-no-roles',
-    !anyRole(saEmail(deps, 'cm-pubsub-push')) ? 'pass' : 'fail',
-    'push identity must hold no project roles (OIDC identity only)',
-  );
+  const surfaces = [
+    { label: 'project policy', status: projectPolicy.status, bindings: policyBindings(projectPolicy.body) },
+    { label: '(default) database policy', status: dbPolicy.status, bindings: policyBindings(dbPolicy.body) },
+  ];
+  const readSurfaces = surfaces.filter((s) => s.status === 200);
+  const unreadable = surfaces
+    .filter((s) => s.status !== 200)
+    .map((s) => `${s.label} HTTP ${s.status}`)
+    .join(', ');
+  const blindSpot = 'ancestor-inherited bindings are visible on neither surface';
+  const roleCheck = (name: string, email: string, role: string) => {
+    const foundOn = readSurfaces.filter((s) =>
+      s.bindings.some((b) => b.role === role && b.members.includes(`serviceAccount:${email}`)),
+    );
+    if (foundOn.length > 0) {
+      push(name, 'pass', `${role} present on ${foundOn.map((s) => s.label).join(' + ')}`);
+    } else if (unreadable === '') {
+      push(name, 'fail', `expects ${role}; absent from both read policies (${blindSpot})`);
+    } else {
+      push(name, 'not-verifiable', `expects ${role}; not found on the read surface(s); unreadable: ${unreadable}`);
+    }
+  };
+  roleCheck('iam:ingest-writer-role', saEmail(deps, 'cm-ingest-writer'), 'roles/datastore.user');
+  roleCheck('iam:reader-role', saEmail(deps, 'cm-reader'), 'roles/datastore.viewer');
+  const pushMember = `serviceAccount:${saEmail(deps, 'cm-pubsub-push')}`;
+  const pushFoundOn = readSurfaces.filter((s) => s.bindings.some((b) => b.members.includes(pushMember)));
+  if (pushFoundOn.length > 0) {
+    push(
+      'iam:pubsub-push-no-roles',
+      'fail',
+      `push identity holds a role on ${pushFoundOn.map((s) => s.label).join(' + ')} (OIDC identity only)`,
+    );
+  } else if (unreadable === '') {
+    push('iam:pubsub-push-no-roles', 'pass', 'push identity holds no roles on either read policy (OIDC identity only)');
+  } else {
+    push(
+      'iam:pubsub-push-no-roles',
+      'not-verifiable',
+      `no roles found on the read surface(s), but unreadable: ${unreadable}`,
+    );
+  }
 
   // 8. OAuth client read-back (best-effort — the clients API is not
   //    guaranteed readable for every project; report, don't fail).
-  const clientSuffix = deps.oauthClientId.split('-')[0]
-    ? deps.oauthClientId
-    : deps.oauthClientId;
+  // Note: this read-back URL uses the full client ID as the
+  // resource name and has only ever returned 404 live; the public
+  // docs do not pin down the resource-name form this API expects,
+  // so the check stays best-effort (verify in console) rather than
+  // guessing at a different shape.
   const client = await getJson(
     deps,
-    `https://oauth.googleapis.com/v1/projects/${deps.projectNumber}/oauthClients/${clientSuffix}`,
+    `https://oauth.googleapis.com/v1/projects/${deps.projectNumber}/oauthClients/${deps.oauthClientId}`,
   );
   push(
     'oauth:client',
