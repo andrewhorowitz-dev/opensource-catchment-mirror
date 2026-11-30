@@ -36,6 +36,9 @@ the fleet's owner-space deposit pipeline):
       (roles/datastore.user).
 - [ ] `CM_READER_SA_KEY` — a key for `cm-reader`
       (roles/datastore.viewer).
+- [ ] `CM_OPERATOR_KEY` — a random operator credential for the
+      destructive `/revoke` endpoint. Reader keys are read-only and
+      deliberately do NOT authorize revocation (Security S2).
 
 ## 2. Cloudflare resources (ME)
 
@@ -69,6 +72,12 @@ the fleet's owner-space deposit pipeline):
       `GET /health` with a reader key returns the health payload.
 
 ## 6. First binds (YOU)
+
+- [ ] **YOU — GATE (Compliance C-F1):** publish the mail module's
+      data-handling statement (docs/privacy-module.md) into the live
+      privacy policy at https://andrewdhorowitz.com/privacy — the
+      URL the consent screen links. **No account is bound before
+      this is live.**
 
 - [ ] **ME** — Issue one invite code per account (operator tooling;
       invites are HMAC'd with the KEK-derived key and expire in 24h).

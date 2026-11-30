@@ -21,6 +21,7 @@
  * the default export wires the Firestore-backed production stores.
  */
 
+import { sha256Hex, timingSafeEqual } from '../auth/crypto.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { RetentionPolicy } from '../core/retention.js';
 import {
@@ -168,6 +169,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             `<p>You are binding <strong>${esc(pending.email)}</strong> to this collector.</p>${statements}` +
               `<form method="post" action="/connect/confirm">` +
               `<input type="hidden" name="accountId" value="${esc(pending.accountId)}">` +
+              `<input type="hidden" name="confirmToken" value="${esc(pending.confirmToken)}">` +
               `<p>${esc(pending.sharedAccountQuestion)}</p>` +
               `<label><input type="radio" name="sharedAccount" value="no" checked> No — this account is only mine</label><br>` +
               `<label><input type="radio" name="sharedAccount" value="yes"> Yes — someone else also uses this account</label>` +
@@ -179,8 +181,9 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           const form = await request.formData();
           const accountId = String(form.get('accountId') ?? '') as AccountId;
+          const confirmToken = String(form.get('confirmToken') ?? '');
           const sharedAccount = String(form.get('sharedAccount') ?? 'no') === 'yes';
-          const bound = await w.flow.confirm(accountId, w.cfg.tenantId, sharedAccount);
+          const bound = await w.flow.confirm(accountId, w.cfg.tenantId, sharedAccount, confirmToken);
           // Arm the account: schedule reconciliation and queue the
           // initial backfill (tier 2 — it never displaces active work).
           const stub = w.accountStub(w.cfg.tenantId, bound.accountId);
@@ -238,12 +241,22 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
         }
         case '/revoke': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
-          const resolved = await resolveReaderKey(
-            w.stores.reader.readerKeyStore,
-            [w.cfg.tenantId],
-            request.headers.get('authorization'),
-          );
-          if (!resolved) return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          // Destructive endpoint: the OPERATOR key only. A reader key
+          // is read-only by design and must never authorize token
+          // destruction or a purge (Security S2). Fail closed when
+          // the operator slot is not deposited.
+          if (!w.secrets.operatorKey) {
+            return Response.json({ kind: 'error', code: 'OPERATOR_KEY_NOT_SET' }, { status: 503 });
+          }
+          const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer /, '');
+          const presentedHash = await sha256Hex(presented);
+          const expectedHash = await sha256Hex(w.secrets.operatorKey);
+          if (
+            !presented ||
+            !timingSafeEqual(new TextEncoder().encode(presentedHash), new TextEncoder().encode(expectedHash))
+          ) {
+            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
           await revokeAccount(w, body.accountId, 'user');
@@ -267,9 +280,20 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
   ): Promise<void> {
     const tenantId = w.cfg.tenantId;
     const record = await w.stores.writer.registry.getAccount(tenantId, accountId);
-    // Freeze first (DO), mark the registry, destroy the token, audit,
-    // then queue the physical purge at the lowest tier.
+    // Stop the Gmail watch first (best effort — the token may already
+    // be dead, which is one of the reasons we are here), then freeze
+    // (DO), mark the registry, destroy the token, audit, and queue
+    // the physical purge at the lowest tier (Compliance C-F4).
     const stub = w.accountStub(tenantId, accountId);
+    try {
+      await stub.fetch('https://do/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'stop-watch' }),
+      });
+    } catch {
+      // Best effort only; revocation proceeds regardless.
+    }
     await stub.fetch('https://do/revoke', { method: 'POST' });
     if (record) {
       await w.stores.writer.registry.putAccount({ ...record, status: 'revoked' });

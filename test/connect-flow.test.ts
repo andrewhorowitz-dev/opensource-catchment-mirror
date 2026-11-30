@@ -28,7 +28,10 @@ function fakeHttp(identity: { sub: string; email: string; email_verified: boolea
   };
 }
 
-async function setup(identity = { sub: 'sub-1', email: 'fourpshot@gmail.com', email_verified: true }) {
+async function setup(
+  identity = { sub: 'sub-1', email: 'fourpshot@gmail.com', email_verified: true },
+  now?: () => number,
+) {
   const audit = new MemoryAuditLog();
   const registry = new MemoryAccountRegistry();
   const vault = new TokenVault({
@@ -51,6 +54,7 @@ async function setup(identity = { sub: 'sub-1', email: 'fourpshot@gmail.com', em
     vault,
     audit,
     retentionPolicy: {},
+    ...(now ? { now } : {}),
   });
   const invite = await invites.issue('fourpshot@gmail.com', TENANT);
   return { flow, invites, registry, audit, vault, invite };
@@ -87,11 +91,39 @@ describe('ConnectFlow (§4)', () => {
     expect(pending.sharedAccountQuestion.length).toBeGreaterThan(0);
     // Pending is not bound: nothing may sync yet.
     expect((await registry.getAccount(TENANT, 'sub-1'))?.status).toBe('pending');
-    const bound = await flow.confirm('sub-1', TENANT, false);
+    const bound = await flow.confirm('sub-1', TENANT, false, pending.confirmToken);
     expect(bound.status).toBe('bound');
     expect(bound.sharedAccount).toBe(false);
     const types = (await audit.list(TENANT)).map((e) => e.type);
     expect(types).toEqual(['bind-pending', 'bind']);
+  });
+
+  it('confirm requires the one-time token: an accountId alone cannot complete a bind (Security S1)', async () => {
+    const { flow, registry, invite } = await setup();
+    const { authorizeUrl } = await flow.begin(invite);
+    await flow.handleCallback('code-1', stateFrom(authorizeUrl));
+    await expect(flow.confirm('sub-1', TENANT, false, '')).rejects.toMatchObject({
+      reason: 'invalid-confirm-token',
+    });
+    await expect(flow.confirm('sub-1', TENANT, false, 'some-other-token')).rejects.toMatchObject({
+      reason: 'invalid-confirm-token',
+    });
+    expect((await registry.getAccount(TENANT, 'sub-1'))?.status).toBe('pending');
+  });
+
+  it('a pending bind expires after 30 minutes (Security S1)', async () => {
+    let clock = 1_800_000_000_000;
+    const { flow, invites } = await setup(
+      { sub: 'sub-1', email: 'fourpshot@gmail.com', email_verified: true },
+      () => clock,
+    );
+    const invite = await invites.issue('fourpshot@gmail.com', TENANT, 24 * 3600_000, clock);
+    const { authorizeUrl } = await flow.begin(invite);
+    const pending = await flow.handleCallback('code-1', stateFrom(authorizeUrl));
+    clock += 31 * 60 * 1000;
+    await expect(flow.confirm('sub-1', TENANT, false, pending.confirmToken)).rejects.toMatchObject({
+      reason: 'pending-expired',
+    });
   });
 
   it('state is one-time: replaying the callback state is rejected', async () => {

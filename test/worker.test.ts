@@ -40,8 +40,10 @@ function gmailMessage(id: string, subject: string, at: number) {
 /** Fake Gmail transport: one baseline message, then one history add. */
 function makeGmailFetch() {
   let historyServed = false;
+  const calls: string[] = [];
   const fetchFn = (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
+    calls.push(url);
     const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
     if (url.endsWith('/users/me/watch')) return json({ historyId: '100', expiration: String(NOW + 7 * 86400_000) });
     if (url.endsWith('/users/me/stop')) return json({});
@@ -59,7 +61,7 @@ function makeGmailFetch() {
     void init;
     return json({ error: 'not found' }, 404);
   }) as typeof fetch;
-  return fetchFn;
+  return { fetchFn, calls };
 }
 
 class FakeStorage {
@@ -102,9 +104,12 @@ function makeNamespace(env: CoordinatorEnv) {
   };
 }
 
+const OPERATOR_KEY = 'operator-secret';
+
 async function setup() {
   const stores: MemoryStores = createMemoryStores();
   const queueMessages: WorkMessage[] = [];
+  const gmail = makeGmailFetch();
   const doEnv: CoordinatorEnv = {
     CM_TENANT_ID: TENANT,
     CM_PROJECT_NUMBER: '433340300416',
@@ -112,10 +117,11 @@ async function setup() {
     CM_OAUTH_CLIENT_ID: 'client-1',
     CM_OAUTH_CLIENT_SECRET: 'secret-1',
     CM_TOKEN_KEK: KEK,
+    CM_OPERATOR_KEY: OPERATOR_KEY,
     CM_HOSTNAME: 'collector.example.com',
     CM_TOPIC_ID: 'cm-gmail-events',
     CM_INGESTION_ENABLED: 'true',
-    __test: { stores, oauthHttp, gmailFetch: makeGmailFetch() },
+    __test: { stores, oauthHttp, gmailFetch: gmail.fetchFn },
   };
   const env: CollectorEnv = {
     ...doEnv,
@@ -146,7 +152,7 @@ async function setup() {
     );
   };
   const { key: readerKey } = await issueReaderKey(stores.readerKeyStore, TENANT, 'test-reader');
-  return { stores, env, handlers, drainQueue, queueMessages, readerKey };
+  return { stores, env, handlers, drainQueue, queueMessages, readerKey, gmailCalls: gmail.calls };
 }
 
 async function bindAccount(ctx: Awaited<ReturnType<typeof setup>>) {
@@ -166,8 +172,11 @@ async function bindAccount(ctx: Awaited<ReturnType<typeof setup>>) {
   const page = await callback.text();
   expect(page).toContain(EMAIL);
   expect(page).toContain('INBOX');
+  const confirmToken = /name="confirmToken" value="([^"]+)"/.exec(page)?.[1] as string;
+  expect(confirmToken.length).toBeGreaterThan(16);
   const form = new FormData();
   form.set('accountId', SUB);
+  form.set('confirmToken', confirmToken);
   form.set('sharedAccount', 'no');
   const confirm = await ctx.handlers.fetch(
     new Request('https://collector.example.com/connect/confirm', { method: 'POST', body: form }),
@@ -229,16 +238,18 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     expect(healthBody.authorizedUserCount).toBe(1);
     expect(healthBody.unknownIdentities).toEqual([]);
 
-    // Revoke: freeze + token destroyed + purge drains the cache.
+    // Revoke (operator key): watch stopped, freeze + token destroyed
+    // + purge drains the cache.
     const revoke = await ctx.handlers.fetch(
       new Request('https://collector.example.com/revoke', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${OPERATOR_KEY}` },
         body: JSON.stringify({ accountId: SUB }),
       }),
       ctx.env,
     );
     expect(revoke.status).toBe(200);
+    expect(ctx.gmailCalls.some((u) => u.endsWith('/users/me/stop'))).toBe(true);
     expect((await ctx.stores.registry.getAccount(TENANT, SUB))?.status).toBe('revoked');
     expect(await ctx.stores.tokenStore.getTokenRecord(TENANT, SUB)).toBeUndefined();
     await ctx.drainQueue();
@@ -246,6 +257,22 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     const auditTypes = (await ctx.stores.auditLog.list(TENANT)).map((e) => e.type);
     expect(auditTypes).toContain('revocation-freeze');
     expect(auditTypes).toContain('purge-complete');
+  });
+
+  it('a reader key can NOT revoke: destruction requires the operator key (Security S2)', async () => {
+    const ctx = await setup();
+    await bindAccount(ctx);
+    const res = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/revoke', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
+        body: JSON.stringify({ accountId: SUB }),
+      }),
+      ctx.env,
+    );
+    expect(res.status).toBe(401);
+    expect((await ctx.stores.registry.getAccount(TENANT, SUB))?.status).toBe('bound');
+    expect(await ctx.stores.tokenStore.getTokenRecord(TENANT, SUB)).toBeDefined();
   });
 
   it('read without a reader key is an identical 401', async () => {

@@ -165,6 +165,9 @@ export class AccountSyncDO implements DurableObject {
           const body = (await request.json().catch(() => ({}))) as { kind?: string };
           const { engine, stores } = this.wiring();
           switch (body.kind) {
+            case 'stop-watch':
+              await engine.stopWatch();
+              return Response.json({ ok: true, kind: 'stop-watch' });
             case 'renew-watch':
               await engine.ensureWatch();
               return Response.json({ ok: true, kind: 'renew-watch' });
@@ -229,7 +232,15 @@ export class AccountSyncDO implements DurableObject {
       if (await this.coordinator.isRevoked()) return;
       const { engine } = this.wiring();
       await engine.reconcile();
-    } catch {
+    } catch (err) {
+      // Token death on the alarm path is a revocation trigger, not
+      // an ordinary failure (Compliance C-F4): freeze locally at
+      // once. The Worker completes the §9.4 path (token destroy +
+      // purge) when it next processes work for this account and
+      // observes the TOKEN_DEAD / revoked state.
+      if (err instanceof TokenDeadError) {
+        await this.coordinator.revoke('token-death');
+      }
       await this.coordinator.recordSyncFailure();
     }
   }

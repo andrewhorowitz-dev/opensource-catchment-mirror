@@ -25,6 +25,8 @@ export interface AccountHealth {
   accountId: AccountId;
   email: string;
   status: 'pending' | 'bound' | 'revoked';
+  /** True when the bind was confirmed as a shared account (§4). */
+  sharedAccount?: boolean;
   freshness: FreshnessVerdict;
   lastSuccessfulSyncAt: number | null;
   lastFailedSyncAt: number | null;
@@ -84,6 +86,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         accountId: account.accountId,
         email: account.email,
         status: account.status,
+        ...(account.sharedAccount !== undefined ? { sharedAccount: account.sharedAccount } : {}),
         freshness: probeResult.freshness,
         lastSuccessfulSyncAt: probeResult.lastSuccessfulSyncAt,
         lastFailedSyncAt: probeResult.lastFailedSyncAt,
@@ -96,6 +99,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         accountId: account.accountId,
         email: account.email,
         status: account.status,
+        ...(account.sharedAccount !== undefined ? { sharedAccount: account.sharedAccount } : {}),
         freshness: computeFreshness(
           {
             lastSuccessfulSyncAt: null,

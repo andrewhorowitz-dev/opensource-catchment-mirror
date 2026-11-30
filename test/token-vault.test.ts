@@ -37,6 +37,12 @@ describe('TokenVault', () => {
     await expect(vault.putRefreshToken('t1', 'sub-1', 'x')).rejects.toThrow(/CM_TOKEN_KEK/);
   });
 
+  it('a short KEK is rejected: the slot must hold exactly 32 bytes (AES-256-KW)', async () => {
+    const shortKek = btoa(String.fromCharCode(...new Uint8Array(16).fill(7)));
+    const vault = new TokenVault({ store: new MemoryTokenRecordStore(), kekBase64: shortKek, exchanger: exchanger() });
+    await expect(vault.putRefreshToken('t1', 'sub-1', 'x')).rejects.toThrow(/exactly 32 bytes/);
+  });
+
   it('a vault with the wrong KEK cannot open stored tokens', async () => {
     const store = new MemoryTokenRecordStore();
     const good = new TokenVault({ store, kekBase64: KEK, exchanger: exchanger() });
