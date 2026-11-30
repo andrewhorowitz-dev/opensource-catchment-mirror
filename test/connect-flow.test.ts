@@ -77,6 +77,18 @@ describe('ConnectFlow (§4)', () => {
     await expect(invites.verify(tampered)).resolves.toBeNull();
   });
 
+  it('begin embeds the tenant scope in the state token', async () => {
+    const { flow, invite } = await setup();
+    const { authorizeUrl } = await flow.begin(invite);
+    const state = stateFrom(authorizeUrl);
+    // Format: <tenantId>.<base64url random> — the callback resolves
+    // the tenant from the token itself (stateTenantId), because no
+    // server-side memory survives between the two invocations.
+    expect(state.startsWith(`${TENANT}.`)).toBe(true);
+    const randomPart = state.slice(TENANT.length + 1);
+    expect(randomPart).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
   it('happy path: callback → pending with cache statements; confirm → bound; audit written', async () => {
     const { flow, registry, audit, invite } = await setup();
     const { authorizeUrl } = await flow.begin(invite);

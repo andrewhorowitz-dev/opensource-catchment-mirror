@@ -226,6 +226,27 @@ export interface StateStore {
   takeState(state: string): Promise<StateRecord | undefined>;
 }
 
+/**
+ * The state token carries its own tenant scope:
+ * `<tenantId>.<base64url random>`. takeState receives no tenant
+ * argument — the callback query string is all Google gives us — so
+ * the scope must travel inside the token itself. Anything kept
+ * server-side in process memory cannot work: /connect/start and
+ * /oauth/callback are separate Worker invocations, and the host
+ * rebuilds the store bundle per request, so a state→tenant hint
+ * recorded by begin() is never visible to the callback (the original
+ * FirestoreStateStore did exactly that, and every real callback
+ * failed with invalid-state). The random part is base64url, which
+ * never contains '.', so splitting on the LAST '.' is unambiguous
+ * even for a tenantId that itself contains dots. The tenantId is
+ * not a secret: it already travels inside the invite code.
+ */
+export function stateTenantId(state: string): TenantId | undefined {
+  const dot = state.lastIndexOf('.');
+  if (dot <= 0 || dot === state.length - 1) return undefined;
+  return state.slice(0, dot);
+}
+
 export class MemoryStateStore implements StateStore {
   private readonly map = new Map<string, StateRecord>();
   async putState(record: StateRecord): Promise<void> {
@@ -375,7 +396,10 @@ export class ConnectFlow {
   async begin(inviteCode: string): Promise<{ authorizeUrl: string }> {
     const invite = await this.deps.invites.verify(inviteCode, this.now());
     if (!invite) throw new ConnectError('invalid-invite', 'invite code is invalid or expired');
-    const state = base64UrlEncode(randomBytes(32));
+    // The tenant scope rides inside the token (see stateTenantId):
+    // the callback must be able to resolve it with no server-side
+    // memory of this request.
+    const state = `${invite.tenantId}.${base64UrlEncode(randomBytes(32))}`;
     await this.deps.states.putState({
       state,
       tenantId: invite.tenantId,
