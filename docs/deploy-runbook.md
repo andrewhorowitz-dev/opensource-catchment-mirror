@@ -3,10 +3,15 @@
 Sequences the deploy from "code merged" to "Step 9 verified". Steps
 are labelled **ME** (Muse, in its own tooling) or **YOU** (Andrew —
 console/secret actions only he can take). Nothing in this runbook
-runs during the build pass; deploy waits for the secret deposits.
+runs during the build pass.
 
-Order matters: secrets → hostname → Google registrations that depend
-on the hostname → deploy → verification.
+Order matters (revised 2026-11-30, Security S-3): hostname/config →
+Cloudflare resources → deploy → secret deposits → Google
+registrations that depend on the hostname → verification. The
+Worker deploys BEFORE the deposits and fails closed with named
+missing-secret errors until they land; the deposit script in turn
+refuses to run unless the Worker already exists and its secret list
+is readable.
 
 ## 0. Preconditions
 
@@ -19,17 +24,26 @@ on the hostname → deploy → verification.
       (`https://catchmentmirror.andrewdhorowitz.com/pubsub/push`).
       The domain must still be Google-verified (Search Console) for
       Pub/Sub push delivery — that step is §3, at deploy time.
-- [ ] **YOU** — Read the GCP project ID string off the console
-      (project number is 433340300416; the ID string is unconfirmed)
-      and confirm it for `CM_PROJECT_ID` in `wrangler.toml`.
+- [x] **YOU** — Read the GCP project ID string off the console
+      (project number is 433340300416) and confirm it for
+      `CM_PROJECT_ID` in `wrangler.toml` — done: `catchment-mirror`
+      (set by PR #7; gcloud-confirmed at deposit time, 2026-11-30).
 - [x] **ME** — Set `CM_HOSTNAME` in `wrangler.toml` `[vars]` to the
       decided hostname (done — the hostname PR). `CM_PROJECT_ID`
-      still waits on the console read above.
+      set by PR #7 (see above).
 
 ## 1. Secret deposits (YOU — via the secure path; never in chat, never in the repo)
 
-Deposit each into the Worker with `wrangler secret put <NAME>` (or
-the fleet's owner-space deposit pipeline):
+Deposited by the attended converger
+`owner-queue/drafts/cm-secrets-deposit.sh` in the fleet-kit repo,
+run by hand in Termux AFTER the deploy (§5) — never via the owner
+loop. Transport is the Cloudflare API directly (curl): wrangler
+cannot run in Termux (its bundled workerd has no android-arm64
+build). The script prompts (hidden) for a one-job Cloudflare API
+token (custom token, Account → Workers Scripts → Edit — create it,
+use it once, delete it afterwards) and for the OAuth client secret,
+generates the KEK and operator key on the phone, and fails closed
+unless the Worker already exists with a readable secret list:
 
 - [ ] `CM_OAUTH_CLIENT_SECRET` — the Web client secret for client
       `433340300416-ckeu43cpjeu7dan0tbuldqqpo0b79b8d.apps.googleusercontent.com`.
