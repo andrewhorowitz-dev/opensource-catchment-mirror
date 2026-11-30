@@ -10,19 +10,24 @@
  * they arrive only through the secret slots in CollectorSecrets and
  * are never defaulted, logged, or written anywhere.
  *
- * The Worker HOSTNAME is unsettled (worksheet ledger L4): it is a
- * single config value with a clearly-marked placeholder, and the
- * OAuth redirect URI and the Pub/Sub push endpoint derive from it.
- * Do not treat the placeholder as a real address.
+ * The Worker HOSTNAME was decided by Andrew on Nov 30, 2026
+ * (worksheet ledger L4): catchmentmirror.andrewdhorowitz.com, set as
+ * CM_HOSTNAME in wrangler.toml. It remains a single config value —
+ * the OAuth redirect URI and the Pub/Sub push endpoint derive from
+ * it — and the placeholder below is only the fail-loud fallback for
+ * a deployment that leaves CM_HOSTNAME unset. Do not treat the
+ * placeholder as a real address.
  */
 
 import type { TenantId } from '../core/types.js';
 
 /**
- * Placeholder for the unsettled Worker hostname (ledger L4). The
- * `.invalid` TLD is reserved (RFC 2606) and can never resolve, so a
- * deployment that forgets to set CM_HOSTNAME fails loudly instead of
- * silently pointing OAuth or Pub/Sub at a real-but-wrong host.
+ * Fallback placeholder for the Worker hostname (ledger L4; the
+ * hostname itself was decided Nov 30, 2026 and is configured in
+ * wrangler.toml). The `.invalid` TLD is reserved (RFC 2606) and can
+ * never resolve, so a deployment that forgets to set CM_HOSTNAME
+ * fails loudly instead of silently pointing OAuth or Pub/Sub at a
+ * real-but-wrong host.
  */
 export const HOSTNAME_PLACEHOLDER = 'collector.invalid';
 
@@ -43,7 +48,7 @@ export interface CollectorConfig {
   topicId: string;
   /** Firestore location of the (default) database. Permanent choice. */
   firestoreLocation: string;
-  /** Worker hostname (ledger L4 — placeholder until settled). */
+  /** Worker hostname (ledger L4 — decided Nov 30, 2026; configured via CM_HOSTNAME). */
   hostname: string;
   /** Service-account emails, split by function (spec §14.2). */
   serviceAccounts: {
@@ -155,7 +160,7 @@ export function pushEndpoint(cfg: CollectorConfig): string {
   return `https://${cfg.hostname}/pubsub/push`;
 }
 
-/** True while the hostname is still the unsettled placeholder. */
+/** True while the hostname is still the fallback placeholder (CM_HOSTNAME unset). */
 export function hostnameIsPlaceholder(cfg: CollectorConfig): boolean {
   return cfg.hostname === HOSTNAME_PLACEHOLDER;
 }

@@ -10,16 +10,21 @@ on the hostname → deploy → verification.
 
 ## 0. Preconditions
 
-- [ ] **YOU** — Hostname decision made (ledger L4). Everything below
-      derives from it: `CM_HOSTNAME`, the OAuth redirect URI
-      (`https://<hostname>/oauth/callback`), and the Pub/Sub push
-      endpoint (`https://<hostname>/pubsub/push`). The domain must be
-      Google-verified (Search Console) for Pub/Sub push delivery.
+- [x] **YOU** — Hostname decision made (ledger L4): **decided by
+      Andrew, Nov 30, 2026 — `catchmentmirror.andrewdhorowitz.com`.**
+      Everything below derives from it: `CM_HOSTNAME` (set in
+      `wrangler.toml`), the OAuth redirect URI
+      (`https://catchmentmirror.andrewdhorowitz.com/oauth/callback`),
+      and the Pub/Sub push endpoint
+      (`https://catchmentmirror.andrewdhorowitz.com/pubsub/push`).
+      The domain must still be Google-verified (Search Console) for
+      Pub/Sub push delivery — that step is §3, at deploy time.
 - [ ] **YOU** — Read the GCP project ID string off the console
       (project number is 433340300416; the ID string is unconfirmed)
       and confirm it for `CM_PROJECT_ID` in `wrangler.toml`.
-- [ ] **ME** — Set `CM_HOSTNAME` and `CM_PROJECT_ID` in
-      `wrangler.toml` `[vars]` from the two decisions above (one PR).
+- [x] **ME** — Set `CM_HOSTNAME` in `wrangler.toml` `[vars]` to the
+      decided hostname (done — the hostname PR). `CM_PROJECT_ID`
+      still waits on the console read above.
 
 ## 1. Secret deposits (YOU — via the secure path; never in chat, never in the repo)
 
@@ -48,7 +53,8 @@ the fleet's owner-space deposit pipeline):
 
 ## 3. Hostname binding (ME config, YOU domain control)
 
-- [ ] **ME** — Bind the Worker route for `https://<hostname>/*` (or a
+- [ ] **ME** — Bind the Worker route for
+      `https://catchmentmirror.andrewdhorowitz.com/*` (or a
       Custom Domain) in `wrangler.toml`/dashboard.
 - [ ] **YOU** — Verify the domain in Google Search Console (Pub/Sub
       push requires a Google-verified domain; `*.workers.dev` cannot
@@ -56,10 +62,12 @@ the fleet's owner-space deposit pipeline):
 
 ## 4. Google registrations that depend on the hostname (YOU — console)
 
-- [ ] Add the redirect URI `https://<hostname>/oauth/callback` to
+- [ ] Add the redirect URI
+      `https://catchmentmirror.andrewdhorowitz.com/oauth/callback` to
       the "Catchment Mirror Collector" Web client.
 - [ ] Create the push subscription on topic `cm-gmail-events`:
-      push endpoint `https://<hostname>/pubsub/push`, OIDC
+      push endpoint
+      `https://catchmentmirror.andrewdhorowitz.com/pubsub/push`, OIDC
       authentication with service account `cm-pubsub-push`
       (audience = the push endpoint URL).
 - [ ] Delete the console placeholder pull subscription
@@ -68,8 +76,9 @@ the fleet's owner-space deposit pipeline):
 ## 5. Deploy (ME)
 
 - [ ] `wrangler deploy` (from merged `main`).
-- [ ] Smoke: `GET https://<hostname>/` returns the identity line;
-      `GET /health` with a reader key returns the health payload.
+- [ ] Smoke: `GET https://catchmentmirror.andrewdhorowitz.com/`
+      returns the identity line; `GET /health` with a reader key
+      returns the health payload.
 
 ## 6. First binds (YOU)
 
