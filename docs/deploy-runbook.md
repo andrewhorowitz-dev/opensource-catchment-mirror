@@ -133,7 +133,11 @@ unless the Worker already exists with a readable secret list:
       (APIs, topic + Gmail push grant, Firestore shape, service
       accounts + role split; OAuth client/brand are best-effort
       read-backs and report "not-verifiable" rather than failing when
-      Google exposes no REST surface).
+      Google exposes no REST surface). The role-split checks read
+      both the project IAM policy and the Firestore (default)
+      database policy; a policy that cannot be read makes its checks
+      "not-verifiable" with the HTTP code, never a fail or a pass on
+      an empty read.
 - [ ] Functional proof: send a test message to a bound account;
       confirm the push arrives, the cache updates within a minute,
       and a reader-API read returns it. Delete a message in Gmail;
