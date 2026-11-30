@@ -12,7 +12,7 @@
  */
 
 import { MissingSecretError, type TokenRecord, type TokenRecordStore } from '../auth/token-vault.js';
-import type { AccountRegistry, AccountRecord, StateRecord, StateStore } from '../auth/oauth.js';
+import { stateTenantId, type AccountRegistry, type AccountRecord, type StateRecord, type StateStore } from '../auth/oauth.js';
 import type { AuditEvent, AuditLog } from '../auth/audit.js';
 import type { ReaderKeyRecord, ReaderKeyStore } from '../host/reader-keys.js';
 import { FEED_IDS, type CachedItem, type FeedId, type TenantId, type AccountId } from '../core/types.js';
@@ -459,24 +459,27 @@ export class FirestoreTokenRecordStore implements TokenRecordStore {
 
 export class FirestoreStateStore implements StateStore {
   // Contract friction: StateStore.takeState(state) carries no tenantId,
-  // while the doc lives under tenants/{t}/authStates/{state}. An
-  // unscoped scan of all tenants would violate §14.2, so putState
-  // records a process-local state→tenant hint and takeState resolves
-  // through it (the connect flow's begin/callback run in the same
-  // Worker isolate). takeStateForTenant is the fully scoped path.
-  private readonly tenantByState = new Map<string, TenantId>();
-
+  // while the doc lives under tenants/{t}/authStates/{state}. The
+  // tenant scope therefore travels inside the state token itself
+  // (`<tenantId>.<random>`, see stateTenantId in auth/oauth.ts), and
+  // takeState resolves it from the token. An earlier version kept a
+  // process-local state→tenant hint map instead — but begin and
+  // callback are separate Worker invocations and the host rebuilds
+  // the store bundle per request, so the hint was never there at
+  // callback time and every real callback failed invalid-state.
+  // The lookup stays a direct tenant-scoped doc get (§14.2): no
+  // unscoped query is ever issued, and a token scoped to another
+  // tenant simply misses.
   constructor(private readonly client: FirestoreClient) {}
 
   async putState(record: StateRecord): Promise<void> {
-    this.tenantByState.set(record.state, record.tenantId);
     await this.client.patchDoc(`tenants/${record.tenantId}/authStates/${record.state}`, {
       ...(record as unknown as Record<string, unknown>),
     });
   }
 
   async takeState(state: string): Promise<StateRecord | undefined> {
-    const tenantId = this.tenantByState.get(state);
+    const tenantId = stateTenantId(state);
     if (!tenantId) return undefined;
     return this.takeStateForTenant(tenantId, state);
   }
@@ -485,13 +488,19 @@ export class FirestoreStateStore implements StateStore {
     const path = `tenants/${tenantId}/authStates/${state}`;
     const f = await this.client.getDoc(path);
     if (!f) return undefined;
+    const record = f as unknown as StateRecord;
+    // The stored record is the authority, not the path (Security
+    // review S-L2, matching the sibling stores' field checks): a doc
+    // whose tenantId field disagrees with the path tenant is not
+    // this tenant's state to consume — return nothing and, above
+    // all, do not delete it.
+    if (record.tenantId !== tenantId) return undefined;
     // GET+DELETE is acceptable here (not a transaction) because the
     // OAuth code this state guards is itself single-use at Google:
     // a replayed callback cannot exchange the same code twice, so a
     // race between the get and delete cannot create a second bind.
     await this.client.deleteDoc(path);
-    this.tenantByState.delete(state);
-    return f as unknown as StateRecord;
+    return record;
   }
 }
 

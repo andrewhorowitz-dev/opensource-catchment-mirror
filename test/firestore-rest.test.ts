@@ -281,11 +281,61 @@ describe('firestore-rest', () => {
 
   it('StateStore take is one-time', async () => {
     const { stores } = await setup();
-    await stores.stateStore.putState({ state: 'state-abc', tenantId: 'tenant-1', inviteEmail: 'a@example.com', createdAt: NOW, expiresAt: NOW + 600000 });
-    const taken = await stores.stateStore.takeState('state-abc');
+    await stores.stateStore.putState({ state: 'tenant-1.state-abc', tenantId: 'tenant-1', inviteEmail: 'a@example.com', createdAt: NOW, expiresAt: NOW + 600000 });
+    const taken = await stores.stateStore.takeState('tenant-1.state-abc');
     expect(taken?.tenantId).toBe('tenant-1');
     expect(taken?.inviteEmail).toBe('a@example.com');
-    expect(await stores.stateStore.takeState('state-abc')).toBeUndefined();
+    expect(await stores.stateStore.takeState('tenant-1.state-abc')).toBeUndefined();
+  });
+
+  it('StateStore take scoped to another tenant returns nothing and does not consume', async () => {
+    const { stores } = await setup();
+    await stores.stateStore.putState({ state: 'tenant-1.state-xyz', tenantId: 'tenant-1', inviteEmail: 'a@example.com', createdAt: NOW, expiresAt: NOW + 600000 });
+    // Same random part, wrong tenant scope: a miss, not a cross-tenant read.
+    expect(await stores.stateStore.takeState('tenant-2.state-xyz')).toBeUndefined();
+    // An unscoped token (no tenant prefix) resolves nothing either.
+    expect(await stores.stateStore.takeState('state-xyz')).toBeUndefined();
+    // The real record is untouched and still takeable by its own scope.
+    expect((await stores.stateStore.takeState('tenant-1.state-xyz'))?.inviteEmail).toBe('a@example.com');
+  });
+
+  it('StateStore take works from a fresh store instance (separate invocation)', async () => {
+    const { stores, fetchFn, saKeyJson } = await setup();
+    await stores.stateStore.putState({ state: 'tenant-1.state-xyz', tenantId: 'tenant-1', inviteEmail: 'a@example.com', createdAt: NOW, expiresAt: NOW + 600000 });
+    // The OAuth callback is a separate Worker invocation: worker.ts
+    // rebuilds the store bundle per request, so the taking instance
+    // shares nothing with the putting instance but Firestore itself.
+    const deps2 = { projectId: 'test-project', saKeyJson, fetchFn, now: () => NOW };
+    const stores2 = createFirestoreStores({ ...deps2, client: new FirestoreClient(deps2) });
+    const taken = await stores2.stateStore.takeState('tenant-1.state-xyz');
+    expect(taken?.tenantId).toBe('tenant-1');
+    expect(taken?.inviteEmail).toBe('a@example.com');
+    expect(await stores2.stateStore.takeState('tenant-1.state-xyz')).toBeUndefined();
+  });
+
+  it('StateStore take rejects tokens carrying path-significant characters', async () => {
+    const { stores } = await setup();
+    await stores.stateStore.putState({ state: 'tenant-1.state-xyz', tenantId: 'tenant-1', inviteEmail: 'a@example.com', createdAt: NOW, expiresAt: NOW + 600000 });
+    // The callback's state parameter is attacker-controlled and the
+    // tenant segment lands in a Firestore URL by raw interpolation:
+    // '/', '%' and friends must fail closed before any Firestore call.
+    expect(await stores.stateStore.takeState('tenant-1/x.state-xyz')).toBeUndefined();
+    expect(await stores.stateStore.takeState('tenant%2F1.state-xyz')).toBeUndefined();
+    expect(await stores.stateStore.takeState('..state-xyz')).toBeUndefined();
+    // None of the probes touched the real record.
+    expect((await stores.stateStore.takeState('tenant-1.state-xyz'))?.inviteEmail).toBe('a@example.com');
+  });
+
+  it('StateStore take refuses a record whose stored tenantId disagrees with the path', async () => {
+    const { stores, client } = await setup();
+    // Plant a doc under tenant-1's authStates whose record claims
+    // tenant-2: the stored record is the authority, so the take must
+    // return nothing AND must not delete the doc.
+    await client.patchDoc('tenants/tenant-1/authStates/tenant-1.state-bad', {
+      state: 'tenant-1.state-bad', tenantId: 'tenant-2', inviteEmail: 'a@example.com', createdAt: NOW, expiresAt: NOW + 600000,
+    });
+    expect(await stores.stateStore.takeState('tenant-1.state-bad')).toBeUndefined();
+    expect(await client.getDoc('tenants/tenant-1/authStates/tenant-1.state-bad')).toBeDefined();
   });
 
   it('Registry findByEmail is case-insensitive; listAccounts is tenant-scoped', async () => {

@@ -7,6 +7,7 @@ import {
   InviteCodec,
   MemoryAccountRegistry,
   MemoryStateStore,
+  stateTenantId,
   type GoogleOAuthHttp,
 } from '../src/auth/oauth.js';
 import { MemoryTokenRecordStore, TokenVault } from '../src/auth/token-vault.js';
@@ -75,6 +76,31 @@ describe('ConnectFlow (§4)', () => {
     const { invites, invite } = await setup();
     const tampered = invite.slice(0, -1) + (invite.endsWith('A') ? 'B' : 'A');
     await expect(invites.verify(tampered)).resolves.toBeNull();
+  });
+
+  it('begin embeds the tenant scope in the state token', async () => {
+    const { flow, invite } = await setup();
+    const { authorizeUrl } = await flow.begin(invite);
+    const state = stateFrom(authorizeUrl);
+    // Format: <tenantId>.<base64url random> — the callback resolves
+    // the tenant from the token itself (stateTenantId), because no
+    // server-side memory survives between the two invocations.
+    expect(state.startsWith(`${TENANT}.`)).toBe(true);
+    const randomPart = state.slice(TENANT.length + 1);
+    expect(randomPart).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
+  it('stateTenantId parses the scope and fails closed on malformed tokens', async () => {
+    expect(stateTenantId('andrew.ABC_-123')).toBe('andrew');
+    // Dotted tenantIds stay unambiguous: the random part never has a dot.
+    expect(stateTenantId('a.b.ABC123')).toBe('a.b');
+    expect(stateTenantId('nodot')).toBeUndefined();
+    expect(stateTenantId('tenant.')).toBeUndefined();
+    expect(stateTenantId('.abc')).toBeUndefined();
+    // Path/query metacharacters in either segment fail closed.
+    expect(stateTenantId('tenant/x.ABC123')).toBeUndefined();
+    expect(stateTenantId('tenant.ABC 123')).toBeUndefined();
+    expect(stateTenantId('tenant.ABC?x=1')).toBeUndefined();
   });
 
   it('happy path: callback → pending with cache statements; confirm → bound; audit written', async () => {
