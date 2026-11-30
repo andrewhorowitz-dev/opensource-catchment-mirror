@@ -1,0 +1,612 @@
+/**
+ * Firestore REST implementation of the durable stores (spec §7, §14.2).
+ *
+ * Firestore is accessed via its REST API with a service-account JWT
+ * (fleet practice): an RS256 JWT is minted with WebCrypto, exchanged
+ * at Google's token endpoint, and the access token is cached until
+ * 60s before expiry.
+ *
+ * Tenant isolation is mechanical: every store method addresses only
+ * paths under `tenants/{tenantId}/...`, and FirestoreTenantStore
+ * additionally verifies each queried doc's tenantId field.
+ */
+
+import { MissingSecretError, type TokenRecord, type TokenRecordStore } from '../auth/token-vault.js';
+import type { AccountRegistry, AccountRecord, StateRecord, StateStore } from '../auth/oauth.js';
+import type { AuditEvent, AuditLog } from '../auth/audit.js';
+import type { ReaderKeyRecord, ReaderKeyStore } from '../host/reader-keys.js';
+import { FEED_IDS, type CachedItem, type FeedId, type TenantId, type AccountId } from '../core/types.js';
+import { itemPath, type TenantStore } from './firestore.js';
+import { base64UrlEncode } from '../auth/crypto.js';
+
+const webCrypto = (globalThis as unknown as { crypto: Crypto }).crypto;
+
+// --- Value codec -----------------------------------------------------------
+
+export type FirestoreValue =
+  | { stringValue: string }
+  | { integerValue: string }
+  | { doubleValue: number }
+  | { booleanValue: boolean }
+  | { nullValue: null }
+  | { arrayValue: { values: FirestoreValue[] } }
+  | { mapValue: { fields: Record<string, FirestoreValue> } }
+  | { bytesValue: string };
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function base64ToBytes(text: string): Uint8Array {
+  const bin = atob(text);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== 'object' || v === null) return false;
+  const proto = Object.getPrototypeOf(v) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+export function encodeValue(v: unknown): FirestoreValue {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (typeof v === 'string') return { stringValue: v };
+  if (typeof v === 'boolean') return { booleanValue: v };
+  if (typeof v === 'number') {
+    if (Number.isInteger(v)) return { integerValue: String(v) };
+    return { doubleValue: v };
+  }
+  if (v instanceof Uint8Array) return { bytesValue: bytesToBase64(v) };
+  if (Array.isArray(v)) {
+    return { arrayValue: { values: v.map((e) => encodeValue(e === undefined ? null : e)) } };
+  }
+  if (isPlainObject(v)) {
+    return { mapValue: { fields: encodeFields(v) } };
+  }
+  // Fallback for other object shapes: treat enumerable props as a map.
+  if (typeof v === 'object') {
+    return { mapValue: { fields: encodeFields(v as Record<string, unknown>) } };
+  }
+  return { stringValue: String(v) };
+}
+
+export function decodeValue(fv: FirestoreValue): unknown {
+  if ('stringValue' in fv) return fv.stringValue;
+  if ('integerValue' in fv) return Number(fv.integerValue);
+  if ('doubleValue' in fv) return fv.doubleValue;
+  if ('booleanValue' in fv) return fv.booleanValue;
+  if ('nullValue' in fv) return null;
+  if ('arrayValue' in fv) return (fv.arrayValue.values ?? []).map((e) => decodeValue(e));
+  if ('mapValue' in fv) return decodeFields(fv.mapValue.fields ?? {});
+  if ('bytesValue' in fv) return base64ToBytes(fv.bytesValue);
+  return null;
+}
+
+export function encodeFields(obj: Record<string, unknown>): Record<string, FirestoreValue> {
+  const out: Record<string, FirestoreValue> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
+    out[k] = encodeValue(v);
+  }
+  return out;
+}
+
+export function decodeFields(fields: Record<string, FirestoreValue>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeValue(v);
+  }
+  return out;
+}
+
+// --- Firestore client --------------------------------------------------------
+
+export interface FirestoreClientDeps {
+  projectId: string;
+  saKeyJson?: string;
+  fetchFn?: typeof fetch;
+  now?: () => number;
+  /** Secret slot name reported in MissingSecretError. */
+  slotName?: string;
+  /** Pre-built client (used by createFirestoreStores overload). */
+  client?: FirestoreClient;
+}
+
+interface SaKey {
+  client_email: string;
+  private_key: string;
+  project_id?: string;
+}
+
+export interface FirestoreDoc {
+  name: string;
+  fields: Record<string, unknown>;
+}
+
+function pemToDer(pem: string): Uint8Array {
+  const body = pem
+    .replace(/-----BEGIN [^-]+-----/g, '')
+    .replace(/-----END [^-]+-----/g, '')
+    .replace(/\s+/g, '');
+  return base64ToBytes(body);
+}
+
+export class FirestoreClient {
+  private tokenCache: { accessToken: string; expiresAt: number } | null = null;
+  private saKey: SaKey | null = null;
+
+  constructor(private readonly deps: FirestoreClientDeps) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  private fetchFn(): typeof fetch {
+    return this.deps.fetchFn ?? fetch;
+  }
+
+  docName(path: string): string {
+    return `projects/${this.deps.projectId}/databases/(default)/documents/${path}`;
+  }
+
+  private baseUrl(): string {
+    return `https://firestore.googleapis.com/v1/projects/${this.deps.projectId}/databases/(default)/documents`;
+  }
+
+  private parseSaKey(): SaKey {
+    if (!this.deps.saKeyJson) {
+      throw new MissingSecretError(this.deps.slotName ?? 'CM_INGEST_SA_KEY');
+    }
+    if (!this.saKey) {
+      this.saKey = JSON.parse(this.deps.saKeyJson) as SaKey;
+    }
+    return this.saKey;
+  }
+
+  async getAccessToken(): Promise<string> {
+    const now = this.now();
+    if (this.tokenCache && this.tokenCache.expiresAt - now > 60_000) {
+      return this.tokenCache.accessToken;
+    }
+    const sa = this.parseSaKey();
+    const iat = Math.floor(now / 1000);
+    const exp = iat + 3600;
+    const header = { alg: 'RS256', typ: 'JWT' };
+    const claims = {
+      iss: sa.client_email,
+      scope: 'https://www.googleapis.com/auth/datastore',
+      aud: 'https://oauth2.googleapis.com/token',
+      iat,
+      exp,
+    };
+    const enc = (o: unknown): string =>
+      base64UrlEncode(new TextEncoder().encode(JSON.stringify(o)));
+    const unsigned = `${enc(header)}.${enc(claims)}`;
+    const der = pemToDer(sa.private_key);
+    const key = await webCrypto.subtle.importKey(
+      'pkcs8',
+      der as BufferSource,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const sig = await webCrypto.subtle.sign(
+      'RSASSA-PKCS1-v1_5',
+      key,
+      new TextEncoder().encode(unsigned) as BufferSource,
+    );
+    const assertion = `${unsigned}.${base64UrlEncode(new Uint8Array(sig))}`;
+    const body = new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    });
+    const res = await this.fetchFn()('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    if (!res.ok) {
+      throw new Error(`token endpoint failed: ${res.status} ${await res.text()}`);
+    }
+    const json = (await res.json()) as Record<string, unknown>;
+    if (typeof json.access_token !== 'string') {
+      throw new Error('token endpoint did not return an access token');
+    }
+    const expiresIn = typeof json.expires_in === 'number' ? json.expires_in : 3600;
+    this.tokenCache = {
+      accessToken: json.access_token,
+      expiresAt: now + expiresIn * 1000,
+    };
+    return this.tokenCache.accessToken;
+  }
+
+  private async request(
+    url: string,
+    init: RequestInit,
+  ): Promise<Response> {
+    const token = await this.getAccessToken();
+    const res = await this.fetchFn()(url, {
+      ...init,
+      headers: {
+        ...(init.headers as Record<string, string> | undefined),
+        Authorization: `Bearer ${token}`,
+        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      },
+    });
+    return res;
+  }
+
+  private docFromJson(json: Record<string, unknown>): FirestoreDoc {
+    const fieldsRaw = (json.fields ?? {}) as Record<string, FirestoreValue>;
+    return {
+      name: typeof json.name === 'string' ? json.name : '',
+      fields: decodeFields(fieldsRaw),
+    };
+  }
+
+  async getDoc(path: string): Promise<Record<string, unknown> | undefined> {
+    const res = await this.request(`${this.baseUrl()}/${path}`, { method: 'GET' });
+    if (res.status === 404) return undefined;
+    if (!res.ok) throw new Error(`firestore getDoc failed: ${res.status} ${await res.text()}`);
+    const json = (await res.json()) as Record<string, unknown>;
+    return this.docFromJson(json).fields;
+  }
+
+  async patchDoc(path: string, fields: Record<string, unknown>): Promise<void> {
+    const encoded = encodeFields(fields);
+    const params = new URLSearchParams();
+    for (const k of Object.keys(encoded)) params.append('updateMask.fieldPaths', k);
+    const qs = params.toString();
+    const url = `${this.baseUrl()}/${path}${qs ? `?${qs}` : ''}`;
+    const res = await this.request(url, {
+      method: 'PATCH',
+      body: JSON.stringify({ fields: encoded }),
+    });
+    if (!res.ok) throw new Error(`firestore patchDoc failed: ${res.status} ${await res.text()}`);
+    // Consume body if any
+    await res.text().catch(() => '');
+  }
+
+  async deleteDoc(path: string): Promise<void> {
+    const res = await this.request(`${this.baseUrl()}/${path}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 404) {
+      throw new Error(`firestore deleteDoc failed: ${res.status} ${await res.text()}`);
+    }
+    await res.text().catch(() => '');
+  }
+
+  async listCollection(path: string, pageSize = 300): Promise<FirestoreDoc[]> {
+    const out: FirestoreDoc[] = [];
+    let pageToken: string | undefined;
+    for (;;) {
+      const params = new URLSearchParams();
+      params.set('pageSize', String(pageSize));
+      if (pageToken) params.set('pageToken', pageToken);
+      const res = await this.request(`${this.baseUrl()}/${path}?${params.toString()}`, { method: 'GET' });
+      if (res.status === 404) return out;
+      if (!res.ok) throw new Error(`firestore listCollection failed: ${res.status} ${await res.text()}`);
+      const json = (await res.json()) as Record<string, unknown>;
+      const docs = Array.isArray(json.documents) ? json.documents : [];
+      for (const d of docs) out.push(this.docFromJson(d as Record<string, unknown>));
+      pageToken = typeof json.nextPageToken === 'string' && json.nextPageToken ? json.nextPageToken : undefined;
+      if (!pageToken) break;
+    }
+    return out;
+  }
+
+  async runQuery(
+    parentPath: string,
+    collectionId: string,
+    fieldFilters: { field: string; value: unknown }[],
+  ): Promise<FirestoreDoc[]> {
+    const mkFilter = (f: { field: string; value: unknown }) => ({
+      fieldFilter: {
+        field: { fieldPath: f.field },
+        op: 'EQUAL',
+        value: encodeValue(f.value),
+      },
+    });
+    let where: unknown;
+    if (fieldFilters.length === 1 && fieldFilters[0]) {
+      where = mkFilter(fieldFilters[0]);
+    } else if (fieldFilters.length > 1) {
+      where = {
+        compositeFilter: {
+          op: 'AND',
+          filters: fieldFilters.map(mkFilter),
+        },
+      };
+    }
+    const structuredQuery: Record<string, unknown> = {
+      from: [{ collectionId }],
+    };
+    if (where) structuredQuery.where = where;
+    const parent = parentPath ? `${this.baseUrl()}/${parentPath}` : this.baseUrl();
+    const res = await this.request(`${parent}:runQuery`, {
+      method: 'POST',
+      body: JSON.stringify({ structuredQuery }),
+    });
+    if (!res.ok) throw new Error(`firestore runQuery failed: ${res.status} ${await res.text()}`);
+    const json = (await res.json()) as unknown;
+    const rows = Array.isArray(json) ? json : [];
+    const out: FirestoreDoc[] = [];
+    for (const row of rows) {
+      const r = row as Record<string, unknown>;
+      if (r.document && typeof r.document === 'object') {
+        out.push(this.docFromJson(r.document as Record<string, unknown>));
+      }
+    }
+    return out;
+  }
+
+  async commitDeletes(docNames: string[]): Promise<void> {
+    for (let i = 0; i < docNames.length; i += 500) {
+      const chunk = docNames.slice(i, i + 500);
+      if (chunk.length === 0) continue;
+      const url = `https://firestore.googleapis.com/v1/projects/${this.deps.projectId}/databases/(default)/documents:commit`;
+      const res = await this.request(url, {
+        method: 'POST',
+        body: JSON.stringify({ writes: chunk.map((name) => ({ delete: name })) }),
+      });
+      if (!res.ok) throw new Error(`firestore commit failed: ${res.status} ${await res.text()}`);
+      await res.text().catch(() => '');
+    }
+  }
+}
+
+// --- Tenant store ------------------------------------------------------------
+
+function fieldsToItem(fields: Record<string, unknown>): CachedItem {
+  return fields as unknown as CachedItem;
+}
+
+export class FirestoreTenantStore implements TenantStore {
+  constructor(private readonly client: FirestoreClient) {}
+
+  async putItem(tenantId: TenantId, item: CachedItem): Promise<void> {
+    const full: CachedItem = { ...item, tenantId };
+    await this.client.patchDoc(itemPath(tenantId, item.feed, item.id), {
+      ...(full as unknown as Record<string, unknown>),
+    });
+  }
+
+  async getItem(tenantId: TenantId, feed: FeedId, id: string): Promise<CachedItem | undefined> {
+    const fields = await this.client.getDoc(itemPath(tenantId, feed, id));
+    if (!fields) return undefined;
+    return fieldsToItem(fields);
+  }
+
+  async deleteItem(tenantId: TenantId, feed: FeedId, id: string): Promise<boolean> {
+    const existing = await this.client.getDoc(itemPath(tenantId, feed, id));
+    if (!existing) return false;
+    await this.client.deleteDoc(itemPath(tenantId, feed, id));
+    return true;
+  }
+
+  async listByAccount(tenantId: TenantId, accountId: AccountId, feed?: FeedId): Promise<CachedItem[]> {
+    const feeds: readonly FeedId[] = feed ? [feed] : FEED_IDS;
+    const out: CachedItem[] = [];
+    for (const f of feeds) {
+      const docs = await this.client.runQuery(`tenants/${tenantId}/feeds/${f}`, 'items', [
+        { field: 'accountId', value: accountId },
+      ]);
+      for (const doc of docs) {
+        // Defense in depth: never trust the query scope alone.
+        if (doc.fields.tenantId !== tenantId) continue;
+        out.push(fieldsToItem(doc.fields));
+      }
+    }
+    return out;
+  }
+
+  async purgeAccount(tenantId: TenantId, accountId: AccountId): Promise<number> {
+    const items = await this.listByAccount(tenantId, accountId);
+    const names = items.map((item) => this.client.docName(itemPath(tenantId, item.feed, item.id)));
+    await this.client.commitDeletes(names);
+    return items.length;
+  }
+}
+
+// --- Token record store ------------------------------------------------------
+
+export class FirestoreTokenRecordStore implements TokenRecordStore {
+  constructor(private readonly client: FirestoreClient) {}
+
+  private tokenPath(t: TenantId, a: AccountId): string {
+    return `tenants/${t}/accounts/${a}/secrets/token`;
+  }
+  private keysPath(t: TenantId): string {
+    return `tenants/${t}/meta/keys`;
+  }
+
+  async getTokenRecord(tenantId: TenantId, accountId: AccountId): Promise<TokenRecord | undefined> {
+    const f = await this.client.getDoc(this.tokenPath(tenantId, accountId));
+    if (!f) return undefined;
+    return {
+      ciphertext: f.ciphertext as string,
+      iv: f.iv as string,
+      updatedAt: f.updatedAt as number,
+    };
+  }
+  async putTokenRecord(tenantId: TenantId, accountId: AccountId, record: TokenRecord): Promise<void> {
+    await this.client.patchDoc(this.tokenPath(tenantId, accountId), {
+      ciphertext: record.ciphertext,
+      iv: record.iv,
+      updatedAt: record.updatedAt,
+    });
+  }
+  async deleteTokenRecord(tenantId: TenantId, accountId: AccountId): Promise<void> {
+    await this.client.deleteDoc(this.tokenPath(tenantId, accountId));
+  }
+  async getWrappedDek(tenantId: TenantId): Promise<string | undefined> {
+    const f = await this.client.getDoc(this.keysPath(tenantId));
+    if (!f || typeof f.wrappedDek !== 'string') return undefined;
+    return f.wrappedDek;
+  }
+  async putWrappedDek(tenantId: TenantId, wrappedDekB64Url: string): Promise<void> {
+    await this.client.patchDoc(this.keysPath(tenantId), { wrappedDek: wrappedDekB64Url });
+  }
+  async deleteWrappedDek(tenantId: TenantId): Promise<void> {
+    await this.client.deleteDoc(this.keysPath(tenantId));
+  }
+}
+
+// --- State store ---------------------------------------------------------------
+
+export class FirestoreStateStore implements StateStore {
+  // Contract friction: StateStore.takeState(state) carries no tenantId,
+  // while the doc lives under tenants/{t}/authStates/{state}. An
+  // unscoped scan of all tenants would violate §14.2, so putState
+  // records a process-local state→tenant hint and takeState resolves
+  // through it (the connect flow's begin/callback run in the same
+  // Worker isolate). takeStateForTenant is the fully scoped path.
+  private readonly tenantByState = new Map<string, TenantId>();
+
+  constructor(private readonly client: FirestoreClient) {}
+
+  async putState(record: StateRecord): Promise<void> {
+    this.tenantByState.set(record.state, record.tenantId);
+    await this.client.patchDoc(`tenants/${record.tenantId}/authStates/${record.state}`, {
+      ...(record as unknown as Record<string, unknown>),
+    });
+  }
+
+  async takeState(state: string): Promise<StateRecord | undefined> {
+    const tenantId = this.tenantByState.get(state);
+    if (!tenantId) return undefined;
+    return this.takeStateForTenant(tenantId, state);
+  }
+
+  async takeStateForTenant(tenantId: TenantId, state: string): Promise<StateRecord | undefined> {
+    const path = `tenants/${tenantId}/authStates/${state}`;
+    const f = await this.client.getDoc(path);
+    if (!f) return undefined;
+    // GET+DELETE is acceptable here (not a transaction) because the
+    // OAuth code this state guards is itself single-use at Google:
+    // a replayed callback cannot exchange the same code twice, so a
+    // race between the get and delete cannot create a second bind.
+    await this.client.deleteDoc(path);
+    this.tenantByState.delete(state);
+    return f as unknown as StateRecord;
+  }
+}
+
+// --- Account registry ----------------------------------------------------------
+
+export class FirestoreAccountRegistry implements AccountRegistry {
+  constructor(private readonly client: FirestoreClient) {}
+
+  private path(t: TenantId, a: AccountId): string {
+    return `tenants/${t}/accounts/${a}`;
+  }
+
+  private fieldsToRecord(fields: Record<string, unknown>): AccountRecord {
+    const { emailLower: _ignored, ...rest } = fields;
+    return rest as unknown as AccountRecord;
+  }
+
+  async getAccount(tenantId: TenantId, accountId: AccountId): Promise<AccountRecord | undefined> {
+    const f = await this.client.getDoc(this.path(tenantId, accountId));
+    if (!f) return undefined;
+    return this.fieldsToRecord(f);
+  }
+
+  async putAccount(record: AccountRecord): Promise<void> {
+    await this.client.patchDoc(this.path(record.tenantId, record.accountId), {
+      ...(record as unknown as Record<string, unknown>),
+      emailLower: record.email.toLowerCase(),
+    });
+  }
+
+  async listAccounts(tenantId: TenantId): Promise<AccountRecord[]> {
+    const docs = await this.client.listCollection(`tenants/${tenantId}/accounts`);
+    return docs.map((d) => this.fieldsToRecord(d.fields));
+  }
+
+  async findByEmail(tenantId: TenantId, email: string): Promise<AccountRecord | undefined> {
+    const docs = await this.client.runQuery(`tenants/${tenantId}`, 'accounts', [
+      { field: 'emailLower', value: email.toLowerCase() },
+    ]);
+    for (const d of docs) {
+      if (d.fields.tenantId !== tenantId) continue;
+      return this.fieldsToRecord(d.fields);
+    }
+    return undefined;
+  }
+}
+
+// --- Audit log -----------------------------------------------------------------
+
+export class FirestoreAuditLog implements AuditLog {
+  constructor(private readonly client: FirestoreClient) {}
+
+  async append(event: AuditEvent): Promise<void> {
+    const id = webCrypto.randomUUID();
+    const fields: Record<string, unknown> = {
+      type: event.type,
+      tenantId: event.tenantId,
+      at: event.at,
+    };
+    if (event.accountId !== undefined) fields.accountId = event.accountId;
+    if (event.detail !== undefined) fields.detail = event.detail;
+    await this.client.patchDoc(`tenants/${event.tenantId}/audit/${id}`, fields);
+  }
+
+  async list(tenantId: TenantId): Promise<AuditEvent[]> {
+    const docs = await this.client.listCollection(`tenants/${tenantId}/audit`);
+    const events = docs.map((d) => d.fields as unknown as AuditEvent);
+    events.sort((a, b) => a.at - b.at);
+    return events;
+  }
+}
+
+// --- Reader key store ------------------------------------------------------------
+
+export class FirestoreReaderKeyStore implements ReaderKeyStore {
+  constructor(private readonly client: FirestoreClient) {}
+
+  async putReaderKey(tenantId: TenantId, record: ReaderKeyRecord): Promise<void> {
+    await this.client.patchDoc(`tenants/${tenantId}/readerKeys/${record.keyId}`, {
+      ...(record as unknown as Record<string, unknown>),
+    });
+  }
+
+  async findReaderKeyByHash(tenantId: TenantId, keyHash: string): Promise<ReaderKeyRecord | undefined> {
+    const docs = await this.client.runQuery(`tenants/${tenantId}`, 'readerKeys', [
+      { field: 'keyHash', value: keyHash },
+    ]);
+    const first = docs[0];
+    if (!first) return undefined;
+    return first.fields as unknown as ReaderKeyRecord;
+  }
+
+  async listReaderKeys(tenantId: TenantId): Promise<ReaderKeyRecord[]> {
+    const docs = await this.client.listCollection(`tenants/${tenantId}/readerKeys`);
+    return docs.map((d) => d.fields as unknown as ReaderKeyRecord);
+  }
+}
+
+// --- Factory ---------------------------------------------------------------------
+
+export function createFirestoreStores(deps: FirestoreClientDeps): {
+  tenantStore: FirestoreTenantStore;
+  tokenStore: FirestoreTokenRecordStore;
+  stateStore: FirestoreStateStore;
+  registry: FirestoreAccountRegistry;
+  auditLog: FirestoreAuditLog;
+  readerKeyStore: FirestoreReaderKeyStore;
+} {
+  const client = deps.client ?? new FirestoreClient(deps);
+  return {
+    tenantStore: new FirestoreTenantStore(client),
+    tokenStore: new FirestoreTokenRecordStore(client),
+    stateStore: new FirestoreStateStore(client),
+    registry: new FirestoreAccountRegistry(client),
+    auditLog: new FirestoreAuditLog(client),
+    readerKeyStore: new FirestoreReaderKeyStore(client),
+  };
+}
