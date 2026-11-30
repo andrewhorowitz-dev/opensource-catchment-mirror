@@ -93,6 +93,34 @@ describe('sanitizeErrorMessage', () => {
     expect(out).toContain('invalid_client');
   });
 
+  it('strips JSON-shaped secret pairs (quoted keys and values)', () => {
+    const out = sanitizeErrorMessage(
+      '{"client_secret": "GOCSPX-plantedsecretvalue", "access_token": "ya29.planted-token-value", "error": "invalid_client"}',
+    );
+    expect(out).not.toContain('GOCSPX');
+    expect(out).not.toContain('plantedsecretvalue');
+    expect(out).not.toContain('ya29');
+    expect(out).not.toContain('planted-token-value');
+    expect(out).toContain('invalid_client');
+  });
+
+  it('strips identifiers from a Firestore-style error body but keeps the status', () => {
+    const out = sanitizeErrorMessage(
+      'firestore getDoc failed: 403 {"error":{"code":403,"message":"Missing or insufficient permissions at projects/catchment-mirror/databases/(default)/documents/tenants/andrew/accounts/123456789012345678901 for cm-ingest-writer@catchment-mirror.iam.gserviceaccount.com","status":"PERMISSION_DENIED"}}',
+    );
+    expect(out).not.toContain('123456789012345678901');
+    expect(out).not.toContain('cm-ingest-writer@');
+    expect(out).toContain('PERMISSION_DENIED');
+    expect(out).toContain('403');
+  });
+
+  it('strips dotted token values whose segments are each short', () => {
+    const out = sanitizeErrorMessage('exchange failed for ya29.ab12.cd34 today');
+    expect(out).not.toContain('ab12');
+    expect(out).not.toContain('cd34');
+    expect(out).toContain('[redacted]');
+  });
+
   it('collapses whitespace and truncates to 200 characters', () => {
     const out = sanitizeErrorMessage(`state   is\nunknown ${'word '.repeat(120)}`);
     expect(out.length).toBeLessThanOrEqual(200);
