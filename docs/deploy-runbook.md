@@ -127,6 +127,23 @@ unless the Worker already exists with a readable secret list:
 - [ ] Freshness proof period: readers migrate only after the health
       surface shows sustained `fresh` verdicts (digests first).
 
+## Temporary diagnostic — CM_DEBUG_CONNECT_ERRORS (Nov 30, 2026)
+
+Deployed with PR #10 to diagnose the deterministic /oauth/callback
+"request failed" (the client secret was exonerated by manual
+exchange + byte-exact redeposit; the fault is inside the callback
+path). While `CM_DEBUG_CONNECT_ERRORS=1`, the three connect routes
+return the sanitized error name/message — a deliberate, dated
+deviation from §8.2, recorded in the §8.2 note. **Removal
+condition:** the revert PR merges in the first PR after a
+successful callback diagnosis, and in any case by **Dec 3, 2026**.
+The revert removes `src/host/debug-error.ts`, its tests, the
+worker branch, the wrangler var, and the §8.2 note; afterwards
+verify live that a garbage invite, a garbage state, and a bogus
+confirm each return exactly `request failed`. The revert is
+tracked as a Google Task in Next Actions ("REVERT catchment-mirror
+debug diagnostic (PR #10)").
+
 ## Rollback / freeze
 
 - Ingestion epoch off: set `CM_INGESTION_ENABLED=false` and redeploy

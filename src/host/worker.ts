@@ -43,12 +43,16 @@ import {
   secretsFromEnv,
   type CollectorEnv,
 } from './config.js';
+import { debugConnectErrorsEnabled, describeErrorForDebug } from './debug-error.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
 import { buildHealth } from './health.js';
 import { handlePubSubPush } from './push.js';
 import { handleRead } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
 import { drainBatch, makeWorkMessage, type WorkMessage } from './work.js';
+
+/** The §4 connect-flow routes — the only surface the temporary diagnostic names errors on. */
+const CONNECT_ROUTES = new Set(['/connect/start', '/oauth/callback', '/connect/confirm']);
 
 export interface CollectorWorkerDeps {
   /** Store bundles; default: Firestore (writer = ingest SA, reader = reader SA). */
@@ -267,6 +271,13 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       }
     } catch (err) {
       // Minimal surface (§8.2): no internal detail in responses.
+      // TEMPORARY diagnostic (Andrew, Nov 30, 2026): with
+      // CM_DEBUG_CONNECT_ERRORS=1, failures on the connect-flow
+      // routes name the error instead — sanitized, value-free (see
+      // debug-error.ts). Remove with the var, right after diagnosis.
+      if (CONNECT_ROUTES.has(url.pathname) && debugConnectErrorsEnabled(env)) {
+        return new Response(`request failed: ${describeErrorForDebug(err)}`, { status: 500 });
+      }
       void err;
       return new Response('request failed', { status: 500 });
     }
