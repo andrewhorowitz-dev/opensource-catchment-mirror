@@ -108,9 +108,23 @@ unless the Worker already exists with a readable secret list:
       confirmation for the three accounts (fourpshot@gmail.com,
       andrewhorowitz3@gmail.com, andrew@andrewdhorowitz.com — the
       last requires the Workspace trusted-app entry, done Nov 30).
-- [ ] **ME** — Issue the first reader key (digest reader) and store
-      it in the reader's own secret handling. Only the hash is kept
-      collector-side.
+- [ ] **YOU (attended, Termux)** — Issue the first reader key:
+      `npx tsx tools/issue-reader-key.ts` from the repo checkout.
+      Issuance is a Firestore write that needs the cm-ingest-writer
+      credential, which lives only in your custody (the Worker's
+      CM_INGEST_SA_KEY is write-only), so the tool runs on your
+      phone: it finds the writer SA key in Downloads by content
+      (never by filename), issues through the repo's own
+      issueReaderKey(), and prints the key exactly once — hand it to
+      Muse via the secure entry page, never in chat. Only the hash
+      is kept collector-side; the issued key then lives in the
+      reader's own secret handling (ME). The tool refuses to mint a
+      second live key under the same label; to revoke a reader key,
+      set revoked=true on its tenants/andrew/readerKeys record in
+      the Firestore console. Afterwards, move the writer SA key JSON
+      out of Downloads (into 1Password, or delete it) — it is a full
+      write credential, and a fresh one can be downloaded for the
+      next issuance.
 
 ## 7. Verification — worksheet Step 9 (ME runs, YOU read)
 
