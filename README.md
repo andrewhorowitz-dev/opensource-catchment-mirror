@@ -20,9 +20,12 @@ It is built from:
   resolves to one of two distinguishable errors, `WORK_IN_PROGRESS`
   (retry soon) or `SOMETHING_WORSE` (retry later). An empty answer
   dressed as data is impossible by contract.
-- **Retention ceilings enforced in the common code** — mail 3 days,
-  completed tasks 3 days, calendar events a week past their end, notes
-  30 days unmodified. A host may configure lower limits, never higher.
+- **Retention enforced in the common code, configured per module** —
+  defaults: mail 3 days, completed tasks 3 days, calendar events a
+  week past their end, notes 30 days unmodified. Ceilings are enforced
+  where the spec sets them; the mail ceiling is an open spec question
+  (§13.2/§20.1) and ships as configuration with the 3-day default —
+  see `src/core/retention.ts`.
 - **Deletion and modification propagation for every data class**, and
   revocation semantics on top: on revocation a notice issues, the
   account freezes at once — nothing new, no updates — except deletions,
@@ -38,6 +41,15 @@ Designed to be multi-tenant; **currently in private use** by its author.
 This repository is private during the build phases. Publication as an
 open-source package is a separate, later decision, gated on a security
 pass (see spec §18–§19).
+
+Phase 0 (core mechanisms) and Phase 1 (the mail collector: OAuth
+connect flow, envelope-encrypted token custody, Gmail watch/history
+ingestion, the Firestore store, the reader API, the health surface,
+and the first reader adapter — the daily digest, built but not cut
+over) are built. Deployment is a separate, operator-run step:
+see [docs/deploy-runbook.md](docs/deploy-runbook.md). The module's
+data-handling statement is [docs/privacy-module.md](docs/privacy-module.md);
+the breach-response note is [docs/breach-response.md](docs/breach-response.md).
 
 ## Code, not compliance
 
@@ -55,9 +67,18 @@ Google OAuth consent; account identity is keyed by the Google `sub` ID.
 - `src/feeds/` — `mail/` (Phase 1), `calendar/`, `tasks/`, `notes/`
   (interfaces and module mechanics for the later phases).
 - `src/store/` — the tenant-scoped durable-store interface, with an
-  in-memory implementation for tests. The Firestore implementation is
-  deployment wiring and lands with Phase 1.
-- `test/` — unit tests mirroring the pure logic.
+  in-memory implementation for tests and the Firestore REST
+  implementation (`firestore-rest.ts`) used by the collector host.
+- `src/auth/` — OAuth connect flow, invite codes, audit log, and the
+  envelope-encrypted token vault.
+- `src/google/` — the Gmail REST client and the Pub/Sub OIDC verifier.
+- `src/host/` — the collector Worker: configuration, per-account
+  engine, push webhook, reader API, health surface, work queue.
+- `src/readers/` — reader adapters (the daily digest is the first).
+- `tools/` — operator tooling (the worksheet Step 9 verification
+  harness).
+- `test/` — unit tests mirroring the pure logic, plus integration
+  tests layering the host components with fakes at every boundary.
 
 ## Development
 
