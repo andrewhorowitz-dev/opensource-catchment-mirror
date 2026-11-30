@@ -63,10 +63,11 @@ describe('host policy validation', () => {
     );
   });
 
-  it('mail has no system-max ceiling (spec §13.2/§20.1: open, ruling pending)', () => {
-    // The Phase 0 skeleton hard-coded 3 days as a mail ceiling; the spec
-    // leaves the mail ceiling open, so a host limit above 3 days is
-    // accepted until Andrew rules. The 3-day value is only the default.
+  it('mail has no system-max ceiling entry (ruled 3-day ceiling carried by the module default)', () => {
+    // Andrew ruled Nov 30, 2026: mail is kept up to 3 days old,
+    // resolving spec §13.2/§20.1 for mail. The ruling is carried by
+    // the 3-day module default, so the system-max table keeps no mail
+    // entry and host-limit validation runs against Infinity here.
     expect(RETENTION_CEILINGS_MS.mail).toBe(Number.POSITIVE_INFINITY);
     expect(() => validateHostPolicy({ mail: 30 * DAY_MS })).not.toThrow();
   });

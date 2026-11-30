@@ -22,10 +22,10 @@ It is built from:
   dressed as data is impossible by contract.
 - **Retention enforced in the common code, configured per module** —
   defaults: mail 3 days, completed tasks 3 days, calendar events a
-  week past their end, notes 30 days unmodified. Ceilings are enforced
-  where the spec sets them; the mail ceiling is an open spec question
-  (§13.2/§20.1) and ships as configuration with the 3-day default —
-  see `src/core/retention.ts`.
+  week past their end, notes 30 days unmodified. The mail ceiling —
+  3 days — was ruled by Andrew on Nov 30, 2026, resolving the spec's
+  open question (§13.2/§20.1); it ships as configuration with the
+  3-day default — see `src/core/retention.ts`.
 - **Deletion and modification propagation for every data class**, and
   revocation semantics on top: on revocation a notice issues, the
   account freezes at once — nothing new, no updates — except deletions,

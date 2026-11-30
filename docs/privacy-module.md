@@ -42,9 +42,9 @@ requested.
 
 Retention is module configuration (§13.1). The mail default is
 **3 days**: cached messages older than the configured limit are
-trimmed by the sync engine. (The spec leaves the mail *ceiling* open
-pending an operator ruling — §13.2/§20.1; the shipped default is the
-repository's 3-day value. A host may configure a different limit.)
+trimmed by the sync engine. (The mail *ceiling* is 3 days, ruled by
+Andrew on Nov 30, 2026 — resolving the open question at
+§13.2/§20.1. A host may configure a lower limit.)
 
 ## Deletion and revocation (§9)
 
