@@ -42,9 +42,12 @@ crons = ["17 6 * * *"]
 [vars]
 CM_TENANT_ID = "andrew"
 CM_PROJECT_NUMBER = "433340300416"
-# PLACEHOLDER — the GCP project ID string is unconfirmed (the console
-# display name is "catchment-mirror"). Set the real ID at deploy.
-CM_PROJECT_ID = "PROJECT_ID_UNSET"
+# RESOLVED Nov 30, 2026 (deploy step C6): the GCP project ID string.
+# Confirmed from the console pass — every console URL used
+# ?project=catchment-mirror against project number 433340300416, and
+# the service-account emails (cm-*@catchment-mirror.iam.gserviceaccount.com)
+# derive from it.
+CM_PROJECT_ID = "catchment-mirror"
 CM_OAUTH_CLIENT_ID = "433340300416-ckeu43cpjeu7dan0tbuldqqpo0b79b8d.apps.googleusercontent.com"
 CM_TOPIC_ID = "cm-gmail-events"
 CM_FIRESTORE_LOCATION = "nam5"
