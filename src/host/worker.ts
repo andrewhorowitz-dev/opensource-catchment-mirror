@@ -1,0 +1,352 @@
+/**
+ * The collector Worker surface (Phase 1: Bridge's private collector,
+ * the maximal mail configuration of spec §6.4, run as its own Worker).
+ *
+ * Routes:
+ *   GET  /                  identity line (mechanism only, no claims)
+ *   GET  /connect/start     begin the §4 connect flow (invite-gated)
+ *   GET  /oauth/callback    OAuth callback → confirmation page
+ *   POST /connect/confirm   complete a pending bind
+ *   POST /pubsub/push       Pub/Sub push webhook (OIDC-verified)
+ *   POST /read              the §11 reader API (reader-key auth)
+ *   GET  /health            health surface (reader-key auth)
+ *   POST /revoke            revoke an account (reader-key auth)
+ *
+ * Plus the queue consumer (work drain, §12) and the daily scheduled
+ * watch-renewal sweep (§3.1). Sync execution itself lives in the
+ * per-account Durable Objects.
+ *
+ * Wiring is dependency-injected (createCollectorWorker) so the whole
+ * surface is testable against in-memory stores and fake transports;
+ * the default export wires the Firestore-backed production stores.
+ */
+
+import type { AccountId, TenantId } from '../core/types.js';
+import type { RetentionPolicy } from '../core/retention.js';
+import {
+  ConnectFlow,
+  GoogleOAuthClient,
+  InviteCodec,
+  type GoogleOAuthHttp,
+} from '../auth/oauth.js';
+import { TokenVault } from '../auth/token-vault.js';
+import { PubSubOidcVerifier } from '../google/oidc.js';
+import { createFirestoreStores } from '../store/firestore-rest.js';
+import type { StoreBundle } from './stores.js';
+
+type FirestoreStores = StoreBundle;
+import {
+  configFromEnv,
+  pushEndpoint,
+  redirectUri,
+  secretsFromEnv,
+  type CollectorEnv,
+} from './config.js';
+import { fetchGoogleOAuthHttp } from './google-http.js';
+import { buildHealth } from './health.js';
+import { handlePubSubPush } from './push.js';
+import { handleRead } from './reader.js';
+import { resolveReaderKey } from './reader-keys.js';
+import { drainBatch, makeWorkMessage, type WorkMessage } from './work.js';
+
+export interface CollectorWorkerDeps {
+  /** Store bundles; default: Firestore (writer = ingest SA, reader = reader SA). */
+  stores?: { writer: FirestoreStores; reader: FirestoreStores };
+  /** Google OAuth transport; default: live fetch. */
+  oauthHttp?: GoogleOAuthHttp;
+  /** Pub/Sub verifier override (tests). */
+  verifier?: { verify(authorization: string | null): Promise<{ email: string }> };
+  /** Operator's own account emails for the §5.2 health monitor. */
+  knownEmails?: readonly string[];
+  retentionPolicy?: RetentionPolicy;
+}
+
+const DEFAULT_KNOWN_EMAILS = [
+  'fourpshot@gmail.com',
+  'andrewhorowitz3@gmail.com',
+  'andrew@andrewdhorowitz.com',
+] as const;
+
+function esc(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+}
+
+function htmlPage(title: string, body: string): Response {
+  return new Response(
+    `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title><h1>${esc(title)}</h1>${body}`,
+    { headers: { 'content-type': 'text/html; charset=utf-8' } },
+  );
+}
+
+export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
+  function wiring(env: CollectorEnv) {
+    const cfg = configFromEnv(env);
+    const secrets = secretsFromEnv(env);
+    const stores =
+      overrides.stores ??
+      (() => {
+        const writer = createFirestoreStores({
+          projectId: cfg.projectId,
+          saKeyJson: secrets.ingestSaKeyJson,
+          slotName: 'CM_INGEST_SA_KEY',
+        });
+        const reader = createFirestoreStores({
+          projectId: cfg.projectId,
+          saKeyJson: secrets.readerSaKeyJson,
+          slotName: 'CM_READER_SA_KEY',
+        });
+        return { writer, reader };
+      })();
+    const oauth = new GoogleOAuthClient({
+      clientId: cfg.oauthClientId,
+      ...(secrets.oauthClientSecret ? { clientSecret: secrets.oauthClientSecret } : {}),
+      redirectUri: redirectUri(cfg),
+      http: overrides.oauthHttp ?? fetchGoogleOAuthHttp(),
+    });
+    const vault = new TokenVault({
+      store: stores.writer.tokenStore,
+      ...(secrets.tokenKek ? { kekBase64: secrets.tokenKek } : {}),
+      exchanger: oauth,
+    });
+    const flow = new ConnectFlow({
+      oauth,
+      invites: new InviteCodec(secrets.tokenKek),
+      states: stores.writer.stateStore,
+      registry: stores.writer.registry,
+      vault,
+      audit: stores.writer.auditLog,
+      retentionPolicy: overrides.retentionPolicy ?? {},
+    });
+    const verifier =
+      overrides.verifier ??
+      new PubSubOidcVerifier({
+        audience: pushEndpoint(cfg),
+        expectedEmail: cfg.serviceAccounts.pubsubPush,
+      });
+    const accountStub = (tenantId: TenantId, accountId: AccountId) => {
+      if (!env.ACCOUNT_SYNC) throw new Error('ACCOUNT_SYNC binding is not configured');
+      const stub = env.ACCOUNT_SYNC.get(env.ACCOUNT_SYNC.idFromName(`${tenantId}:${accountId}`));
+      return { fetch: (input: string, init?: RequestInit) => stub.fetch(input, init) };
+    };
+    const queue = {
+      send: async (message: WorkMessage) => {
+        if (!env.CM_QUEUE) throw new Error('CM_QUEUE binding is not configured');
+        await env.CM_QUEUE.send(message);
+      },
+    };
+    return { cfg, secrets, stores, oauth, vault, flow, verifier, accountStub, queue };
+  }
+
+  async function fetchHandler(request: Request, env: CollectorEnv): Promise<Response> {
+    const url = new URL(request.url);
+    const w = wiring(env);
+    try {
+      switch (url.pathname) {
+        case '/': {
+          return new Response('catchment-mirror collector: sync subsystem (private use)', {
+            headers: { 'content-type': 'text/plain' },
+          });
+        }
+        case '/connect/start': {
+          const invite = url.searchParams.get('invite');
+          if (!invite) return new Response('invite required', { status: 400 });
+          const { authorizeUrl } = await w.flow.begin(invite);
+          return Response.redirect(authorizeUrl, 302);
+        }
+        case '/oauth/callback': {
+          const code = url.searchParams.get('code');
+          const state = url.searchParams.get('state');
+          if (!code || !state) return new Response('callback parameters missing', { status: 400 });
+          const pending = await w.flow.handleCallback(code, state);
+          const statements = pending.statements
+            .map(
+              (s) => `<section><h2>${esc(s.feed)}</h2><p>${esc(s.caches)}</p><p>${esc(s.retention)}</p></section>`,
+            )
+            .join('');
+          return htmlPage(
+            'Confirm this connection',
+            `<p>You are binding <strong>${esc(pending.email)}</strong> to this collector.</p>${statements}` +
+              `<form method="post" action="/connect/confirm">` +
+              `<input type="hidden" name="accountId" value="${esc(pending.accountId)}">` +
+              `<p>${esc(pending.sharedAccountQuestion)}</p>` +
+              `<label><input type="radio" name="sharedAccount" value="no" checked> No — this account is only mine</label><br>` +
+              `<label><input type="radio" name="sharedAccount" value="yes"> Yes — someone else also uses this account</label>` +
+              `<p><em>If yes: connecting a shared account also caches the other person's mail. Scoping down is recommended.</em></p>` +
+              `<button type="submit">Bind this account</button></form>`,
+          );
+        }
+        case '/connect/confirm': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          const form = await request.formData();
+          const accountId = String(form.get('accountId') ?? '') as AccountId;
+          const sharedAccount = String(form.get('sharedAccount') ?? 'no') === 'yes';
+          const bound = await w.flow.confirm(accountId, w.cfg.tenantId, sharedAccount);
+          // Arm the account: schedule reconciliation and queue the
+          // initial backfill (tier 2 — it never displaces active work).
+          const stub = w.accountStub(w.cfg.tenantId, bound.accountId);
+          await stub.fetch('https://do/schedule-reconciliation', { method: 'POST' });
+          await w.queue.send(
+            makeWorkMessage('reconcile', w.cfg.tenantId, bound.accountId, 'mail', `bind:${bound.accountId}`),
+          );
+          return htmlPage(
+            'Account bound',
+            `<p><strong>${esc(bound.email)}</strong> is connected. Mail sync will begin shortly.</p>`,
+          );
+        }
+        case '/pubsub/push': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          return handlePubSubPush(request, {
+            verifier: w.verifier,
+            registry: w.stores.reader.registry,
+            tenantId: w.cfg.tenantId,
+            queue: w.queue,
+          });
+        }
+        case '/read': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          return handleRead(request, {
+            cfg: w.cfg,
+            readerKeyStore: w.stores.reader.readerKeyStore,
+            tenantIds: [w.cfg.tenantId],
+            accountStub: w.accountStub,
+          });
+        }
+        case '/health': {
+          const resolved = await resolveReaderKey(
+            w.stores.reader.readerKeyStore,
+            [w.cfg.tenantId],
+            request.headers.get('authorization'),
+          );
+          if (!resolved) return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          const health = await buildHealth({
+            registry: w.stores.reader.registry,
+            tenantId: w.cfg.tenantId,
+            ingestionEnabled: w.cfg.ingestionEnabled,
+            knownEmails: overrides.knownEmails ?? DEFAULT_KNOWN_EMAILS,
+            probe: async (tenantId, accountId) => {
+              const stub = w.accountStub(tenantId, accountId);
+              const res = await stub.fetch('https://do/health');
+              return (await res.json()) as {
+                freshness: never;
+                lastSuccessfulSyncAt: number | null;
+                lastFailedSyncAt: number | null;
+                consecutiveFailures: number;
+              };
+            },
+          });
+          return Response.json(health);
+        }
+        case '/revoke': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          const resolved = await resolveReaderKey(
+            w.stores.reader.readerKeyStore,
+            [w.cfg.tenantId],
+            request.headers.get('authorization'),
+          );
+          if (!resolved) return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
+          if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+          await revokeAccount(w, body.accountId, 'user');
+          return Response.json({ kind: 'revoked', accountId: body.accountId });
+        }
+        default:
+          return new Response('not found', { status: 404 });
+      }
+    } catch (err) {
+      // Minimal surface (§8.2): no internal detail in responses.
+      void err;
+      return new Response('request failed', { status: 500 });
+    }
+  }
+
+  /** The §9.4 revocation path: freeze at once, purge as tier-3 work. */
+  async function revokeAccount(
+    w: ReturnType<typeof wiring>,
+    accountId: AccountId,
+    reason: 'user' | 'token-death',
+  ): Promise<void> {
+    const tenantId = w.cfg.tenantId;
+    const record = await w.stores.writer.registry.getAccount(tenantId, accountId);
+    // Freeze first (DO), mark the registry, destroy the token, audit,
+    // then queue the physical purge at the lowest tier.
+    const stub = w.accountStub(tenantId, accountId);
+    await stub.fetch('https://do/revoke', { method: 'POST' });
+    if (record) {
+      await w.stores.writer.registry.putAccount({ ...record, status: 'revoked' });
+    }
+    await w.vault.destroyAccountToken(tenantId, accountId);
+    await w.stores.writer.auditLog.append({
+      type: 'revocation-freeze',
+      tenantId,
+      accountId,
+      at: Date.now(),
+      detail: { reason },
+    });
+    await w.queue.send(makeWorkMessage('purge', tenantId, accountId, 'mail', `purge:${accountId}:${Date.now()}`));
+  }
+
+  async function queueHandler(batch: MessageBatch<WorkMessage>, env: CollectorEnv): Promise<void> {
+    const w = wiring(env);
+    await drainBatch(batch.messages, {
+      async execute(message) {
+        const record = await w.stores.reader.registry.getAccount(message.tenantId, message.accountId);
+        if (message.kind === 'purge') {
+          const stub = w.accountStub(message.tenantId, message.accountId);
+          const res = await stub.fetch('https://do/sync', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ kind: 'purge' }),
+          });
+          if (res.ok) {
+            await w.stores.writer.auditLog.append({
+              type: 'purge-complete',
+              tenantId: message.tenantId,
+              accountId: message.accountId,
+              at: Date.now(),
+            });
+          }
+          return;
+        }
+        // Frozen accounts accept no new work except deletions/purge (§9.4).
+        if (!record || record.status !== 'bound') return;
+        const stub = w.accountStub(message.tenantId, message.accountId);
+        const res = await stub.fetch('https://do/sync', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ kind: message.kind }),
+        });
+        if (res.status === 409) {
+          const payload = (await res.json().catch(() => ({}))) as { code?: string };
+          if (payload.code === 'TOKEN_DEAD') {
+            await revokeAccount(w, message.accountId, 'token-death');
+            return;
+          }
+        }
+        if (!res.ok) throw new Error(`account sync failed (${res.status})`);
+      },
+    });
+  }
+
+  async function scheduledHandler(_event: ScheduledEvent, env: CollectorEnv): Promise<void> {
+    // Daily watch renewal sweep (§3.1): watches expire after 7 days;
+    // ensureWatch renews any registration inside its renewal margin.
+    const w = wiring(env);
+    const accounts = await w.stores.reader.registry.listAccounts(w.cfg.tenantId);
+    for (const account of accounts) {
+      if (account.status !== 'bound') continue;
+      await w.queue.send(
+        makeWorkMessage('renew-watch', w.cfg.tenantId, account.accountId, 'mail', `renew:${account.accountId}:${new Date().toISOString().slice(0, 10)}`),
+      );
+    }
+  }
+
+  return { fetch: fetchHandler, queue: queueHandler, scheduled: scheduledHandler };
+}
+
+const handlers = createCollectorWorker();
+
+export default {
+  fetch: (request: Request, env: CollectorEnv) => handlers.fetch(request, env),
+  queue: (batch: MessageBatch<WorkMessage>, env: CollectorEnv) => handlers.queue(batch, env),
+  scheduled: (event: ScheduledEvent, env: CollectorEnv) => handlers.scheduled(event, env),
+};

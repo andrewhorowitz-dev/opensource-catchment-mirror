@@ -1,0 +1,271 @@
+import { describe, expect, it } from 'vitest';
+import { InviteCodec, type GoogleOAuthHttp } from '../src/auth/oauth.js';
+import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
+import type { CollectorEnv } from '../src/host/config.js';
+import { issueReaderKey } from '../src/host/reader-keys.js';
+import { createCollectorWorker } from '../src/host/worker.js';
+import type { WorkMessage } from '../src/host/work.js';
+import { createMemoryStores, type MemoryStores } from '../src/store/memory.js';
+
+const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
+const TENANT = 'andrew';
+const EMAIL = 'fourpshot@gmail.com';
+const SUB = 'sub-1';
+const NOW = Date.now();
+
+const oauthHttp: GoogleOAuthHttp = {
+  async tokenRequest(params) {
+    if (params.grant_type === 'refresh_token') return { access_token: 'at-live', expires_in: 3600 };
+    return { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600 };
+  },
+  async userinfo() {
+    return { sub: SUB, email: EMAIL, email_verified: true };
+  },
+};
+
+function gmailMessage(id: string, subject: string, at: number) {
+  return {
+    id,
+    internalDate: String(at),
+    labelIds: ['INBOX', 'UNREAD'],
+    payload: {
+      headers: [
+        { name: 'Subject', value: subject },
+        { name: 'From', value: 'Sender <s@example.com>' },
+      ],
+    },
+  };
+}
+
+/** Fake Gmail transport: one baseline message, then one history add. */
+function makeGmailFetch() {
+  let historyServed = false;
+  const fetchFn = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    if (url.endsWith('/users/me/watch')) return json({ historyId: '100', expiration: String(NOW + 7 * 86400_000) });
+    if (url.endsWith('/users/me/stop')) return json({});
+    if (url.includes('/users/me/history')) {
+      if (!historyServed) {
+        historyServed = true;
+        return json({ history: [{ id: '101', messagesAdded: [{ message: { id: 'msg-2' } }] }], historyId: '101' });
+      }
+      return json({ history: [], historyId: '101' });
+    }
+    if (url.includes('/users/me/messages?')) return json({ messages: [{ id: 'msg-1' }] });
+    if (url.endsWith('/users/me/profile')) return json({ historyId: '100', messagesTotal: 1 });
+    if (url.includes('/users/me/messages/msg-1')) return json(gmailMessage('msg-1', 'Baseline', NOW - 1000));
+    if (url.includes('/users/me/messages/msg-2')) return json(gmailMessage('msg-2', 'Pushed', NOW));
+    void init;
+    return json({ error: 'not found' }, 404);
+  }) as typeof fetch;
+  return fetchFn;
+}
+
+class FakeStorage {
+  private readonly map = new Map<string, unknown>();
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.map.get(key) as T | undefined;
+  }
+  async put(key: string, value: unknown): Promise<void> {
+    this.map.set(key, value);
+  }
+  async delete(key: string): Promise<boolean> {
+    return this.map.delete(key);
+  }
+  async setAlarm(): Promise<void> {}
+  async getAlarm(): Promise<number | null> {
+    return null;
+  }
+}
+
+function makeNamespace(env: CoordinatorEnv) {
+  const instances = new Map<string, AccountSyncDO>();
+  return {
+    idFromName(name: string) {
+      return { name };
+    },
+    get(id: { name: string }) {
+      let instance = instances.get(id.name);
+      if (!instance) {
+        const state = { id, storage: new FakeStorage() } as never;
+        instance = new AccountSyncDO(state, env);
+        instances.set(id.name, instance);
+      }
+      const bound = instance;
+      return {
+        async fetch(input: string, init?: RequestInit): Promise<Response> {
+          return bound.fetch(new Request(input, init));
+        },
+      };
+    },
+  };
+}
+
+async function setup() {
+  const stores: MemoryStores = createMemoryStores();
+  const queueMessages: WorkMessage[] = [];
+  const doEnv: CoordinatorEnv = {
+    CM_TENANT_ID: TENANT,
+    CM_PROJECT_NUMBER: '433340300416',
+    CM_PROJECT_ID: 'catchment-mirror-test',
+    CM_OAUTH_CLIENT_ID: 'client-1',
+    CM_OAUTH_CLIENT_SECRET: 'secret-1',
+    CM_TOKEN_KEK: KEK,
+    CM_HOSTNAME: 'collector.example.com',
+    CM_TOPIC_ID: 'cm-gmail-events',
+    CM_INGESTION_ENABLED: 'true',
+    __test: { stores, oauthHttp, gmailFetch: makeGmailFetch() },
+  };
+  const env: CollectorEnv = {
+    ...doEnv,
+    ACCOUNT_SYNC: makeNamespace(doEnv) as never,
+    CM_QUEUE: {
+      async send(message: WorkMessage) {
+        queueMessages.push(message);
+      },
+    } as never,
+  };
+  const handlers = createCollectorWorker({
+    stores: { writer: stores, reader: stores },
+    oauthHttp,
+    verifier: {
+      async verify(authorization) {
+        if (!authorization) throw new Error('missing');
+        return { email: 'cm-pubsub-push@catchment-mirror-test.iam.gserviceaccount.com' };
+      },
+    },
+  });
+  const drainQueue = async () => {
+    const pending = queueMessages.splice(0, queueMessages.length);
+    await handlers.queue(
+      {
+        messages: pending.map((body) => ({ body, ack() {}, retry() { throw new Error('unexpected retry'); } })),
+      } as never,
+      env,
+    );
+  };
+  const { key: readerKey } = await issueReaderKey(stores.readerKeyStore, TENANT, 'test-reader');
+  return { stores, env, handlers, drainQueue, queueMessages, readerKey };
+}
+
+async function bindAccount(ctx: Awaited<ReturnType<typeof setup>>) {
+  const invite = await new InviteCodec(KEK).issue(EMAIL, TENANT);
+  const start = await ctx.handlers.fetch(
+    new Request(`https://collector.example.com/connect/start?invite=${encodeURIComponent(invite)}`),
+    ctx.env,
+  );
+  expect(start.status).toBe(302);
+  const authorizeUrl = start.headers.get('location') as string;
+  const state = new URL(authorizeUrl).searchParams.get('state') as string;
+  const callback = await ctx.handlers.fetch(
+    new Request(`https://collector.example.com/oauth/callback?code=code-1&state=${encodeURIComponent(state)}`),
+    ctx.env,
+  );
+  expect(callback.status).toBe(200);
+  const page = await callback.text();
+  expect(page).toContain(EMAIL);
+  expect(page).toContain('INBOX');
+  const form = new FormData();
+  form.set('accountId', SUB);
+  form.set('sharedAccount', 'no');
+  const confirm = await ctx.handlers.fetch(
+    new Request('https://collector.example.com/connect/confirm', { method: 'POST', body: form }),
+    ctx.env,
+  );
+  expect(confirm.status).toBe(200);
+  expect((await ctx.stores.registry.getAccount(TENANT, SUB))?.status).toBe('bound');
+}
+
+describe('collector worker — end to end (fakes at every boundary)', () => {
+  it('bind → reconcile backfill → read answer → push sync → health → revoke purge', async () => {
+    const ctx = await setup();
+    await bindAccount(ctx);
+
+    // The bind queued a reconcile; draining it runs the DO backfill.
+    await ctx.drainQueue();
+    const read = () =>
+      ctx.handlers.fetch(
+        new Request('https://collector.example.com/read', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
+          body: JSON.stringify({ feed: 'mail', accountId: SUB }),
+        }),
+        ctx.env,
+      );
+    const first = await read();
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as { kind: string; items: { id: string }[] };
+    expect(firstBody.kind).toBe('answer');
+    expect(firstBody.items.map((i) => i.id)).toEqual(['msg-1']);
+
+    // A verified push enqueues a sync; draining applies the history delta.
+    const data = btoa(JSON.stringify({ emailAddress: EMAIL, historyId: '101' }));
+    const push = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/pubsub/push', {
+        method: 'POST',
+        headers: { authorization: 'Bearer jwt', 'content-type': 'application/json' },
+        body: JSON.stringify({ message: { data, messageId: 'pm-1' } }),
+      }),
+      ctx.env,
+    );
+    expect(push.status).toBe(200);
+    await ctx.drainQueue();
+    const second = await read();
+    const secondBody = (await second.json()) as { items: { id: string }[] };
+    expect(secondBody.items.map((i) => i.id).sort()).toEqual(['msg-1', 'msg-2']);
+
+    // Health: reader-key gated, freshness present, NO timing fields.
+    const health = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/health', {
+        headers: { authorization: `Bearer ${ctx.readerKey}` },
+      }),
+      ctx.env,
+    );
+    expect(health.status).toBe(200);
+    const healthText = await health.text();
+    expect(healthText).not.toMatch(/duration|latency|elapsed/i);
+    const healthBody = JSON.parse(healthText) as { authorizedUserCount: number; unknownIdentities: string[] };
+    expect(healthBody.authorizedUserCount).toBe(1);
+    expect(healthBody.unknownIdentities).toEqual([]);
+
+    // Revoke: freeze + token destroyed + purge drains the cache.
+    const revoke = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/revoke', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
+        body: JSON.stringify({ accountId: SUB }),
+      }),
+      ctx.env,
+    );
+    expect(revoke.status).toBe(200);
+    expect((await ctx.stores.registry.getAccount(TENANT, SUB))?.status).toBe('revoked');
+    expect(await ctx.stores.tokenStore.getTokenRecord(TENANT, SUB)).toBeUndefined();
+    await ctx.drainQueue();
+    expect(await ctx.stores.tenantStore.listByAccount(TENANT, SUB, 'mail')).toEqual([]);
+    const auditTypes = (await ctx.stores.auditLog.list(TENANT)).map((e) => e.type);
+    expect(auditTypes).toContain('revocation-freeze');
+    expect(auditTypes).toContain('purge-complete');
+  });
+
+  it('read without a reader key is an identical 401', async () => {
+    const ctx = await setup();
+    const res = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ feed: 'mail', accountId: SUB }),
+      }),
+      ctx.env,
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('connect start without an invite is a 400; unknown route is a 404', async () => {
+    const ctx = await setup();
+    const noInvite = await ctx.handlers.fetch(new Request('https://collector.example.com/connect/start'), ctx.env);
+    expect(noInvite.status).toBe(400);
+    const missing = await ctx.handlers.fetch(new Request('https://collector.example.com/nope'), ctx.env);
+    expect(missing.status).toBe(404);
+  });
+});

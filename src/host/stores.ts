@@ -1,0 +1,21 @@
+/**
+ * The store bundle every host component wires against: one of each
+ * store interface. Production builds it from Firestore (separately
+ * per service account); tests build it from memory. Components depend
+ * on this shape, never on a concrete store.
+ */
+
+import type { AuditLog } from '../auth/audit.js';
+import type { AccountRegistry, StateStore } from '../auth/oauth.js';
+import type { TokenRecordStore } from '../auth/token-vault.js';
+import type { TenantStore } from '../store/firestore.js';
+import type { ReaderKeyStore } from './reader-keys.js';
+
+export interface StoreBundle {
+  tenantStore: TenantStore;
+  tokenStore: TokenRecordStore;
+  stateStore: StateStore;
+  registry: AccountRegistry;
+  auditLog: AuditLog;
+  readerKeyStore: ReaderKeyStore;
+}
