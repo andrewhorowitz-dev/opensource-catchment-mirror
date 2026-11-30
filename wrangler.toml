@@ -56,11 +56,6 @@ CM_FIRESTORE_LOCATION = "nam5"
 # derive from this value.
 CM_HOSTNAME = "catchmentmirror.andrewdhorowitz.com"
 CM_INGESTION_ENABLED = "true"
-# TEMPORARY (Nov 30, 2026): diagnostic — connect-flow failures return
-# the sanitized error name/message instead of the bare "request
-# failed" (see src/host/debug-error.ts). REVERT: remove this line and
-# redeploy immediately after the callback failure is diagnosed.
-CM_DEBUG_CONNECT_ERRORS = "1"
 
 # Secrets — deposited at deploy time via `wrangler secret put`, NEVER
 # committed (see docs/deploy-runbook.md):
