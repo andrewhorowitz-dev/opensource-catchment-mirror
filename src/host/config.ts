@@ -100,6 +100,13 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_READER_SA?: string;
   CM_PUBSUB_PUSH_SA?: string;
   CM_INGESTION_ENABLED?: string;
+  /**
+   * TEMPORARY diagnostic gate (Nov 30, 2026): exactly "1" makes
+   * connect-flow failures surface the sanitized error name/message
+   * (see debug-error.ts). Absent/other = the §8.2 minimal surface.
+   * Remove together with the diagnostic, right after diagnosis.
+   */
+  CM_DEBUG_CONNECT_ERRORS?: string;
   CM_OAUTH_CLIENT_SECRET?: string;
   CM_TOKEN_KEK?: string;
   CM_INGEST_SA_KEY?: string;
