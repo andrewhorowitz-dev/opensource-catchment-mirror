@@ -7,22 +7,22 @@
  * (§13.1) — validateHostPolicy enforces both rules mechanically.
  *
  * Settled ceilings:
+ *  - mail:              trimmed once 3 days old (ruled Nov 30, 2026)
  *  - completed tasks:   trimmed once 3 days old
  *  - calendar events:   trimmed once more than a week past their end
  *  - notes:             trimmed after 30 days unmodified
  *
- * MAIL IS THE EXCEPTION — spec/repo disagreement, flagged at Phase 1:
- * spec §13.2 leaves the mail ceiling OPEN ("No ceiling set; see §20.
- * Do not invent one") and §20.1 records that Andrew's ruling is still
- * required. The Phase 0 skeleton hard-coded 3 days as a system-max
- * ceiling for mail, which the spec does not authorize. Resolution
- * shipped in Phase 1: mail has NO system-max ceiling (Infinity below);
- * the skeleton's 3-day value survives only as the module-config
- * DEFAULT (RETENTION_DEFAULTS_MS) that applies when a host declares no
- * mail limit of its own. A host may configure mail retention above or
- * below 3 days until Andrew rules; the default keeps the cache bounded
- * in the meantime. Do not "fix" this back into a ceiling without the
- * §20.1 ruling.
+ * MAIL — RULED by Andrew, Nov 30, 2026: cached mail is kept up to
+ * 3 days old. That ruling resolves the open question at spec
+ * §13.2/§20.1 for mail: the mail ceiling is 3 days. History: §13.2
+ * originally left the mail ceiling open ("No ceiling set; see §20. Do
+ * not invent one") while the Phase 0 skeleton had hard-coded 3 days
+ * as a system-max ceiling, which the spec did not authorize; Phase 1
+ * therefore shipped mail with NO system-max entry (Infinity below)
+ * and the 3-day value as the module-config DEFAULT
+ * (RETENTION_DEFAULTS_MS). Andrew's ruling adopts that 3-day value as
+ * the mail ceiling — the default now stands as his ruling, not as an
+ * open disagreement or a repo fallback.
  */
 
 import type { CachedItem, FeedId } from './types.js';
@@ -31,7 +31,8 @@ export const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * System-max retention per feed, in milliseconds. Mail is Infinity:
- * the ceiling is OPEN per spec §13.2/§20.1 (see header note).
+ * no system-max entry — the ruled 3-day mail ceiling (Andrew,
+ * Nov 30, 2026) is carried by the module default below (see header).
  */
 export const RETENTION_CEILINGS_MS: Readonly<Record<FeedId, number>> = {
   mail: Number.POSITIVE_INFINITY,
@@ -43,8 +44,8 @@ export const RETENTION_CEILINGS_MS: Readonly<Record<FeedId, number>> = {
 /**
  * Default retention per feed, applied when a host declares no limit
  * for that feed. For tasks/calendar/notes the default equals the
- * ceiling. For mail the default is the Phase 0 value (3 days) — a
- * bounded default, NOT a ceiling (see header note).
+ * ceiling. For mail the default is 3 days — the ceiling Andrew ruled
+ * on Nov 30, 2026 (see header note).
  */
 export const RETENTION_DEFAULTS_MS: Readonly<Record<FeedId, number>> = {
   mail: 3 * DAY_MS,
@@ -53,7 +54,7 @@ export const RETENTION_DEFAULTS_MS: Readonly<Record<FeedId, number>> = {
   notes: 30 * DAY_MS,
 };
 
-/** The mail module-config default (3 days), pending the §20.1 ruling. */
+/** The mail module-config default (3 days) — Andrew's ruled mail ceiling, Nov 30, 2026. */
 export const MAIL_RETENTION_DEFAULT_MS = RETENTION_DEFAULTS_MS.mail;
 
 /** A host's declared retention policy: per-feed limits in milliseconds. */
@@ -96,7 +97,8 @@ export function validateHostPolicy(policy: RetentionPolicy): void {
 
 /** The effective limit for a feed under a host policy: the host's limit,
  *  or the feed's default where the host declared none. (For mail the
- *  fallback is the 3-day module default, not a ceiling — see header.) */
+ *  fallback is the 3-day module default — Andrew's ruled ceiling;
+ *  see header.) */
 export function effectiveLimitMs(policy: RetentionPolicy, feed: FeedId): number {
   return policy[feed] ?? RETENTION_DEFAULTS_MS[feed];
 }

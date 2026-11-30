@@ -223,7 +223,7 @@ The common code enforces retention ceilings. A host may configure **lower** limi
 | Completed tasks | Trimmed once 3 days old |
 | Calendar events | Trimmed once more than a week past |
 | Notes | Trimmed after 30 days unmodified |
-| Mail | **Open** — no ceiling set; see §20. Do not invent one. |
+| Mail | Trimmed once 3 days old (ruled by Andrew, Nov 30, 2026; §20.1 resolved) |
 
 ### 13.3 Sensitivity class for minors' data
 
@@ -319,7 +319,7 @@ Each phase ships with its privacy-policy update in the same pass (§16) and pass
 
 ## 20. Open questions
 
-1. **Mail retention ceiling.** No ceiling has been set for mail (§13.2). Andrew's ruling required; nothing is invented here in the meantime.
+1. **Mail retention ceiling.** RESOLVED Nov 30, 2026: Andrew ruled that mail is kept up to 3 days old; the §13.2 ceiling for mail is 3 days.
 2. **Notes store.** Docs/Drive is assumed (§3.4); Google Keep is impossible (no consumer API). Confirm the store before Phase 4.
 3. **Package name.** Unsettled. Must clear trademark and Google-branding checks before it hardens into a repo, Worker, or consent screen (§18).
 4. **Project placement.** family-routines-app is assumed (consent screen In Production, billing enabled, co-location requirement §7). Confirm before Phase 1.
