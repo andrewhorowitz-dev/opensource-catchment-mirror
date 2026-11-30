@@ -18,9 +18,9 @@
  * BURST_THRESHOLD — the update count above which a batch is chunked
  * and interleaved under the anti-starvation rule (spec §12).
  *
- * TODO: value not yet decided. 50 is a placeholder chosen for the
- * skeleton; the settled value is set from observed burst sizes
- * (spec §20.6) before Phase 1 ships.
+ * Settled value: 50 (Andrew's ruling, Nov 29, 2026; spec §20.6 closed
+ * at Phase 1 build time). A batch carrying more than 50 updates is a
+ * burst and drains slice-by-slice behind ordinary work.
  */
 export const BURST_THRESHOLD = 50;
 

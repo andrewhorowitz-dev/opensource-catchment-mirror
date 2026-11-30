@@ -61,7 +61,11 @@ export class MailModule implements FeedModule {
       return this.watchState;
     }
     this.watchState = await this.deps.client.watch(this.deps.topicName);
-    await this.deps.coordinator.advanceCursors('mail', { historyId: this.watchState.historyId });
+    // The watch's historyId is NEVER adopted as the sync cursor: the
+    // cursor advances only through sync/re-baseline. Adopting it here
+    // would silently skip the bounded re-baseline a fresh bind needs
+    // (§9.3) — and, on renewal, any changes between the stored cursor
+    // and the watch's current position.
     return this.watchState;
   }
 

@@ -58,9 +58,22 @@ describe('host policy validation', () => {
   });
 
   it('rejects a host limit above the system-max ceiling', () => {
-    expect(() => validateHostPolicy({ mail: RETENTION_CEILINGS_MS.mail + 1 })).toThrow(
+    expect(() => validateHostPolicy({ tasks: RETENTION_CEILINGS_MS.tasks + 1 })).toThrow(
       RetentionPolicyError,
     );
+  });
+
+  it('mail has no system-max ceiling (spec §13.2/§20.1: open, ruling pending)', () => {
+    // The Phase 0 skeleton hard-coded 3 days as a mail ceiling; the spec
+    // leaves the mail ceiling open, so a host limit above 3 days is
+    // accepted until Andrew rules. The 3-day value is only the default.
+    expect(RETENTION_CEILINGS_MS.mail).toBe(Number.POSITIVE_INFINITY);
+    expect(() => validateHostPolicy({ mail: 30 * DAY_MS })).not.toThrow();
+  });
+
+  it('mail falls back to the 3-day module default when undeclared', () => {
+    expect(effectiveLimitMs({}, 'mail')).toBe(3 * DAY_MS);
+    expect(effectiveLimitMs({ mail: 7 * DAY_MS }, 'mail')).toBe(7 * DAY_MS);
   });
 
   it('accepts a host limit below the ceiling', () => {
