@@ -69,6 +69,12 @@ describe('mail watch', () => {
     await mail.ensureWatch();
     expect(client.watchCalls).toHaveLength(2);
   });
+
+  it('does NOT adopt the watch historyId as the sync cursor (regression: fresh binds must still re-baseline)', async () => {
+    const { coordinator, mail } = setup();
+    await mail.ensureWatch();
+    expect((await coordinator.getCursors()).historyId).toBeUndefined();
+  });
 });
 
 describe('mail incremental sync', () => {

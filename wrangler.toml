@@ -2,9 +2,18 @@
 # This file is configuration only: nothing is deployed from the repository's CI.
 # A deployment additionally requires the operator's own Google Cloud project,
 # OAuth client, and Cloudflare account — see README.md ("code, not compliance").
+#
+# Phase 1 collector additions below. The HOSTNAME is UNSETTLED
+# (worksheet ledger L4; see docs/deploy-runbook.md). `workers_dev =
+# true` keeps the workers.dev route available for staging only; a
+# production deploy binds a route on a Google-verified custom domain
+# once the hostname decision lands. CM_HOSTNAME in [vars] is the
+# single config value the redirect URI and the Pub/Sub push endpoint
+# derive from.
 name = "catchment-mirror"
 main = "src/index.ts"
 compatibility_date = "2024-11-01"
+workers_dev = true
 
 [durable_objects]
 bindings = [{ name = "ACCOUNT_SYNC", class_name = "AccountSyncDO" }]
@@ -12,3 +21,41 @@ bindings = [{ name = "ACCOUNT_SYNC", class_name = "AccountSyncDO" }]
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["AccountSyncDO"]
+
+# Work queue (§12): sync / reconcile / renew-watch / purge, drained in
+# priority order inside the consumer (active > backfill > purge).
+[[queues.producers]]
+binding = "CM_QUEUE"
+queue = "cm-work"
+
+[[queues.consumers]]
+queue = "cm-work"
+max_batch_size = 10
+max_retries = 5
+
+# Daily watch-renewal sweep (§3.1); hourly reconciliation is armed
+# per-account by Durable Object alarms, not by cron.
+[triggers]
+crons = ["17 6 * * *"]
+
+[vars]
+CM_TENANT_ID = "andrew"
+CM_PROJECT_NUMBER = "433340300416"
+# PLACEHOLDER — the GCP project ID string is unconfirmed (the console
+# display name is "catchment-mirror"). Set the real ID at deploy.
+CM_PROJECT_ID = "PROJECT_ID_UNSET"
+CM_OAUTH_CLIENT_ID = "433340300416-ckeu43cpjeu7dan0tbuldqqpo0b79b8d.apps.googleusercontent.com"
+CM_TOPIC_ID = "cm-gmail-events"
+CM_FIRESTORE_LOCATION = "nam5"
+# PLACEHOLDER — hostname decision (ledger L4) is the operator's.
+# RFC 2606 .invalid fails loudly rather than silently pointing OAuth
+# at a guessed domain.
+CM_HOSTNAME = "collector.invalid"
+CM_INGESTION_ENABLED = "true"
+
+# Secrets — deposited at deploy time via `wrangler secret put`, NEVER
+# committed (see docs/deploy-runbook.md):
+#   CM_OAUTH_CLIENT_SECRET  OAuth web client secret (deposited via the secure path)
+#   CM_TOKEN_KEK            base64 32-byte key-encryption key (generated at deploy)
+#   CM_INGEST_SA_KEY        cm-ingest-writer service-account key JSON
+#   CM_READER_SA_KEY        cm-reader service-account key JSON

@@ -1,0 +1,133 @@
+import { describe, expect, it } from 'vitest';
+import { MemoryAuditLog } from '../src/auth/audit.js';
+import {
+  ConnectError,
+  ConnectFlow,
+  GoogleOAuthClient,
+  InviteCodec,
+  MemoryAccountRegistry,
+  MemoryStateStore,
+  type GoogleOAuthHttp,
+} from '../src/auth/oauth.js';
+import { MemoryTokenRecordStore, TokenVault } from '../src/auth/token-vault.js';
+
+const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
+const TENANT = 'andrew';
+
+function fakeHttp(identity: { sub: string; email: string; email_verified: boolean }): GoogleOAuthHttp {
+  return {
+    async tokenRequest(params) {
+      if (params.grant_type === 'refresh_token') {
+        return { access_token: 'at-refreshed', expires_in: 3600 };
+      }
+      return { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600 };
+    },
+    async userinfo() {
+      return identity;
+    },
+  };
+}
+
+async function setup(identity = { sub: 'sub-1', email: 'fourpshot@gmail.com', email_verified: true }) {
+  const audit = new MemoryAuditLog();
+  const registry = new MemoryAccountRegistry();
+  const vault = new TokenVault({
+    store: new MemoryTokenRecordStore(),
+    kekBase64: KEK,
+    exchanger: { async refresh() { return { accessToken: 'x', expiresAt: Date.now() + 3600_000 }; } },
+  });
+  const oauth = new GoogleOAuthClient({
+    clientId: 'client-1',
+    clientSecret: 'secret-1',
+    redirectUri: 'https://collector.invalid/oauth/callback',
+    http: fakeHttp(identity),
+  });
+  const invites = new InviteCodec(KEK);
+  const flow = new ConnectFlow({
+    oauth,
+    invites,
+    states: new MemoryStateStore(),
+    registry,
+    vault,
+    audit,
+    retentionPolicy: {},
+  });
+  const invite = await invites.issue('fourpshot@gmail.com', TENANT);
+  return { flow, invites, registry, audit, vault, invite };
+}
+
+function stateFrom(authorizeUrl: string): string {
+  return new URL(authorizeUrl).searchParams.get('state') as string;
+}
+
+describe('ConnectFlow (§4)', () => {
+  it('begin rejects a tampered or unknown invite', async () => {
+    const { flow } = await setup();
+    await expect(flow.begin('bogus.code')).rejects.toBeInstanceOf(ConnectError);
+    await expect(flow.begin('bogus.code')).rejects.toMatchObject({ reason: 'invalid-invite' });
+  });
+
+  it('invite codec rejects a code with a flipped character', async () => {
+    const { invites, invite } = await setup();
+    const tampered = invite.slice(0, -1) + (invite.endsWith('A') ? 'B' : 'A');
+    await expect(invites.verify(tampered)).resolves.toBeNull();
+  });
+
+  it('happy path: callback → pending with cache statements; confirm → bound; audit written', async () => {
+    const { flow, registry, audit, invite } = await setup();
+    const { authorizeUrl } = await flow.begin(invite);
+    expect(authorizeUrl).toContain('access_type=offline');
+    expect(authorizeUrl).toContain('scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.readonly');
+    const pending = await flow.handleCallback('code-1', stateFrom(authorizeUrl));
+    expect(pending.accountId).toBe('sub-1');
+    expect(pending.email).toBe('fourpshot@gmail.com');
+    expect(pending.statements).toHaveLength(1);
+    expect(pending.statements[0]?.caches).toContain('INBOX');
+    expect(pending.statements[0]?.retention).toContain('3 days');
+    expect(pending.sharedAccountQuestion.length).toBeGreaterThan(0);
+    // Pending is not bound: nothing may sync yet.
+    expect((await registry.getAccount(TENANT, 'sub-1'))?.status).toBe('pending');
+    const bound = await flow.confirm('sub-1', TENANT, false);
+    expect(bound.status).toBe('bound');
+    expect(bound.sharedAccount).toBe(false);
+    const types = (await audit.list(TENANT)).map((e) => e.type);
+    expect(types).toEqual(['bind-pending', 'bind']);
+  });
+
+  it('state is one-time: replaying the callback state is rejected', async () => {
+    const { flow, invite } = await setup();
+    const { authorizeUrl } = await flow.begin(invite);
+    const state = stateFrom(authorizeUrl);
+    await flow.handleCallback('code-1', state);
+    await expect(flow.handleCallback('code-1', state)).rejects.toMatchObject({ reason: 'invalid-state' });
+  });
+
+  it('email mismatch is rejected and audited as bind-rejected', async () => {
+    const { flow, audit, invite } = await setup({ sub: 'sub-9', email: 'someone-else@example.com', email_verified: true });
+    const { authorizeUrl } = await flow.begin(invite);
+    await expect(flow.handleCallback('code-1', stateFrom(authorizeUrl))).rejects.toMatchObject({
+      reason: 'email-mismatch',
+    });
+    expect((await audit.list(TENANT)).map((e) => e.type)).toEqual(['bind-rejected']);
+  });
+
+  it('unverified email is rejected and audited', async () => {
+    const { flow, audit, invite } = await setup({ sub: 'sub-2', email: 'fourpshot@gmail.com', email_verified: false });
+    const { authorizeUrl } = await flow.begin(invite);
+    await expect(flow.handleCallback('code-1', stateFrom(authorizeUrl))).rejects.toMatchObject({
+      reason: 'unverified-email',
+    });
+    expect((await audit.list(TENANT)).map((e) => e.type)).toEqual(['bind-rejected']);
+  });
+
+  it('authorize URL requests exactly the mail scope plus identity scopes', async () => {
+    const { flow, invite } = await setup();
+    const { authorizeUrl } = await flow.begin(invite);
+    const scope = new URL(authorizeUrl).searchParams.get('scope') ?? '';
+    expect(scope.split(' ').sort()).toEqual([
+      'email',
+      'https://www.googleapis.com/auth/gmail.readonly',
+      'openid',
+    ]);
+  });
+});

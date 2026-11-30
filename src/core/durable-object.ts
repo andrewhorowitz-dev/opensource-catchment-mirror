@@ -1,22 +1,59 @@
 /**
  * AccountSyncDO — the Durable Object binding for one tenant-account
- * (spec §7). This class is the thin Cloudflare shell: storage and
- * alarms come from the runtime; all behavior lives in
- * AccountCoordinator so it can be tested without the runtime.
+ * (spec §7). One Object per tenant-account: it serializes all syncs
+ * for its account (single-writer), holds the hot cache in front of
+ * Firestore, serves the read contract, and owns the hourly
+ * reconciliation wake-up via its alarm (jittered, §10.3).
  *
- * The DO also owns the hourly reconciliation wake-up via its alarm,
- * scheduled with the jittered interval from §10.3.
+ * The Object's identity comes from its name — `${tenantId}:${accountId}`
+ * via idFromName — never from request data. Behavior lives in
+ * AccountCoordinator + the account engine so it can be tested without
+ * the runtime; this class is the Cloudflare shell plus wiring.
+ *
+ * Routes (internal — reached only through the Worker surface, never
+ * directly by clients):
+ *   GET  /health                  freshness verdict + signals
+ *   POST /sync {kind}             kind: sync | reconcile | renew-watch | purge
+ *   POST /read {feed}             the §11 read contract for one feed
+ *   POST /revoke                  freeze the account (§9.4)
+ *   POST /schedule-reconciliation arm the next jittered alarm
  */
 
 import { AccountCoordinator, type KeyValueStorage } from './coordinator.js';
 import { nextReconciliationDelayMs } from './jitter.js';
-import type { AccountId, TenantId } from './types.js';
+import { ReadService } from './read.js';
+import { isReadContractError } from './errors.js';
+import type { RetentionPolicy } from './retention.js';
+import type { AccountId, FeedId, TenantId } from './types.js';
+import { GoogleOAuthClient, type GoogleOAuthHttp } from '../auth/oauth.js';
+import { TokenVault, TokenDeadError } from '../auth/token-vault.js';
+import { buildAccountEngine, type AccountEngine } from '../host/engine.js';
+import type { StoreBundle } from '../host/stores.js';
+import { fetchGoogleOAuthHttp } from '../host/google-http.js';
+import {
+  configFromEnv,
+  redirectUri,
+  secretsFromEnv,
+  type CollectorEnv,
+} from '../host/config.js';
+import { createFirestoreStores } from '../store/firestore-rest.js';
 
-export interface CoordinatorEnv {
-  /** Tenant the owning deployment serves. Set by the host's wiring. */
-  CM_TENANT_ID?: string;
-  /** Account (`sub`) this Object instance is bound to. */
-  CM_ACCOUNT_ID?: string;
+type FirestoreStores = StoreBundle;
+
+export interface CoordinatorEnv extends CollectorEnv {
+  /** Host-declared retention policy (module configuration, §13.1). */
+  CM_RETENTION_POLICY?: RetentionPolicy;
+  /**
+   * Test-only injection points (object-valued env cannot be set by
+   * wrangler; production deploys never carry this). Lets the test
+   * suite run the real Object against in-memory stores and fake
+   * Google transports.
+   */
+  __test?: {
+    stores?: FirestoreStores;
+    oauthHttp?: GoogleOAuthHttp;
+    gmailFetch?: typeof fetch;
+  };
 }
 
 class DOStorageAdapter implements KeyValueStorage {
@@ -34,18 +71,71 @@ class DOStorageAdapter implements KeyValueStorage {
 
 export class AccountSyncDO implements DurableObject {
   private readonly coordinator: AccountCoordinator;
+  private engine: AccountEngine | null = null;
+  private readService: ReadService | null = null;
+  private stores: FirestoreStores | null = null;
+  readonly tenantId: TenantId;
+  readonly accountId: AccountId;
 
   constructor(
     private readonly state: DurableObjectState,
-    env: CoordinatorEnv,
+    private readonly env: CoordinatorEnv,
   ) {
-    const tenantId = (env.CM_TENANT_ID ?? 'unknown-tenant') as TenantId;
-    const accountId = (env.CM_ACCOUNT_ID ?? 'unknown-account') as AccountId;
+    const name = state.id.name ?? '';
+    const [nameTenant, nameAccount] = name.split(':');
+    this.tenantId = (nameTenant || env.CM_TENANT_ID || 'unknown-tenant') as TenantId;
+    this.accountId = (nameAccount || env.CM_ACCOUNT_ID || 'unknown-account') as AccountId;
     this.coordinator = new AccountCoordinator(
-      tenantId,
-      accountId,
+      this.tenantId,
+      this.accountId,
       new DOStorageAdapter(state.storage),
     );
+  }
+
+  /** Lazily build the wiring (needs env secrets at call time). */
+  private wiring(): { engine: AccountEngine; readService: ReadService; stores: FirestoreStores } {
+    if (this.engine && this.readService && this.stores) {
+      return { engine: this.engine, readService: this.readService, stores: this.stores };
+    }
+    const cfg = configFromEnv(this.env);
+    const secrets = secretsFromEnv(this.env);
+    const stores =
+      this.env.__test?.stores ??
+      createFirestoreStores({
+        projectId: cfg.projectId,
+        saKeyJson: secrets.ingestSaKeyJson,
+        slotName: 'CM_INGEST_SA_KEY',
+      });
+    const oauth = new GoogleOAuthClient({
+      clientId: cfg.oauthClientId,
+      ...(secrets.oauthClientSecret ? { clientSecret: secrets.oauthClientSecret } : {}),
+      redirectUri: redirectUri(cfg),
+      http: this.env.__test?.oauthHttp ?? fetchGoogleOAuthHttp(),
+    });
+    const vault = new TokenVault({
+      store: stores.tokenStore,
+      ...(secrets.tokenKek ? { kekBase64: secrets.tokenKek } : {}),
+      exchanger: oauth,
+    });
+    this.stores = stores;
+    this.engine = buildAccountEngine({
+      cfg,
+      tenantId: this.tenantId,
+      accountId: this.accountId,
+      coordinator: this.coordinator,
+      stores: { tenantStore: stores.tenantStore, audit: stores.auditLog, registry: stores.registry },
+      vault,
+      oauth,
+      retentionPolicy: this.env.CM_RETENTION_POLICY ?? {},
+      ...(this.env.__test?.gmailFetch ? { fetchFn: this.env.__test.gmailFetch } : {}),
+    });
+    this.readService = new ReadService({
+      coordinator: this.coordinator,
+      fill: async () => {
+        await this.engine?.syncMail();
+      },
+    });
+    return { engine: this.engine, readService: this.readService, stores };
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -54,17 +144,59 @@ export class AccountSyncDO implements DurableObject {
       switch (url.pathname) {
         case '/health': {
           const verdict = await this.coordinator.freshness();
+          const signals = await this.coordinator.getSignals();
           return Response.json({
-            tenantId: this.coordinator.tenantId,
-            accountId: this.coordinator.accountId,
+            tenantId: this.tenantId,
+            accountId: this.accountId,
             revoked: await this.coordinator.isRevoked(),
             freshness: verdict,
+            lastSuccessfulSyncAt: signals.lastSuccessfulSyncAt,
+            lastFailedSyncAt: signals.lastFailedSyncAt,
+            consecutiveFailures: signals.consecutiveFailures,
           });
         }
         case '/revoke': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           const notice = await this.coordinator.revoke('user');
           return Response.json(notice);
+        }
+        case '/sync': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          const body = (await request.json().catch(() => ({}))) as { kind?: string };
+          const { engine, stores } = this.wiring();
+          switch (body.kind) {
+            case 'renew-watch':
+              await engine.ensureWatch();
+              return Response.json({ ok: true, kind: 'renew-watch' });
+            case 'reconcile': {
+              const summary = await engine.reconcile();
+              return Response.json({ ok: true, kind: 'reconcile', ...summary });
+            }
+            case 'purge': {
+              const purged = await stores.tenantStore.purgeAccount(this.tenantId, this.accountId);
+              await this.coordinator.purgeLocal();
+              return Response.json({ ok: true, kind: 'purge', purged });
+            }
+            default: {
+              const summary = await engine.syncMail();
+              return Response.json({ ok: true, kind: 'sync', ...summary });
+            }
+          }
+        }
+        case '/read': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          const body = (await request.json().catch(() => ({}))) as { feed?: FeedId };
+          if (!body.feed) return Response.json({ error: 'feed required' }, { status: 400 });
+          const { readService } = this.wiring();
+          try {
+            const items = await readService.read(body.feed);
+            return Response.json({ kind: 'answer', items });
+          } catch (err) {
+            if (isReadContractError(err)) {
+              return Response.json({ kind: 'error', code: err.code });
+            }
+            throw err;
+          }
         }
         case '/schedule-reconciliation': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
@@ -76,17 +208,29 @@ export class AccountSyncDO implements DurableObject {
           return new Response('not found', { status: 404 });
       }
     } catch (err) {
+      // A dead refresh token is a first-class signal, not a generic
+      // failure: the Worker turns it into the §9.4 revocation path.
+      if (err instanceof TokenDeadError) {
+        return Response.json({ kind: 'error', code: 'TOKEN_DEAD' }, { status: 409 });
+      }
       // Identical, minimal rejection surface (spec §8.2): no oracles.
       return Response.json({ error: 'request failed' }, { status: 500 });
     }
   }
 
   async alarm(): Promise<void> {
-    // Reconciliation itself is host wiring (it enqueues sync work via
-    // the queue). Here the Object guarantees the cadence: reschedule
-    // the next wake-up with fresh jitter, whether or not the host's
-    // reconciliation hook is attached.
+    // Reschedule FIRST with fresh jitter, so a failing reconciliation
+    // never kills the cadence (§10.3).
     const at = Date.now() + nextReconciliationDelayMs();
     await this.state.storage.setAlarm(at);
+    try {
+      const cfg = configFromEnv(this.env);
+      if (!cfg.ingestionEnabled) return;
+      if (await this.coordinator.isRevoked()) return;
+      const { engine } = this.wiring();
+      await engine.reconcile();
+    } catch {
+      await this.coordinator.recordSyncFailure();
+    }
   }
 }

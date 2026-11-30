@@ -1,0 +1,449 @@
+/**
+ * The OAuth connect flow (spec §4) — built like sign-in, because
+ * binding an account to a tenant is an attack surface:
+ *
+ *  - Invite-only (§6.3): a connect can only start from an operator
+ *    invite code, issued for one email address, HMAC-signed with a
+ *    key derived from the KEK and expiring. The gate is the
+ *    enforcement mechanism behind "not offered yet".
+ *  - Strict state/nonce validation: every authorization request
+ *    carries a random state recorded server-side; the callback must
+ *    present it exactly once (take = read + delete, so a replayed
+ *    callback fails).
+ *  - Identity is keyed by the Google `sub` ID, never the email
+ *    string. The email on the Google identity must match the invited
+ *    email, or the bind is rejected and audited.
+ *  - Explicit confirmation: the callback does NOT complete the bind.
+ *    It stores the refresh token sealed in the vault, marks the
+ *    account "pending", and returns a confirmation payload showing
+ *    exactly which account is being bound, what will be cached per
+ *    feed and for how long, and the "is this account used by anyone
+ *    else?" prompt (§4, Trust & Safety M1). Only confirm() binds.
+ *  - An audit record is written for every step (§4).
+ *
+ * The flow requests exactly the mail module's scopes for Phase 1
+ * (§14.4): gmail.readonly, nothing else.
+ */
+
+import type { AccountId, FeedId, TenantId } from '../core/types.js';
+import { DAY_MS, effectiveLimitMs, type RetentionPolicy } from '../core/retention.js';
+import { MAIL_SCOPES } from '../feeds/mail/mail.js';
+import type { AuditLog } from './audit.js';
+import {
+  base64Decode,
+  base64UrlDecode,
+  base64UrlEncode,
+  hkdfSha256,
+  hmacSha256,
+  randomBytes,
+  timingSafeEqual,
+} from './crypto.js';
+import { MissingSecretError, TokenDeadError, type TokenVault } from './token-vault.js';
+
+// --- Google OAuth client ---------------------------------------------------
+
+export interface GoogleTokens {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number;
+}
+
+export interface GoogleIdentity {
+  sub: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+/** The two Google endpoints the flow needs, injectable for tests. */
+export interface GoogleOAuthHttp {
+  /** POST to the token endpoint (code exchange or refresh). */
+  tokenRequest(params: Record<string, string>): Promise<Record<string, unknown>>;
+  /** GET the OpenID userinfo endpoint with an access token. */
+  userinfo(accessToken: string): Promise<Record<string, unknown>>;
+}
+
+export class GoogleOAuthClient {
+  constructor(
+    private readonly deps: {
+      clientId: string;
+      clientSecret?: string;
+      redirectUri: string;
+      http: GoogleOAuthHttp;
+      now?: () => number;
+    },
+  ) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  private clientSecret(): string {
+    if (!this.deps.clientSecret) throw new MissingSecretError('CM_OAUTH_CLIENT_SECRET');
+    return this.deps.clientSecret;
+  }
+
+  buildAuthorizeUrl(state: string, loginHintEmail: string): string {
+    const params = new URLSearchParams({
+      client_id: this.deps.clientId,
+      redirect_uri: this.deps.redirectUri,
+      response_type: 'code',
+      scope: [...MAIL_SCOPES, 'openid', 'email'].join(' '),
+      access_type: 'offline',
+      prompt: 'consent',
+      include_granted_scopes: 'false',
+      state,
+      login_hint: loginHintEmail,
+    });
+    return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+  }
+
+  async exchangeCode(code: string): Promise<GoogleTokens> {
+    const body = await this.deps.http.tokenRequest({
+      code,
+      client_id: this.deps.clientId,
+      client_secret: this.clientSecret(),
+      redirect_uri: this.deps.redirectUri,
+      grant_type: 'authorization_code',
+    });
+    return this.parseTokens(body, true);
+  }
+
+  /** The TokenExchanger the vault uses for refresh. */
+  async refresh(refreshToken: string): Promise<{ accessToken: string; expiresAt: number }> {
+    let body: Record<string, unknown>;
+    try {
+      body = await this.deps.http.tokenRequest({
+        refresh_token: refreshToken,
+        client_id: this.deps.clientId,
+        client_secret: this.clientSecret(),
+        grant_type: 'refresh_token',
+      });
+    } catch (err) {
+      if (err instanceof Error && /invalid_grant/.test(err.message)) throw new TokenDeadError();
+      throw err;
+    }
+    if (body.error === 'invalid_grant') throw new TokenDeadError();
+    const tokens = this.parseTokens(body, false);
+    return { accessToken: tokens.accessToken, expiresAt: tokens.expiresAt };
+  }
+
+  private parseTokens(body: Record<string, unknown>, requireRefresh: boolean): GoogleTokens {
+    if (typeof body.access_token !== 'string') {
+      throw new Error(`token endpoint did not return an access token (error: ${String(body.error ?? 'unknown')})`);
+    }
+    const refreshToken = typeof body.refresh_token === 'string' ? body.refresh_token : undefined;
+    if (requireRefresh && !refreshToken) {
+      throw new Error('token endpoint did not return a refresh token (offline access was not granted)');
+    }
+    const expiresIn = typeof body.expires_in === 'number' ? body.expires_in : 3600;
+    return {
+      accessToken: body.access_token,
+      ...(refreshToken ? { refreshToken } : {}),
+      expiresAt: this.now() + expiresIn * 1000,
+    };
+  }
+
+  async userinfo(accessToken: string): Promise<GoogleIdentity> {
+    const body = await this.deps.http.userinfo(accessToken);
+    if (typeof body.sub !== 'string' || typeof body.email !== 'string') {
+      throw new Error('userinfo response is missing sub/email');
+    }
+    return { sub: body.sub, email: body.email, emailVerified: body.email_verified === true };
+  }
+}
+
+// --- Invite codes (§6.3) -----------------------------------------------------
+
+interface InvitePayload {
+  email: string;
+  tenantId: TenantId;
+  expiresAt: number;
+}
+
+/**
+ * Stateless operator invite codes: base64url(JSON payload) + "." +
+ * base64url(HMAC-SHA256(payload, inviteKey)), where inviteKey is
+ * HKDF-derived from the KEK — so issuing/verifying invites needs the
+ * same operator secret as token custody and no extra slot.
+ */
+export class InviteCodec {
+  private keyBytes: Uint8Array | null = null;
+
+  constructor(private readonly kekBase64?: string) {}
+
+  private async key(): Promise<Uint8Array> {
+    if (!this.kekBase64) throw new MissingSecretError('CM_TOKEN_KEK');
+    if (!this.keyBytes) {
+      this.keyBytes = await hkdfSha256(base64Decode(this.kekBase64), 'catchment-mirror/invite-v1');
+    }
+    return this.keyBytes;
+  }
+
+  async issue(email: string, tenantId: TenantId, ttlMs = 24 * 60 * 60 * 1000, now = Date.now()): Promise<string> {
+    const payload: InvitePayload = { email: email.toLowerCase(), tenantId, expiresAt: now + ttlMs };
+    const body = base64UrlEncode(new TextEncoder().encode(JSON.stringify(payload)));
+    const sig = await hmacSha256(await this.key(), body);
+    return `${body}.${base64UrlEncode(sig)}`;
+  }
+
+  async verify(code: string, now = Date.now()): Promise<InvitePayload | null> {
+    const parts = code.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const expected = await hmacSha256(await this.key(), parts[0]);
+    let given: Uint8Array;
+    try {
+      given = base64UrlDecode(parts[1]);
+    } catch {
+      return null;
+    }
+    if (!timingSafeEqual(expected, given)) return null;
+    let payload: InvitePayload;
+    try {
+      payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0]))) as InvitePayload;
+    } catch {
+      return null;
+    }
+    if (typeof payload.email !== 'string' || typeof payload.expiresAt !== 'number') return null;
+    if (payload.expiresAt <= now) return null;
+    return payload;
+  }
+}
+
+// --- State store ---------------------------------------------------------------
+
+export interface StateRecord {
+  state: string;
+  tenantId: TenantId;
+  inviteEmail: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface StateStore {
+  putState(record: StateRecord): Promise<void>;
+  /** Read AND delete: a state is usable exactly once. */
+  takeState(state: string): Promise<StateRecord | undefined>;
+}
+
+export class MemoryStateStore implements StateStore {
+  private readonly map = new Map<string, StateRecord>();
+  async putState(record: StateRecord): Promise<void> {
+    this.map.set(record.state, record);
+  }
+  async takeState(state: string): Promise<StateRecord | undefined> {
+    const rec = this.map.get(state);
+    this.map.delete(state);
+    return rec;
+  }
+}
+
+// --- Account registry ------------------------------------------------------------
+
+export type AccountStatus = 'pending' | 'bound' | 'revoked';
+
+export interface AccountRecord {
+  tenantId: TenantId;
+  /** Google `sub` ID — the account's identity (§4). */
+  accountId: AccountId;
+  /** Display/contact email at bind time. Never an identity key. */
+  email: string;
+  status: AccountStatus;
+  feeds: FeedId[];
+  /** Answer to "is this account used by anyone else?" (§4). */
+  sharedAccount?: boolean;
+  boundAt?: number;
+}
+
+export interface AccountRegistry {
+  getAccount(tenantId: TenantId, accountId: AccountId): Promise<AccountRecord | undefined>;
+  putAccount(record: AccountRecord): Promise<void>;
+  listAccounts(tenantId: TenantId): Promise<AccountRecord[]>;
+  findByEmail(tenantId: TenantId, email: string): Promise<AccountRecord | undefined>;
+}
+
+export class MemoryAccountRegistry implements AccountRegistry {
+  private readonly map = new Map<string, AccountRecord>();
+  private key(t: TenantId, a: AccountId): string {
+    return `${t}/${a}`;
+  }
+  async getAccount(t: TenantId, a: AccountId) {
+    return this.map.get(this.key(t, a));
+  }
+  async putAccount(record: AccountRecord) {
+    this.map.set(this.key(record.tenantId, record.accountId), record);
+  }
+  async listAccounts(t: TenantId) {
+    return [...this.map.values()].filter((r) => r.tenantId === t);
+  }
+  async findByEmail(t: TenantId, email: string) {
+    const lower = email.toLowerCase();
+    return [...this.map.values()].find((r) => r.tenantId === t && r.email.toLowerCase() === lower);
+  }
+}
+
+// --- The connect flow -------------------------------------------------------------
+
+export interface FeedCacheStatement {
+  feed: FeedId;
+  scopes: readonly string[];
+  /** What will be cached, in plain words (§4 / Trust & Safety M1). */
+  caches: string;
+  /** How long it is kept, in plain words, from the retention config. */
+  retention: string;
+}
+
+export interface PendingBind {
+  accountId: AccountId;
+  email: string;
+  tenantId: TenantId;
+  statements: FeedCacheStatement[];
+  /** The question the confirmation must ask (§4). */
+  sharedAccountQuestion: string;
+}
+
+export class ConnectError extends Error {
+  constructor(
+    readonly reason:
+      | 'invalid-invite'
+      | 'invalid-state'
+      | 'email-mismatch'
+      | 'unverified-email'
+      | 'unknown-pending'
+      | 'already-bound',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ConnectError';
+  }
+}
+
+const STATE_TTL_MS = 10 * 60 * 1000;
+
+export class ConnectFlow {
+  constructor(
+    private readonly deps: {
+      oauth: GoogleOAuthClient;
+      invites: InviteCodec;
+      states: StateStore;
+      registry: AccountRegistry;
+      vault: TokenVault;
+      audit: AuditLog;
+      retentionPolicy: RetentionPolicy;
+      now?: () => number;
+    },
+  ) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  private statements(): FeedCacheStatement[] {
+    const mailMs = effectiveLimitMs(this.deps.retentionPolicy, 'mail');
+    const mailDays = Math.round(mailMs / DAY_MS);
+    return [
+      {
+        feed: 'mail',
+        scopes: MAIL_SCOPES,
+        caches:
+          'Full message content of the INBOX (headers, body, labels) for this account, mirrored into the collector cache so reader apps read the cache instead of Gmail.',
+        retention: `Cached mail is trimmed once it is ${mailDays} days old (the configured mail retention). Deleting a message in Gmail deletes the cached copy. Revoking access freezes the account at once and purges the cache and the stored token.`,
+      },
+    ];
+  }
+
+  /** Start a connect: verify the invite, record the state, return the Google URL. */
+  async begin(inviteCode: string): Promise<{ authorizeUrl: string }> {
+    const invite = await this.deps.invites.verify(inviteCode, this.now());
+    if (!invite) throw new ConnectError('invalid-invite', 'invite code is invalid or expired');
+    const state = base64UrlEncode(randomBytes(32));
+    await this.deps.states.putState({
+      state,
+      tenantId: invite.tenantId,
+      inviteEmail: invite.email,
+      createdAt: this.now(),
+      expiresAt: this.now() + STATE_TTL_MS,
+    });
+    return { authorizeUrl: this.deps.oauth.buildAuthorizeUrl(state, invite.email) };
+  }
+
+  /**
+   * Handle the OAuth callback. Validates state (one-time), exchanges
+   * the code, checks the identity against the invite, seals the
+   * refresh token, and returns the PENDING bind for confirmation.
+   * Nothing syncs until confirm() runs.
+   */
+  async handleCallback(code: string, state: string): Promise<PendingBind> {
+    const record = await this.deps.states.takeState(state);
+    if (!record || record.expiresAt <= this.now()) {
+      throw new ConnectError('invalid-state', 'state is unknown, expired, or already used');
+    }
+    const tokens = await this.deps.oauth.exchangeCode(code);
+    const identity = await this.deps.oauth.userinfo(tokens.accessToken);
+    const auditBase = { tenantId: record.tenantId, accountId: identity.sub, at: this.now() };
+    if (!identity.emailVerified) {
+      await this.deps.audit.append({
+        ...auditBase,
+        type: 'bind-rejected',
+        detail: { reason: 'unverified-email', email: identity.email },
+      });
+      throw new ConnectError('unverified-email', 'the Google account email is not verified');
+    }
+    if (identity.email.toLowerCase() !== record.inviteEmail.toLowerCase()) {
+      await this.deps.audit.append({
+        ...auditBase,
+        type: 'bind-rejected',
+        detail: { reason: 'email-mismatch', email: identity.email },
+      });
+      throw new ConnectError('email-mismatch', 'the signed-in account does not match the invited email');
+    }
+    const existing = await this.deps.registry.getAccount(record.tenantId, identity.sub);
+    if (existing?.status === 'bound') {
+      throw new ConnectError('already-bound', 'this account is already bound to the tenant');
+    }
+    // Seal the refresh token immediately; it never sits in plaintext
+    // storage, and the account cannot sync while merely pending.
+    await this.deps.vault.putRefreshToken(record.tenantId, identity.sub, tokens.refreshToken as string);
+    await this.deps.registry.putAccount({
+      tenantId: record.tenantId,
+      accountId: identity.sub,
+      email: identity.email,
+      status: 'pending',
+      feeds: ['mail'],
+    });
+    await this.deps.audit.append({
+      ...auditBase,
+      type: 'bind-pending',
+      detail: { email: identity.email },
+    });
+    return {
+      accountId: identity.sub,
+      email: identity.email,
+      tenantId: record.tenantId,
+      statements: this.statements(),
+      sharedAccountQuestion: 'Is this Google account used by anyone else?',
+    };
+  }
+
+  /** Complete a pending bind after the explicit confirmation. */
+  async confirm(accountId: AccountId, tenantId: TenantId, sharedAccount: boolean): Promise<AccountRecord> {
+    const record = await this.deps.registry.getAccount(tenantId, accountId);
+    if (!record || record.status !== 'pending') {
+      throw new ConnectError('unknown-pending', 'no pending bind for this account');
+    }
+    const bound: AccountRecord = {
+      ...record,
+      status: 'bound',
+      sharedAccount,
+      boundAt: this.now(),
+    };
+    await this.deps.registry.putAccount(bound);
+    await this.deps.audit.append({
+      tenantId,
+      accountId,
+      at: this.now(),
+      type: 'bind',
+      detail: { email: record.email, sharedAccount },
+    });
+    return bound;
+  }
+}

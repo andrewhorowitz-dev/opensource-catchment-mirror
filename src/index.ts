@@ -26,13 +26,32 @@ export { CalendarModule, CALENDAR_SCOPES } from './feeds/calendar/calendar.js';
 export { TasksModule, TASKS_SCOPES } from './feeds/tasks/tasks.js';
 export { NotesModule, NOTES_SCOPES } from './feeds/notes/notes.js';
 
-import { AccountSyncDO } from './core/durable-object.js';
+// Phase 1: the collector host (auth, token custody, ingestion clients,
+// reader API, health, worker surface).
+export * from './auth/crypto.js';
+export * from './auth/audit.js';
+export * from './auth/token-vault.js';
+export * from './auth/oauth.js';
+export { RestGmailClient, GmailApiError } from './google/gmail-rest.js';
+export { PubSubOidcVerifier, OidcVerificationError } from './google/oidc.js';
+export type { OidcFailureReason } from './google/oidc.js';
+export { createFirestoreStores } from './store/firestore-rest.js';
+export type { FirestoreClientDeps } from './store/firestore-rest.js';
+export { createMemoryStores } from './store/memory.js';
+export type { MemoryStores } from './store/memory.js';
+export * from './host/config.js';
+export type { StoreBundle } from './host/stores.js';
+export * from './host/reader-keys.js';
+export * from './host/work.js';
+export * from './host/push.js';
+export * from './host/reader.js';
+export * from './host/health.js';
+export * from './host/engine.js';
+export { createCollectorWorker } from './host/worker.js';
+export type { CollectorWorkerDeps } from './host/worker.js';
+export * from './readers/daily-digest.js';
 
-/** Worker entry: the Durable Object export is the deployable surface. */
-export default {
-  async fetch(_request: Request, _env: unknown): Promise<Response> {
-    return new Response('catchment-mirror: sync subsystem (see /health on an account object)', {
-      status: 200,
-    });
-  },
-};
+import worker from './host/worker.js';
+
+/** Worker entry: the collector surface (see src/host/worker.ts). */
+export default worker;

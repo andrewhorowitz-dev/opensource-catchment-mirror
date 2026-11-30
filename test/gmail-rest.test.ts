@@ -1,0 +1,182 @@
+import { describe, expect, it } from 'vitest';
+import { GmailApiError, RestGmailClient } from '../src/google/gmail-rest.js';
+import { HistoryNotFoundError } from '../src/feeds/mail/gmail-client.js';
+
+interface RecordedCall {
+  url: URL;
+  method: string;
+  headers: Record<string, string>;
+  body: unknown;
+}
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeClient(handler: (url: URL) => Response | Promise<Response>) {
+  const calls: RecordedCall[] = [];
+  const fetchFn = (async (input: unknown, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    calls.push({
+      url,
+      method: init?.method ?? 'GET',
+      headers,
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+    });
+    return handler(url);
+  }) as unknown as typeof fetch;
+  const client = new RestGmailClient({
+    accessToken: async () => 'test-token',
+    fetchFn,
+  });
+  return { client, calls };
+}
+
+describe('RestGmailClient.watch', () => {
+  it('posts topicName and INBOX labelIds with the bearer token and maps the state', async () => {
+    const { client, calls } = makeClient(() =>
+      jsonResponse(200, { historyId: '12345', expiration: '1700600000000' }),
+    );
+    const state = await client.watch('projects/p/topics/gmail-events');
+    expect(state).toEqual({ historyId: '12345', expiration: 1700600000000 });
+    expect(calls).toHaveLength(1);
+    const call = calls[0]!;
+    expect(call.url.pathname).toBe('/gmail/v1/users/me/watch');
+    expect(call.method).toBe('POST');
+    expect(call.body).toEqual({ topicName: 'projects/p/topics/gmail-events', labelIds: ['INBOX'] });
+    expect(call.headers['Authorization']).toBe('Bearer test-token');
+  });
+
+  it('stopWatch posts to the stop endpoint', async () => {
+    const { client, calls } = makeClient(() => jsonResponse(200, {}));
+    await client.stopWatch();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url.pathname).toBe('/gmail/v1/users/me/stop');
+    expect(calls[0]!.method).toBe('POST');
+  });
+});
+
+describe('RestGmailClient.historyList', () => {
+  it('normalizes records across two pages, merges label events, and takes the max historyId', async () => {
+    const { client, calls } = makeClient((url) => {
+      if (url.searchParams.get('pageToken') === 'tok2') {
+        return jsonResponse(200, {
+          history: [
+            {
+              id: '105',
+              messagesDeleted: [{ message: { id: 'c', threadId: 't3' } }],
+              labelsRemoved: [{ message: { id: 'd', threadId: 't4' } }],
+            },
+            { id: '103', messagesAdded: [{ message: { id: 'e', threadId: 't5' } }] },
+          ],
+        });
+      }
+      return jsonResponse(200, {
+        history: [
+          {
+            id: '100',
+            messagesAdded: [{ message: { id: 'a', threadId: 't1' } }],
+            labelsAdded: [{ message: { id: 'b', threadId: 't2' } }],
+          },
+        ],
+        nextPageToken: 'tok2',
+      });
+    });
+
+    const { records, historyId } = await client.historyList('99');
+    expect(historyId).toBe('105');
+    expect(records).toEqual([
+      { messagesAdded: [{ id: 'a' }], messagesDeleted: [], labelsChanged: [{ id: 'b' }] },
+      { messagesAdded: [], messagesDeleted: [{ id: 'c' }], labelsChanged: [{ id: 'd' }] },
+      { messagesAdded: [{ id: 'e' }], messagesDeleted: [], labelsChanged: [] },
+    ]);
+    expect(calls).toHaveLength(2);
+    const first = calls[0]!;
+    expect(first.url.searchParams.get('startHistoryId')).toBe('99');
+    expect(first.url.searchParams.getAll('historyTypes')).toEqual([
+      'messageAdded',
+      'messageDeleted',
+      'labelAdded',
+      'labelRemoved',
+    ]);
+    expect(calls[1]!.url.searchParams.get('pageToken')).toBe('tok2');
+  });
+
+  it('returns the startHistoryId when there are no records', async () => {
+    const { client } = makeClient(() => jsonResponse(200, {}));
+    const result = await client.historyList('4242');
+    expect(result).toEqual({ records: [], historyId: '4242' });
+  });
+
+  it('throws HistoryNotFoundError on 404', async () => {
+    const { client } = makeClient(() => jsonResponse(404, { error: { message: 'not found' } }));
+    await expect(client.historyList('77')).rejects.toBeInstanceOf(HistoryNotFoundError);
+  });
+
+  it('throws GmailApiError with the status (and no body) on 500', async () => {
+    const { client } = makeClient(() => jsonResponse(500, { error: { message: 'secret body text' } }));
+    const error = await client.historyList('77').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(GmailApiError);
+    expect((error as GmailApiError).status).toBe(500);
+    expect((error as Error).message).toContain('500');
+    expect((error as Error).message).not.toContain('secret body text');
+  });
+});
+
+describe('RestGmailClient.messagesList', () => {
+  it('paginates message ids and takes historyId from the profile', async () => {
+    const { client, calls } = makeClient((url) => {
+      if (url.pathname === '/gmail/v1/users/me/profile') {
+        return jsonResponse(200, { emailAddress: 'me@example.com', messagesTotal: 3, historyId: '777' });
+      }
+      if (url.searchParams.get('pageToken') === 'p2') {
+        return jsonResponse(200, { messages: [{ id: 'm3' }] });
+      }
+      return jsonResponse(200, { messages: [{ id: 'm1' }, { id: 'm2' }], nextPageToken: 'p2' });
+    });
+
+    const result = await client.messagesList('newer_than:30d');
+    expect(result.messages).toEqual([{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }]);
+    expect(result.historyId).toBe('777');
+    expect(calls[0]!.url.searchParams.get('q')).toBe('newer_than:30d');
+    expect(calls.some((c) => c.url.pathname === '/gmail/v1/users/me/profile')).toBe(true);
+  });
+});
+
+describe('RestGmailClient.getMessages', () => {
+  it('maps internalDate to a number and defaults labelIds to []', async () => {
+    const full1 = {
+      id: 'm1',
+      threadId: 't1',
+      historyId: '500',
+      internalDate: '1700000000123',
+      labelIds: ['INBOX', 'UNREAD'],
+      payload: { mimeType: 'text/plain' },
+    };
+    const full2 = { id: 'm2', threadId: 't2', historyId: '501', internalDate: '1700000000456' };
+    const { client, calls } = makeClient((url) => {
+      if (url.pathname.endsWith('/messages/m1')) return jsonResponse(200, full1);
+      if (url.pathname.endsWith('/messages/m2')) return jsonResponse(200, full2);
+      return jsonResponse(404, {});
+    });
+
+    const messages = await client.getMessages(['m1', 'm2']);
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toEqual({
+      id: 'm1',
+      historyId: '500',
+      internalDate: 1700000000123,
+      labelIds: ['INBOX', 'UNREAD'],
+      payload: full1,
+    });
+    expect(messages[1]!.internalDate).toBe(1700000000456);
+    expect(messages[1]!.labelIds).toEqual([]);
+    expect(messages[1]!.payload).toEqual(full2);
+    expect(calls.every((c) => c.url.searchParams.get('format') === 'full')).toBe(true);
+    expect(calls.every((c) => c.headers['Authorization'] === 'Bearer test-token')).toBe(true);
+  });
+});

@@ -210,4 +210,18 @@ export class AccountCoordinator {
     const window = (await this.storage.get<CachedItem[]>(WINDOW_KEY)) ?? [];
     return feed ? window.filter((i) => i.feed === feed) : window;
   }
+
+  /**
+   * Clear all local state (hot window, cursors, signals) — the local
+   * half of a revocation purge (§9.4). The durable half is the
+   * store's purgeAccount. The revoked flag itself is kept: a purged
+   * account stays frozen, it does not silently resurrect.
+   */
+  async purgeLocal(): Promise<void> {
+    await this.serialize(async () => {
+      await this.storage.delete(WINDOW_KEY);
+      await this.storage.delete(CURSORS_KEY);
+      await this.storage.delete(SIGNALS_KEY);
+    });
+  }
 }
