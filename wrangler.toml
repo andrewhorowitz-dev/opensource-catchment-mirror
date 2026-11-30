@@ -59,3 +59,4 @@ CM_INGESTION_ENABLED = "true"
 #   CM_TOKEN_KEK            base64 32-byte key-encryption key (generated at deploy)
 #   CM_INGEST_SA_KEY        cm-ingest-writer service-account key JSON
 #   CM_READER_SA_KEY        cm-reader service-account key JSON
+#   CM_OPERATOR_KEY         operator credential for the destructive /revoke endpoint
