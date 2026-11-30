@@ -7,6 +7,7 @@ import {
   InviteCodec,
   MemoryAccountRegistry,
   MemoryStateStore,
+  stateTenantId,
   type GoogleOAuthHttp,
 } from '../src/auth/oauth.js';
 import { MemoryTokenRecordStore, TokenVault } from '../src/auth/token-vault.js';
@@ -87,6 +88,19 @@ describe('ConnectFlow (§4)', () => {
     expect(state.startsWith(`${TENANT}.`)).toBe(true);
     const randomPart = state.slice(TENANT.length + 1);
     expect(randomPart).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
+  it('stateTenantId parses the scope and fails closed on malformed tokens', async () => {
+    expect(stateTenantId('andrew.ABC_-123')).toBe('andrew');
+    // Dotted tenantIds stay unambiguous: the random part never has a dot.
+    expect(stateTenantId('a.b.ABC123')).toBe('a.b');
+    expect(stateTenantId('nodot')).toBeUndefined();
+    expect(stateTenantId('tenant.')).toBeUndefined();
+    expect(stateTenantId('.abc')).toBeUndefined();
+    // Path/query metacharacters in either segment fail closed.
+    expect(stateTenantId('tenant/x.ABC123')).toBeUndefined();
+    expect(stateTenantId('tenant.ABC 123')).toBeUndefined();
+    expect(stateTenantId('tenant.ABC?x=1')).toBeUndefined();
   });
 
   it('happy path: callback → pending with cache statements; confirm → bound; audit written', async () => {

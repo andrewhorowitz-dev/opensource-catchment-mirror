@@ -488,12 +488,19 @@ export class FirestoreStateStore implements StateStore {
     const path = `tenants/${tenantId}/authStates/${state}`;
     const f = await this.client.getDoc(path);
     if (!f) return undefined;
+    const record = f as unknown as StateRecord;
+    // The stored record is the authority, not the path (Security
+    // review S-L2, matching the sibling stores' field checks): a doc
+    // whose tenantId field disagrees with the path tenant is not
+    // this tenant's state to consume — return nothing and, above
+    // all, do not delete it.
+    if (record.tenantId !== tenantId) return undefined;
     // GET+DELETE is acceptable here (not a transaction) because the
     // OAuth code this state guards is itself single-use at Google:
     // a replayed callback cannot exchange the same code twice, so a
     // race between the get and delete cannot create a second bind.
     await this.client.deleteDoc(path);
-    return f as unknown as StateRecord;
+    return record;
   }
 }
 

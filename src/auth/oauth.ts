@@ -240,11 +240,24 @@ export interface StateStore {
  * never contains '.', so splitting on the LAST '.' is unambiguous
  * even for a tenantId that itself contains dots. The tenantId is
  * not a secret: it already travels inside the invite code.
+ *
+ * Both segments are shape-validated here, before the tenant is ever
+ * interpolated into a Firestore path: the callback's state parameter
+ * is attacker-controlled, and the Firestore client builds document
+ * URLs by raw interpolation, so a tenant segment carrying '/', '%',
+ * or other path/query metacharacters must fail closed (Security
+ * review S-L1). Tenant slugs are alphanumeric plus '.', '_', '-'.
  */
+const STATE_TENANT_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const STATE_RANDOM_SEGMENT = /^[A-Za-z0-9_-]+$/;
+
 export function stateTenantId(state: string): TenantId | undefined {
   const dot = state.lastIndexOf('.');
   if (dot <= 0 || dot === state.length - 1) return undefined;
-  return state.slice(0, dot);
+  const tenant = state.slice(0, dot);
+  const random = state.slice(dot + 1);
+  if (!STATE_TENANT_SEGMENT.test(tenant) || !STATE_RANDOM_SEGMENT.test(random)) return undefined;
+  return tenant;
 }
 
 export class MemoryStateStore implements StateStore {

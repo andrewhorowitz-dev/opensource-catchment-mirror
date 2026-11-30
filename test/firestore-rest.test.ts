@@ -313,6 +313,31 @@ describe('firestore-rest', () => {
     expect(await stores2.stateStore.takeState('tenant-1.state-xyz')).toBeUndefined();
   });
 
+  it('StateStore take rejects tokens carrying path-significant characters', async () => {
+    const { stores } = await setup();
+    await stores.stateStore.putState({ state: 'tenant-1.state-xyz', tenantId: 'tenant-1', inviteEmail: 'a@example.com', createdAt: NOW, expiresAt: NOW + 600000 });
+    // The callback's state parameter is attacker-controlled and the
+    // tenant segment lands in a Firestore URL by raw interpolation:
+    // '/', '%' and friends must fail closed before any Firestore call.
+    expect(await stores.stateStore.takeState('tenant-1/x.state-xyz')).toBeUndefined();
+    expect(await stores.stateStore.takeState('tenant%2F1.state-xyz')).toBeUndefined();
+    expect(await stores.stateStore.takeState('..state-xyz')).toBeUndefined();
+    // None of the probes touched the real record.
+    expect((await stores.stateStore.takeState('tenant-1.state-xyz'))?.inviteEmail).toBe('a@example.com');
+  });
+
+  it('StateStore take refuses a record whose stored tenantId disagrees with the path', async () => {
+    const { stores, client } = await setup();
+    // Plant a doc under tenant-1's authStates whose record claims
+    // tenant-2: the stored record is the authority, so the take must
+    // return nothing AND must not delete the doc.
+    await client.patchDoc('tenants/tenant-1/authStates/tenant-1.state-bad', {
+      state: 'tenant-1.state-bad', tenantId: 'tenant-2', inviteEmail: 'a@example.com', createdAt: NOW, expiresAt: NOW + 600000,
+    });
+    expect(await stores.stateStore.takeState('tenant-1.state-bad')).toBeUndefined();
+    expect(await client.getDoc('tenants/tenant-1/authStates/tenant-1.state-bad')).toBeDefined();
+  });
+
   it('Registry findByEmail is case-insensitive; listAccounts is tenant-scoped', async () => {
     const { stores } = await setup();
     await stores.registry.putAccount({ tenantId: 'tenant-1', accountId: 'sub-1', email: 'Alice@Example.com', status: 'bound', feeds: ['mail'] });
