@@ -36,6 +36,7 @@ import {
   hkdfSha256,
   hmacSha256,
   randomBytes,
+  sha256Hex,
   timingSafeEqual,
 } from './crypto.js';
 import { MissingSecretError, TokenDeadError, type TokenVault } from './token-vault.js';
@@ -252,6 +253,15 @@ export interface AccountRecord {
   /** Answer to "is this account used by anyone else?" (§4). */
   sharedAccount?: boolean;
   boundAt?: number;
+  /**
+   * SHA-256 (hex) of the one-time confirmation token for a PENDING
+   * bind. The confirmation step must present the token itself, so
+   * knowing an accountId is never enough to complete a bind
+   * (Security review S1). Cleared when the bind completes.
+   */
+  confirmTokenHash?: string;
+  /** A pending bind expires at this epoch ms if never confirmed. */
+  pendingExpiresAt?: number;
 }
 
 export interface AccountRegistry {
@@ -299,6 +309,11 @@ export interface PendingBind {
   statements: FeedCacheStatement[];
   /** The question the confirmation must ask (§4). */
   sharedAccountQuestion: string;
+  /**
+   * The one-time confirmation token (shown once, on the confirmation
+   * page rendered by the callback). confirm() requires it.
+   */
+  confirmToken: string;
 }
 
 export class ConnectError extends Error {
@@ -309,7 +324,9 @@ export class ConnectError extends Error {
       | 'email-mismatch'
       | 'unverified-email'
       | 'unknown-pending'
-      | 'already-bound',
+      | 'already-bound'
+      | 'invalid-confirm-token'
+      | 'pending-expired',
     message: string,
   ) {
     super(message);
@@ -318,6 +335,9 @@ export class ConnectError extends Error {
 }
 
 const STATE_TTL_MS = 10 * 60 * 1000;
+
+/** A pending bind must be confirmed within this window (Security S1). */
+export const PENDING_BIND_TTL_MS = 30 * 60 * 1000;
 
 export class ConnectFlow {
   constructor(
@@ -403,12 +423,18 @@ export class ConnectFlow {
     // Seal the refresh token immediately; it never sits in plaintext
     // storage, and the account cannot sync while merely pending.
     await this.deps.vault.putRefreshToken(record.tenantId, identity.sub, tokens.refreshToken as string);
+    // The confirmation step is bound to THIS browser flow by a
+    // one-time token (only its hash is stored) and expires in 30
+    // minutes — an accountId alone can never complete a bind (S1).
+    const confirmToken = base64UrlEncode(randomBytes(32));
     await this.deps.registry.putAccount({
       tenantId: record.tenantId,
       accountId: identity.sub,
       email: identity.email,
       status: 'pending',
       feeds: ['mail'],
+      confirmTokenHash: await sha256Hex(confirmToken),
+      pendingExpiresAt: this.now() + PENDING_BIND_TTL_MS,
     });
     await this.deps.audit.append({
       ...auditBase,
@@ -420,21 +446,42 @@ export class ConnectFlow {
       email: identity.email,
       tenantId: record.tenantId,
       statements: this.statements(),
+      confirmToken,
       sharedAccountQuestion: 'Is this Google account used by anyone else?',
     };
   }
 
-  /** Complete a pending bind after the explicit confirmation. */
-  async confirm(accountId: AccountId, tenantId: TenantId, sharedAccount: boolean): Promise<AccountRecord> {
+  /**
+   * Complete a pending bind after the explicit confirmation. The
+   * caller must present the one-time confirmation token issued by
+   * handleCallback, inside its 30-minute window (Security S1).
+   */
+  async confirm(
+    accountId: AccountId,
+    tenantId: TenantId,
+    sharedAccount: boolean,
+    confirmToken: string,
+  ): Promise<AccountRecord> {
     const record = await this.deps.registry.getAccount(tenantId, accountId);
     if (!record || record.status !== 'pending') {
       throw new ConnectError('unknown-pending', 'no pending bind for this account');
+    }
+    if (record.pendingExpiresAt !== undefined && record.pendingExpiresAt <= this.now()) {
+      throw new ConnectError('pending-expired', 'this pending bind has expired; start the connect flow again');
+    }
+    const givenHash = await sha256Hex(confirmToken);
+    const expected = new TextEncoder().encode(record.confirmTokenHash ?? '');
+    const given = new TextEncoder().encode(givenHash);
+    if (!record.confirmTokenHash || !timingSafeEqual(expected, given)) {
+      throw new ConnectError('invalid-confirm-token', 'the confirmation token does not match this pending bind');
     }
     const bound: AccountRecord = {
       ...record,
       status: 'bound',
       sharedAccount,
       boundAt: this.now(),
+      confirmTokenHash: undefined,
+      pendingExpiresAt: undefined,
     };
     await this.deps.registry.putAccount(bound);
     await this.deps.audit.append({

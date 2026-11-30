@@ -53,6 +53,12 @@ export class MailModule implements FeedModule {
    * within the renewal margin of its 7-day expiry. Re-calling
    * users.watch replaces the registration (§3.1).
    */
+  /** Stop the Gmail watch (revocation path, Compliance C-F4). */
+  async stopWatch(): Promise<void> {
+    await this.deps.client.stopWatch();
+    this.watchState = null;
+  }
+
   async ensureWatch(): Promise<WatchState> {
     if (
       this.watchState !== null &&

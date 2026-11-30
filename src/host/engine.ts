@@ -12,7 +12,7 @@
 
 import { AccountCoordinator } from '../core/coordinator.js';
 import { BURST_THRESHOLD } from '../core/queue.js';
-import { shouldTrim, type RetentionPolicy } from '../core/retention.js';
+import { effectiveLimitMs, shouldTrim, validateHostPolicy, type RetentionPolicy } from '../core/retention.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { AuditLog } from '../auth/audit.js';
 import type { AccountRegistry } from '../auth/oauth.js';
@@ -38,6 +38,8 @@ export interface AccountEngine {
   syncMail(): Promise<{ upserted: number; deleted: number; rebaselined: boolean }>;
   /** Register/renew the INBOX watch if it is near expiry (§3.1). */
   ensureWatch(): Promise<void>;
+  /** Stop the Gmail watch (revocation path). */
+  stopWatch(): Promise<void>;
   /**
    * Hourly reconciliation (§10.3): renew the watch if needed, sync,
    * then apply the retention trim. Returns a small factual summary
@@ -60,6 +62,13 @@ export function buildAccountEngine(deps: {
   fetchFn?: typeof fetch;
 }): AccountEngine {
   const { cfg, tenantId, accountId, coordinator, stores, vault, retentionPolicy } = deps;
+  // §13.1, wired live (Compliance C-F3): the module does not run on
+  // an invalid policy. The collector's declared policy is the
+  // effective mail limit (module default unless the host overrode
+  // it) plus any host-declared feeds — validated against the
+  // system-max ceilings at engine construction, so a bad policy
+  // fails loudly at startup, never silently at trim time.
+  validateHostPolicy({ mail: effectiveLimitMs(retentionPolicy, 'mail'), ...retentionPolicy });
   const gmail = new RestGmailClient({
     accessToken: () => vault.getAccessToken(tenantId, accountId),
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
@@ -105,6 +114,9 @@ export function buildAccountEngine(deps: {
         });
       }
       return result;
+    },
+    async stopWatch() {
+      await mail.stopWatch();
     },
     async ensureWatch() {
       await mail.ensureWatch();

@@ -132,8 +132,8 @@ export class TokenVault {
     if (!this.deps.kekBase64) throw new MissingSecretError('CM_TOKEN_KEK');
     if (!this.kek) {
       const bytes = base64Decode(this.deps.kekBase64);
-      if (![16, 24, 32].includes(bytes.length)) {
-        throw new Error('CM_TOKEN_KEK must decode to 16, 24, or 32 bytes for AES-KW');
+      if (bytes.length !== 32) {
+        throw new Error('CM_TOKEN_KEK must decode to exactly 32 bytes (AES-256-KW); generate it per the deploy runbook');
       }
       this.kek = await importKek(bytes);
     }

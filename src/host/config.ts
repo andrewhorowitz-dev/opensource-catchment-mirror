@@ -72,6 +72,12 @@ export interface CollectorSecrets {
   ingestSaKeyJson?: string;
   /** CM_READER_SA_KEY — cm-reader service-account JSON. */
   readerSaKeyJson?: string;
+  /**
+   * CM_OPERATOR_KEY — the operator credential for destructive
+   * endpoints (/revoke). Deliberately NOT a reader key: reader keys
+   * are read-only and must never authorize destruction (Security S2).
+   */
+  operatorKey?: string;
 }
 
 /** The Worker env: bindings + vars + secret slots. */
@@ -93,6 +99,8 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_TOKEN_KEK?: string;
   CM_INGEST_SA_KEY?: string;
   CM_READER_SA_KEY?: string;
+  /** Operator credential for destructive endpoints (Security S2). */
+  CM_OPERATOR_KEY?: string;
 }
 
 const DEFAULT_PROJECT_ID_PLACEHOLDER = 'PROJECT_ID_UNSET';
@@ -128,6 +136,7 @@ export function secretsFromEnv(env: CollectorEnv): CollectorSecrets {
     ...(env.CM_TOKEN_KEK ? { tokenKek: env.CM_TOKEN_KEK } : {}),
     ...(env.CM_INGEST_SA_KEY ? { ingestSaKeyJson: env.CM_INGEST_SA_KEY } : {}),
     ...(env.CM_READER_SA_KEY ? { readerSaKeyJson: env.CM_READER_SA_KEY } : {}),
+    ...(env.CM_OPERATOR_KEY ? { operatorKey: env.CM_OPERATOR_KEY } : {}),
   };
 }
 
