@@ -31,6 +31,15 @@
  * flow, existing tokens and mail behavior are untouched, and the
  * grant alone enables no feed — the calendar feed is switched on
  * per account by the Phase 2 build, not here.
+ *
+ * A fresh consent for an already-bound account is a RE-CONSENT
+ * (Dec 1, 2026, spec §4): the callback refreshes the existing bind
+ * in place — sealed refresh token replaced when Google issued a
+ * new one, granted scope set and re-consent time recorded on the
+ * bind, a `reconsent` audit event written — instead of rejecting
+ * the account as already bound. Identity, feeds, and sync state
+ * are preserved; a re-consent enables no feed and needs no second
+ * confirmation (the bind was confirmed once, at first bind).
  */
 
 import type { AccountId, FeedId, TenantId } from '../core/types.js';
@@ -64,6 +73,12 @@ export interface GoogleTokens {
   accessToken: string;
   refreshToken?: string;
   expiresAt: number;
+  /**
+   * The scope set Google actually granted, from the token
+   * response's `scope` field — the provable record of the grant,
+   * recorded on the bind at (re-)consent.
+   */
+  scopes: string[];
 }
 
 export interface GoogleIdentity {
@@ -123,7 +138,14 @@ export class GoogleOAuthClient {
       redirect_uri: this.deps.redirectUri,
       grant_type: 'authorization_code',
     });
-    return this.parseTokens(body, true);
+    // requireRefresh is deliberately false here: whether a refresh
+    // token is mandatory depends on the flow path. A first bind
+    // cannot proceed without one (ConnectFlow enforces that), but a
+    // re-consent whose response carries none must keep the stored
+    // token rather than fail. The authorize URL sends
+    // access_type=offline + prompt=consent, so Google issues a
+    // fresh refresh token on consent in the normal case.
+    return this.parseTokens(body, false);
   }
 
   /** The TokenExchanger the vault uses for refresh. */
@@ -154,10 +176,13 @@ export class GoogleOAuthClient {
       throw new Error('token endpoint did not return a refresh token (offline access was not granted)');
     }
     const expiresIn = typeof body.expires_in === 'number' ? body.expires_in : 3600;
+    const scopes =
+      typeof body.scope === 'string' ? body.scope.split(' ').filter((s) => s.length > 0) : [];
     return {
       accessToken: body.access_token,
       ...(refreshToken ? { refreshToken } : {}),
       expiresAt: this.now() + expiresIn * 1000,
+      scopes,
     };
   }
 
@@ -305,6 +330,14 @@ export interface AccountRecord {
   sharedAccount?: boolean;
   boundAt?: number;
   /**
+   * The scope set Google granted at the latest (re-)consent, from
+   * the token response — the provable record of what the account
+   * has actually granted (e.g. that calendar.readonly landed).
+   */
+  grantedScopes?: string[];
+  /** Epoch ms of the latest re-consent of an already-bound account. */
+  reconsentedAt?: number;
+  /**
    * SHA-256 (hex) of the one-time confirmation token for a PENDING
    * bind. The confirmation step must present the token itself, so
    * knowing an accountId is never enough to complete a bind
@@ -354,15 +387,23 @@ export interface FeedCacheStatement {
 }
 
 export interface PendingBind {
+  /**
+   * 'bind' — a first bind awaiting explicit confirmation (confirm()
+   * completes it). 'reconsent' — an already-bound account re-granted
+   * its scopes; the callback itself completed the refresh, there is
+   * nothing to confirm, and confirmToken is empty.
+   */
+  kind: 'bind' | 'reconsent';
   accountId: AccountId;
   email: string;
   tenantId: TenantId;
   statements: FeedCacheStatement[];
-  /** The question the confirmation must ask (§4). */
+  /** The question the confirmation must ask (§4). Unused for a re-consent. */
   sharedAccountQuestion: string;
   /**
    * The one-time confirmation token (shown once, on the confirmation
-   * page rendered by the callback). confirm() requires it.
+   * page rendered by the callback). confirm() requires it. Empty for
+   * a re-consent, which has no confirmation step.
    */
   confirmToken: string;
 }
@@ -375,7 +416,6 @@ export class ConnectError extends Error {
       | 'email-mismatch'
       | 'unverified-email'
       | 'unknown-pending'
-      | 'already-bound'
       | 'invalid-confirm-token'
       | 'pending-expired',
     message: string,
@@ -453,7 +493,10 @@ export class ConnectFlow {
    * Handle the OAuth callback. Validates state (one-time), exchanges
    * the code, checks the identity against the invite, seals the
    * refresh token, and returns the PENDING bind for confirmation.
-   * Nothing syncs until confirm() runs.
+   * Nothing syncs until confirm() runs. For an account already bound
+   * to the tenant this is a re-consent instead: the grant is
+   * refreshed in place and the result has kind 'reconsent' (see the
+   * branch below).
    */
   async handleCallback(code: string, state: string): Promise<PendingBind> {
     const record = await this.deps.states.takeState(state);
@@ -481,11 +524,60 @@ export class ConnectFlow {
     }
     const existing = await this.deps.registry.getAccount(record.tenantId, identity.sub);
     if (existing?.status === 'bound') {
-      throw new ConnectError('already-bound', 'this account is already bound to the tenant');
+      // RE-CONSENT (Dec 1, 2026, §4): a fresh consent for an account
+      // already bound to THIS tenant (same tenant, same `sub` — the
+      // lookup above is tenant-scoped and identity-keyed, so no
+      // other account and no other tenant can reach this branch)
+      // refreshes the existing bind in place. It is not an error and
+      // needs no second confirmation: the bind was confirmed once.
+      // The sealed refresh token is replaced when Google issued a
+      // new one; if the response carries none, the stored token is
+      // kept rather than wiped. The granted scope set and the
+      // re-consent time are recorded on the bind so the grant (e.g.
+      // calendar.readonly) is provable later. Everything else is
+      // preserved by the spread: identity (accountId, email), feeds
+      // (a re-consent enables NO feed — calendar enablement stays
+      // with the Phase 2 build), sharedAccount, and the original
+      // boundAt. Sync state (history cursor, account DO state) lives
+      // outside the registry record and is untouched.
+      const refreshTokenReplaced = tokens.refreshToken !== undefined;
+      if (tokens.refreshToken) {
+        await this.deps.vault.putRefreshToken(record.tenantId, identity.sub, tokens.refreshToken);
+      }
+      await this.deps.registry.putAccount({
+        ...existing,
+        grantedScopes: tokens.scopes,
+        reconsentedAt: this.now(),
+      });
+      await this.deps.audit.append({
+        ...auditBase,
+        type: 'reconsent',
+        detail: {
+          email: identity.email,
+          refreshTokenReplaced,
+          grantedScopes: tokens.scopes.join(' '),
+        },
+      });
+      return {
+        kind: 'reconsent',
+        accountId: identity.sub,
+        email: identity.email,
+        tenantId: record.tenantId,
+        statements: this.statements(),
+        confirmToken: '',
+        sharedAccountQuestion: '',
+      };
+    }
+    // First bind: offline access is mandatory — without a refresh
+    // token there is nothing to seal and the account could never
+    // sync. (exchangeCode deliberately does not enforce this; the
+    // re-consent branch above is why.)
+    if (!tokens.refreshToken) {
+      throw new Error('token endpoint did not return a refresh token (offline access was not granted)');
     }
     // Seal the refresh token immediately; it never sits in plaintext
     // storage, and the account cannot sync while merely pending.
-    await this.deps.vault.putRefreshToken(record.tenantId, identity.sub, tokens.refreshToken as string);
+    await this.deps.vault.putRefreshToken(record.tenantId, identity.sub, tokens.refreshToken);
     // The confirmation step is bound to THIS browser flow by a
     // one-time token (only its hash is stored) and expires in 30
     // minutes — an accountId alone can never complete a bind (S1).
@@ -496,6 +588,7 @@ export class ConnectFlow {
       email: identity.email,
       status: 'pending',
       feeds: ['mail'],
+      grantedScopes: tokens.scopes,
       confirmTokenHash: await sha256Hex(confirmToken),
       pendingExpiresAt: this.now() + PENDING_BIND_TTL_MS,
     });
@@ -505,6 +598,7 @@ export class ConnectFlow {
       detail: { email: identity.email },
     });
     return {
+      kind: 'bind',
       accountId: identity.sub,
       email: identity.email,
       tenantId: record.tenantId,

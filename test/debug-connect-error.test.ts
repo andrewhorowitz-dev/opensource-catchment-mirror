@@ -10,9 +10,10 @@ import { createMemoryStores, type MemoryStores } from '../src/store/memory.js';
  * 2026 for the re-consent callback failure): gated on
  * CM_DEBUG_CONNECT_ERRORS === "1" exactly, sanitized, and confined
  * to the connect-flow routes. These tests pin the gate, the on/off
- * response shapes, and — end to end through the Worker — the exact
- * Dec 1 failure: a re-consent of an already-bound account dying at
- * the callback. They are removed with the diagnostic.
+ * response shapes, and — end to end through the Worker — the
+ * re-consent of an already-bound account, which died at the
+ * callback with [already-bound] until the Dec 1 re-consent fix and
+ * now succeeds. They are removed with the diagnostic.
  */
 
 const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
@@ -98,7 +99,7 @@ describe('connect diagnostic — response shapes', () => {
     expect(await res.text()).toContain('request failed: ConnectError: [invalid-invite]');
   });
 
-  it('gate on: the Dec 1 re-consent failure names [already-bound] at the callback', async () => {
+  it('gate on: a re-consent of a bound account succeeds at the callback (the Dec 1 fix)', async () => {
     const ctx = setup({ debugConnect: '1' });
     await ctx.stores.registry.putAccount({
       tenantId: TENANT,
@@ -108,11 +109,17 @@ describe('connect diagnostic — response shapes', () => {
       feeds: ['mail'],
     });
     const res = await runCallback(ctx);
-    expect(res.status).toBe(500);
-    expect(await res.text()).toContain('ConnectError: [already-bound]');
+    expect(res.status).toBe(200);
+    const body = await res.text();
+    expect(body).toContain('Account re-connected');
+    expect(body).toContain('was already connected');
+    // The grant refresh was recorded on the bind.
+    const record = await ctx.stores.registry.getAccount(TENANT, SUB);
+    expect(record?.reconsentedAt).toBeTypeOf('number');
+    expect(record?.feeds).toEqual(['mail']);
   });
 
-  it('gate off: the same re-consent failure stays the bare minimal surface', async () => {
+  it('gate off: the same re-consent succeeds identically (no error surface involved)', async () => {
     const ctx = setup();
     await ctx.stores.registry.putAccount({
       tenantId: TENANT,
@@ -122,8 +129,8 @@ describe('connect diagnostic — response shapes', () => {
       feeds: ['mail'],
     });
     const res = await runCallback(ctx);
-    expect(res.status).toBe(500);
-    expect(await res.text()).toBe('request failed');
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('Account re-connected');
   });
 
   it('gate on: secrets inside an underlying error never reach the page', async () => {
