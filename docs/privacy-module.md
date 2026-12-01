@@ -22,9 +22,12 @@ INBOX mail as delivered by the Gmail API under the read-only scope
   re-baselines. Audit records contain identifiers and timestamps,
   never message content and never tokens.
 
-No other Google data classes are cached in Phase 1. No Google scopes
-beyond `gmail.readonly` (plus `openid`/`email` for identity) are
-requested.
+No other Google data classes are cached in Phase 1. The connect
+flow requests one further data scope — `calendar.readonly` — for
+the Phase 2 calendar module (permission step pulled forward on
+Nov 30, 2026; see docs/privacy-calendar-module.md). No calendar
+data is cached until that module is enabled for an account.
+Identity scopes (`openid`/`email`) are also requested.
 
 ## Where it is stored, and by whom
 
@@ -73,7 +76,9 @@ investigation, or as required by law.
 ## Consent surface (reviewed in this pass, §16)
 
 The OAuth consent screen names the app "Catchment Mirror", links the
-operator's homepage and privacy policy, and lists exactly one data
-scope (`gmail.readonly`). The connect flow's confirmation page states,
-per feed, what will be cached and for how long, and asks whether the
-account is shared — before anything syncs.
+operator's homepage and privacy policy, and lists the data scopes
+the connect flow requests (`gmail.readonly`, and `calendar.readonly`
+once the operator adds it to the consent screen — a deployment
+step). The connect flow's confirmation page states, per feed, what
+will be cached and for how long, and asks whether the account is
+shared — before anything syncs.

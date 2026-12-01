@@ -21,13 +21,22 @@
  *    else?" prompt (§4, Trust & Safety M1). Only confirm() binds.
  *  - An audit record is written for every step (§4).
  *
- * The flow requests exactly the mail module's scopes for Phase 1
- * (§14.4): gmail.readonly, nothing else.
+ * The flow requests the data scopes of the feeds the collector
+ * connects (§14.4): for Phase 1 that was gmail.readonly alone; since
+ * Nov 30, 2026 it also requests calendar.readonly — the Phase 2
+ * permission step, pulled forward at Andrew's direction so the
+ * permission lands before the calendar module wiring. Requesting
+ * the scope changes nothing for already-bound accounts: Google
+ * grants an added scope only on a fresh consent through the invite
+ * flow, existing tokens and mail behavior are untouched, and the
+ * grant alone enables no feed — the calendar feed is switched on
+ * per account by the Phase 2 build, not here.
  */
 
 import type { AccountId, FeedId, TenantId } from '../core/types.js';
 import { DAY_MS, effectiveLimitMs, type RetentionPolicy } from '../core/retention.js';
 import { MAIL_SCOPES } from '../feeds/mail/mail.js';
+import { CALENDAR_SCOPES } from '../feeds/calendar/calendar.js';
 import type { AuditLog } from './audit.js';
 import {
   base64Decode,
@@ -40,6 +49,14 @@ import {
   timingSafeEqual,
 } from './crypto.js';
 import { MissingSecretError, TokenDeadError, type TokenVault } from './token-vault.js';
+
+/**
+ * The data scopes the connect flow requests: exactly the scopes of
+ * the feed modules the collector connects (§14.4 — read-only,
+ * narrowest workable). The identity scopes (openid, email) are not
+ * data scopes; they are added at URL-build time.
+ */
+export const CONNECT_SCOPES = [...MAIL_SCOPES, ...CALENDAR_SCOPES] as const;
 
 // --- Google OAuth client ---------------------------------------------------
 
@@ -88,7 +105,7 @@ export class GoogleOAuthClient {
       client_id: this.deps.clientId,
       redirect_uri: this.deps.redirectUri,
       response_type: 'code',
-      scope: [...MAIL_SCOPES, 'openid', 'email'].join(' '),
+      scope: [...CONNECT_SCOPES, 'openid', 'email'].join(' '),
       access_type: 'offline',
       prompt: 'consent',
       include_granted_scopes: 'false',
@@ -394,6 +411,8 @@ export class ConnectFlow {
   private statements(): FeedCacheStatement[] {
     const mailMs = effectiveLimitMs(this.deps.retentionPolicy, 'mail');
     const mailDays = Math.round(mailMs / DAY_MS);
+    const calendarMs = effectiveLimitMs(this.deps.retentionPolicy, 'calendar');
+    const calendarDays = Math.round(calendarMs / DAY_MS);
     return [
       {
         feed: 'mail',
@@ -401,6 +420,13 @@ export class ConnectFlow {
         caches:
           'Full message content of the INBOX (headers, body, labels) for this account, mirrored into the collector cache so reader apps read the cache instead of Gmail.',
         retention: `Cached mail is trimmed once it is ${mailDays} days old (the configured mail retention). Deleting a message in Gmail deletes the cached copy. Revoking access freezes the account at once and purges the cache and the stored token.`,
+      },
+      {
+        feed: 'calendar',
+        scopes: CALENDAR_SCOPES,
+        caches:
+          'Calendar events (titles, times, locations, descriptions, and attendee addresses) from this account\'s calendars, mirrored into the collector cache so reader apps read the cache instead of Google Calendar. Calendar caching starts when the calendar feed is enabled for the account (Phase 2); the permission is granted at this consent.',
+        retention: `Cached calendar events are trimmed once they are more than ${calendarDays} days past their end (the configured calendar retention). Deleting an event in Google Calendar deletes the cached copy. Revoking access freezes the account at once and purges the cache and the stored token.`,
       },
     ];
   }

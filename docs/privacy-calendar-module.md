@@ -1,0 +1,134 @@
+# Module data-handling statement — Calendar module (Phase 2)
+
+This is the §16 privacy deliverable for the calendar module: the
+statement a host's privacy policy incorporates for this module's
+data handling. It describes the mechanism as designed in spec
+§3.2; each host remains responsible for its own policy page and
+its own verification.
+
+**Status (Nov 30, 2026).** The permission step was pulled forward
+at Andrew's direction: the collector's connect flow requests the
+calendar scope now (§14.4), ahead of the module wiring. No
+calendar data is cached until the calendar feed is enabled for an
+account, which happens in the Phase 2 build — sequenced behind
+the Phase 1 mail functional proof — after the operator console
+steps (Calendar API enabled; scope added to the consent screen)
+and a fresh consent by each connected account.
+
+## What will be cached
+
+For each connected Google account with the calendar feed enabled,
+the collector caches the account's calendar events as delivered
+by the Google Calendar API under the read-only scope
+`https://www.googleapis.com/auth/calendar.readonly`:
+
+- Event titles, descriptions, start/end times, locations,
+  attendee email addresses, recurrence rules, and event status.
+- Per-calendar sync cursors (`syncToken`) and notification-channel
+  registrations, and per-account health signals (last
+  successful/failed sync times, consecutive failure counts).
+- OAuth refresh tokens, **envelope-encrypted** (per-tenant data
+  key wrapped by an operator-held key-encryption key); only
+  ciphertext is stored. Access tokens are minted in memory and
+  never stored. (The same token serves every feed the account has
+  consented to; custody is the mail module statement's custody.)
+- An audit record of binds, rejections, revocations, purges, and
+  re-baselines. Audit records contain identifiers and timestamps,
+  never event content and never tokens.
+
+The module never writes to Google Calendar: the scope is
+read-only and no write path exists.
+
+Kid-related calendar content (the Kids calendar, per-kid mirrors,
+any event naming the account holder's children) is the named
+sensitivity class of spec §13.3: shortest retention in the cache,
+excluded from any tenant-facing surface, and purged when source
+access is revoked or the source item is deleted.
+
+## Where it is stored, and by whom
+
+- **Cloudflare** — the collector Worker and per-account Durable
+  Objects (hot cache, cursors, health signals).
+- **Google Cloud / Firestore** — the durable cache, token
+  ciphertext, registry, audit log, and reader-key hashes, in the
+  operator's own dedicated project, `(default)` database, `nam5`
+  multi-region.
+- Ingestion and reading use **separate service accounts**
+  (writer: `roles/datastore.user`; reader: `roles/datastore.viewer`).
+  Reader applications never touch Firestore; they use the reader
+  API with per-tenant, revocable, hash-stored keys.
+
+## Retention
+
+Retention is module configuration (§13.1) under the §13.2
+system-max ceiling for calendar events: cached events are
+**trimmed once they are more than a week past their end**. The
+default equals the ceiling; a host may configure a lower limit.
+(This differs from mail's 3-day rule, which applies to mail only.)
+
+## Deletion and revocation (§9)
+
+- Deleting or modifying an event in Google Calendar deletes or
+  updates the cached copy on the next sync (sync-token delta
+  propagation, verified by reconciliation). A calendar being
+  unshared triggers a purge of that calendar's cached events.
+- Revoking access — in the collector or at Google — freezes the
+  account immediately: nothing new is ingested. The stored refresh
+  token is destroyed, and the cached data is purged as
+  lowest-priority background work. A dead refresh token
+  (revocation at Google) triggers the same freeze-and-purge path
+  automatically.
+- Destroying a tenant's key material crypto-shreds its token
+  ciphertext.
+
+## Limited Use conformance
+
+The collector's use of data obtained through Google APIs adheres
+to the Google API Services User Data Policy, including the
+Limited Use requirements: Google Calendar data is used only to
+provide the caching/sync features described here, is not
+transferred to any third party except the storage providers
+named above as necessary to operate the service, is not used for
+advertising, and is not read by humans except with the account
+holder's consent, for security investigation, or as required by
+law.
+
+## Consent surface (reviewed in this pass, §16)
+
+The OAuth consent screen names the app "Catchment Mirror", links
+the operator's homepage and privacy policy, and lists
+`calendar.readonly` among its data scopes once the operator adds
+it (a deployment step). The connect flow's confirmation page
+states, per feed — calendar included — what will be cached and
+for how long, notes that calendar caching starts when the feed is
+enabled for the account, and asks whether the account is shared —
+before anything syncs.
+
+---
+
+## Website disclosure addition — DRAFT for review, not published
+
+The block below is the proposed addition to the Catchment Mirror
+section of https://andrewdhorowitz.com/privacy. Per §16 it is
+published in the same pass as the Phase 2 deployment — when
+calendar collection begins — not before. It has **not** been
+published by the change that introduced this file.
+
+> **Calendar.** With your permission (the Google Calendar
+> read-only scope), Catchment Mirror also mirrors calendar
+> events from connected accounts — event titles, descriptions,
+> times, locations, and attendee email addresses — into the
+> same cache, so reader apps can read the cache instead of
+> Google Calendar. Catchment Mirror never changes anything in
+> your Google Calendar. Cached events are kept until a week
+> after the event has ended, and then trimmed. Deleting an
+> event in Google Calendar deletes the cached copy, and
+> revoking access freezes the account at once and purges the
+> cached calendar data and the stored token. Calendar data is
+> used only to provide these caching and sync features; it is
+> not sold, not used for advertising, and not transferred to
+> third parties other than the storage providers named above,
+> as necessary to operate the service. Catchment Mirror's use
+> of information received from Google APIs adheres to the
+> Google API Services User Data Policy, including the Limited
+> Use requirements.

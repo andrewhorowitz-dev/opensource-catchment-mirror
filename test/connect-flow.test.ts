@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryAuditLog } from '../src/auth/audit.js';
 import {
+  CONNECT_SCOPES,
   ConnectError,
   ConnectFlow,
   GoogleOAuthClient,
@@ -10,6 +11,8 @@ import {
   stateTenantId,
   type GoogleOAuthHttp,
 } from '../src/auth/oauth.js';
+import { MAIL_SCOPES } from '../src/feeds/mail/mail.js';
+import { CALENDAR_SCOPES } from '../src/feeds/calendar/calendar.js';
 import { MemoryTokenRecordStore, TokenVault } from '../src/auth/token-vault.js';
 
 const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
@@ -111,9 +114,19 @@ describe('ConnectFlow (§4)', () => {
     const pending = await flow.handleCallback('code-1', stateFrom(authorizeUrl));
     expect(pending.accountId).toBe('sub-1');
     expect(pending.email).toBe('fourpshot@gmail.com');
-    expect(pending.statements).toHaveLength(1);
+    expect(pending.statements).toHaveLength(2);
+    expect(pending.statements[0]?.feed).toBe('mail');
     expect(pending.statements[0]?.caches).toContain('INBOX');
     expect(pending.statements[0]?.retention).toContain('3 days');
+    // The confirmation discloses every granted scope (§4): the
+    // calendar statement names its scope, its retention (a week
+    // past the event's end, §13.2), and that caching starts when
+    // the feed is enabled — the grant alone collects nothing.
+    expect(pending.statements[1]?.feed).toBe('calendar');
+    expect(pending.statements[1]?.scopes).toEqual(CALENDAR_SCOPES);
+    expect(pending.statements[1]?.caches).toContain('Calendar events');
+    expect(pending.statements[1]?.caches).toContain('enabled for the account');
+    expect(pending.statements[1]?.retention).toContain('7 days past their end');
     expect(pending.sharedAccountQuestion.length).toBeGreaterThan(0);
     // Pending is not bound: nothing may sync yet.
     expect((await registry.getAccount(TENANT, 'sub-1'))?.status).toBe('pending');
@@ -178,14 +191,34 @@ describe('ConnectFlow (§4)', () => {
     expect((await audit.list(TENANT)).map((e) => e.type)).toEqual(['bind-rejected']);
   });
 
-  it('authorize URL requests exactly the mail scope plus identity scopes', async () => {
+  it('authorize URL requests exactly the mail and calendar scopes plus identity scopes', async () => {
     const { flow, invite } = await setup();
     const { authorizeUrl } = await flow.begin(invite);
     const scope = new URL(authorizeUrl).searchParams.get('scope') ?? '';
     expect(scope.split(' ').sort()).toEqual([
       'email',
+      'https://www.googleapis.com/auth/calendar.readonly',
       'https://www.googleapis.com/auth/gmail.readonly',
       'openid',
     ]);
+  });
+
+  it('CONNECT_SCOPES is exactly the mail and calendar module scope sets (§14.4)', () => {
+    // The connect flow's scope set is the union of the connected
+    // feed modules' scopes — nothing more (no write scopes, no
+    // other feeds), so scope creep fails here first.
+    expect([...CONNECT_SCOPES]).toEqual([...MAIL_SCOPES, ...CALENDAR_SCOPES]);
+    expect(CONNECT_SCOPES.every((s) => s.endsWith('.readonly'))).toBe(true);
+  });
+
+  it('a new bind still enables only the mail feed (calendar enablement is the Phase 2 build)', async () => {
+    const { flow, invite } = await setup();
+    const { authorizeUrl } = await flow.begin(invite);
+    const pending = await flow.handleCallback('code-1', stateFrom(authorizeUrl));
+    const bound = await flow.confirm('sub-1', TENANT, false, pending.confirmToken);
+    // The consent now grants calendar.readonly, but the grant alone
+    // enables no feed: the account record still lists mail only
+    // until the Phase 2 build switches the calendar feed on.
+    expect(bound.feeds).toEqual(['mail']);
   });
 });
