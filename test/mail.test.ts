@@ -156,3 +156,55 @@ describe('fetch throttling', () => {
     expect(results).toEqual(items.map((n) => n * 2));
   });
 });
+
+describe('mail fetch concurrency (§3.1 cap counts HTTP requests)', () => {
+  it('a re-baseline never has more than MAX_FETCH_CONCURRENCY fetches in flight', async () => {
+    // Regression (Nov 30, 2026): fetches were chunked into batches
+    // of the cap and the batches run concurrently under the same
+    // cap — cap² (100) requests in flight, tripping Gmail's
+    // per-user burst quota (403 on the first fetch wave).
+    const { client, mail } = setup();
+    const ids = Array.from({ length: 40 }, (_, i) => `m${i}`);
+    client.listResult = { messages: ids.map((id) => ({ id })), historyId: '2000' };
+    // Model the real client: one HTTP request per id, all ids in a
+    // single getMessages call in flight at once (Promise.all).
+    let httpInFlight = 0;
+    let maxHttpInFlight = 0;
+    const baseGet = client.getMessages.bind(client);
+    client.getMessages = async (requested: string[]) => {
+      httpInFlight += requested.length;
+      maxHttpInFlight = Math.max(maxHttpInFlight, httpInFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      httpInFlight -= requested.length;
+      return baseGet(requested);
+    };
+    for (const id of ids) client.messages.set(id, msg(id));
+    const result = await mail.sync(CTX);
+    expect(result.upserted).toBe(40);
+    expect(maxHttpInFlight).toBeLessThanOrEqual(MAX_FETCH_CONCURRENCY);
+  });
+
+  it('an incremental sync never has more than MAX_FETCH_CONCURRENCY fetches in flight', async () => {
+    const { client, coordinator, mail } = setup();
+    await coordinator.advanceCursors('mail', { historyId: '1000' });
+    const ids = Array.from({ length: 40 }, (_, i) => `n${i}`);
+    client.historyResult = {
+      historyId: '1005',
+      records: [{ messagesAdded: ids.map((id) => ({ id })), messagesDeleted: [], labelsChanged: [] }],
+    };
+    let httpInFlight = 0;
+    let maxHttpInFlight = 0;
+    const baseGet = client.getMessages.bind(client);
+    client.getMessages = async (requested: string[]) => {
+      httpInFlight += requested.length;
+      maxHttpInFlight = Math.max(maxHttpInFlight, httpInFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      httpInFlight -= requested.length;
+      return baseGet(requested);
+    };
+    for (const id of ids) client.messages.set(id, msg(id));
+    const result = await mail.sync(CTX);
+    expect(result.upserted).toBe(40);
+    expect(maxHttpInFlight).toBeLessThanOrEqual(MAX_FETCH_CONCURRENCY);
+  });
+});

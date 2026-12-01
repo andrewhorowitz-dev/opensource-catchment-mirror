@@ -121,13 +121,15 @@ export class MailModule implements FeedModule {
 
       if (upsertIds.size > 0) {
         const ids = [...upsertIds];
-        // Fetch in chunks under the concurrency cap (§3.1).
-        const chunks: string[][] = [];
-        for (let i = 0; i < ids.length; i += MAX_FETCH_CONCURRENCY) {
-          chunks.push(ids.slice(i, i + MAX_FETCH_CONCURRENCY));
-        }
-        const fetched = await mapWithConcurrency(chunks, MAX_FETCH_CONCURRENCY, (chunk) =>
-          client.getMessages(chunk),
+        // Fetch under the concurrency cap (§3.1): the cap counts
+        // in-flight HTTP requests, so it is applied per message —
+        // chunking ids into batches of the cap and running the
+        // batches concurrently under the same cap would multiply
+        // out to cap² (100) requests in flight and trip Gmail's
+        // per-user burst quota (403 rateLimitExceeded on the first
+        // fetch wave — the second half of the Nov 30, 2026 fault).
+        const fetched = await mapWithConcurrency(ids, MAX_FETCH_CONCURRENCY, (id) =>
+          client.getMessages([id]),
         );
         for (const messages of fetched) {
           for (const msg of messages) {
@@ -171,12 +173,10 @@ export class MailModule implements FeedModule {
     let upserted = 0;
     if (listing.messages.length > 0) {
       const ids = listing.messages.map((m) => m.id);
-      const chunks: string[][] = [];
-      for (let i = 0; i < ids.length; i += MAX_FETCH_CONCURRENCY) {
-        chunks.push(ids.slice(i, i + MAX_FETCH_CONCURRENCY));
-      }
-      const fetched = await mapWithConcurrency(chunks, MAX_FETCH_CONCURRENCY, (chunk) =>
-        client.getMessages(chunk),
+      // Per-message fetch under the cap, as in sync() — the cap
+      // counts in-flight HTTP requests (see the note there).
+      const fetched = await mapWithConcurrency(ids, MAX_FETCH_CONCURRENCY, (id) =>
+        client.getMessages([id]),
       );
       for (const messages of fetched) {
         for (const msg of messages) {
