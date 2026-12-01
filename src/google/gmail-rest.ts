@@ -78,7 +78,7 @@ export interface RestGmailClientDeps {
   fetchFn?: typeof fetch;
   /** API origin; defaults to 'https://gmail.googleapis.com'. */
   baseUrl?: string;
-  /** Quota pacer; a default bucket (250 burst / 200 per s) is used when omitted. */
+  /** Quota pacer; a default bucket (250 burst / 100 per s) is used when omitted. */
   pacer?: TokenBucket;
 }
 

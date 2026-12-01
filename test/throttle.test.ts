@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { TokenBucket } from '../src/feeds/mail/throttle.js';
+import {
+  GMAIL_BURST_UNITS_PER_SECOND,
+  GMAIL_PACE_UNITS_PER_SECOND,
+  TokenBucket,
+} from '../src/feeds/mail/throttle.js';
 
 /**
  * The quota pacer (Nov 30, 2026 sync fault, third capture): the
@@ -40,5 +44,17 @@ describe('TokenBucket', () => {
     // second and third spends each need a full refill).
     await Promise.all([bucket.acquire(10), bucket.acquire(10), bucket.acquire(10)]);
     expect(elapsed()).toBeGreaterThanOrEqual(200);
+  });
+});
+
+describe('default pace (live-capture regression pin)', () => {
+  it('a first minute of spend stays inside the per-minute window', () => {
+    // At the original 200/s refill, a re-baseline's first minute
+    // spent 250 (burst) + ~12,000 (refill) and Gmail still refused
+    // with rateLimitExceeded — the per-minute per-user window
+    // (~12,000 units) binds too. The default pace must keep
+    // burst + 60 s of refill inside it.
+    expect(GMAIL_BURST_UNITS_PER_SECOND + GMAIL_PACE_UNITS_PER_SECOND * 60).toBeLessThanOrEqual(12000);
+    expect(GMAIL_PACE_UNITS_PER_SECOND).toBe(100);
   });
 });
