@@ -228,6 +228,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             tenantId: w.cfg.tenantId,
             ingestionEnabled: w.cfg.ingestionEnabled,
             knownEmails: overrides.knownEmails ?? DEFAULT_KNOWN_EMAILS,
+            debugSyncErrors: debugSyncErrorsEnabled(env),
             probe: async (tenantId, accountId) => {
               const stub = w.accountStub(tenantId, accountId);
               const res = await stub.fetch('https://do/health');
@@ -236,6 +237,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 lastSuccessfulSyncAt: number | null;
                 lastFailedSyncAt: number | null;
                 consecutiveFailures: number;
+                debug?: string;
               };
             },
           });

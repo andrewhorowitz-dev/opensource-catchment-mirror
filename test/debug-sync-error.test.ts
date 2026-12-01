@@ -239,3 +239,25 @@ describe('reader API debug passthrough', () => {
     expect(await res.json()).toEqual({ kind: 'error', code: 'SOMETHING_WORSE' });
   });
 });
+
+describe('DO health stash (diagnostic extension: alarm/queue paths)', () => {
+  it('a failing alarm stashes the error and /health surfaces it while the gate is on', async () => {
+    const instance = makeFailingDO('1');
+    await instance.alarm();
+    const res = await instance.fetch(new Request('https://do/health'));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { consecutiveFailures: number; debug?: string };
+    expect(body.consecutiveFailures).toBe(1);
+    expect(body.debug).toBeDefined();
+    expect(body.debug).toContain('no token record for account');
+  });
+
+  it('/health carries no debug field while the gate is off, even after a failing alarm', async () => {
+    const instance = makeFailingDO();
+    await instance.alarm();
+    const res = await instance.fetch(new Request('https://do/health'));
+    const body = (await res.json()) as { consecutiveFailures: number; debug?: string };
+    expect(body.consecutiveFailures).toBe(1);
+    expect(body.debug).toBeUndefined();
+  });
+});

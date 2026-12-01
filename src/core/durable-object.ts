@@ -84,6 +84,24 @@ export class AccountSyncDO implements DurableObject {
    * Removed with the diagnostic (src/host/debug-error.ts).
    */
   private debugLastSyncError: string | null = null;
+
+  /**
+   * TEMPORARY diagnostic extension (Nov 30, 2026): the same
+   * sanitized description, persisted in DO storage so the /health
+   * probe can surface the most recent failure from ANY sync path —
+   * including the alarm and queue paths, whose errors no response
+   * ever carries. Written only while the gate is on; read only
+   * while the gate is on. Removed with the diagnostic.
+   */
+  private async stashDebugError(err: unknown): Promise<void> {
+    if (!debugSyncErrorsEnabled(this.env)) return;
+    try {
+      await this.state.storage.put('cmDebugLastSyncError', describeErrorForDebug(err));
+    } catch {
+      // The diagnostic must never break the path it observes.
+    }
+  }
+
   readonly tenantId: TenantId;
   readonly accountId: AccountId;
 
@@ -155,6 +173,7 @@ export class AccountSyncDO implements DurableObject {
           if (debugSyncErrorsEnabled(this.env)) {
             this.debugLastSyncError = describeErrorForDebug(err);
           }
+          await this.stashDebugError(err);
           throw err;
         }
       },
@@ -169,6 +188,13 @@ export class AccountSyncDO implements DurableObject {
         case '/health': {
           const verdict = await this.coordinator.freshness();
           const signals = await this.coordinator.getSignals();
+          // TEMPORARY diagnostic: while the gate is on, surface the
+          // last stashed sync error (any path) for the operator.
+          let debug: string | undefined;
+          if (debugSyncErrorsEnabled(this.env)) {
+            const stashed = await this.state.storage.get<string>('cmDebugLastSyncError');
+            if (typeof stashed === 'string') debug = stashed;
+          }
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
@@ -177,6 +203,7 @@ export class AccountSyncDO implements DurableObject {
             lastSuccessfulSyncAt: signals.lastSuccessfulSyncAt,
             lastFailedSyncAt: signals.lastFailedSyncAt,
             consecutiveFailures: signals.consecutiveFailures,
+            ...(debug !== undefined ? { debug } : {}),
           });
         }
         case '/revoke': {
@@ -257,6 +284,9 @@ export class AccountSyncDO implements DurableObject {
           return new Response('not found', { status: 404 });
       }
     } catch (err) {
+      // TEMPORARY diagnostic: stash for the /health probe (covers
+      // the queue-driven /sync path, whose response nobody reads).
+      await this.stashDebugError(err);
       // A dead refresh token is a first-class signal, not a generic
       // failure: the Worker turns it into the §9.4 revocation path.
       if (err instanceof TokenDeadError) {
@@ -297,6 +327,7 @@ export class AccountSyncDO implements DurableObject {
         await this.coordinator.revoke('token-death');
       }
       await this.coordinator.recordSyncFailure();
+      await this.stashDebugError(err);
     }
   }
 }
