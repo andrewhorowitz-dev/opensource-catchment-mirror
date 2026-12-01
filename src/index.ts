@@ -47,6 +47,7 @@ export * from './host/push.js';
 export * from './host/reader.js';
 export * from './host/health.js';
 export * from './host/engine.js';
+export * from './host/debug-error.js';
 export { createCollectorWorker } from './host/worker.js';
 export type { CollectorWorkerDeps } from './host/worker.js';
 export * from './readers/daily-digest.js';

@@ -4,6 +4,15 @@
  * connect-flow diagnostic (PR #10, reverted by PR #12 once it had
  * done its job).
  *
+ * RE-ARMED for the connect routes Dec 1, 2026: the first re-consent
+ * of an already-bound account (the PR #23 calendar-scope grant) died
+ * at the OAuth callback with the bare "request failed", and §8.2's
+ * minimal surface names no step. With CM_DEBUG_CONNECT_ERRORS=1,
+ * failures on /connect/start, /oauth/callback and /connect/confirm
+ * carry the same sanitized "debug" naming as the sync path. Remove
+ * the connect gate together with the sync one, right after the
+ * re-consent failure is diagnosed.
+ *
  * The sync paths' failure responses are deliberately minimal (§8.2):
  * a failing sync becomes a bare 500 "request failed" at the Durable
  * Object and a SOMETHING_WORSE at the reader API, with nothing
@@ -42,6 +51,11 @@ import type { CollectorEnv } from './config.js';
 /** The gate: exactly "1", nothing else (fail closed, like the rest). */
 export function debugSyncErrorsEnabled(env: CollectorEnv): boolean {
   return env.CM_DEBUG_SYNC_ERRORS === '1';
+}
+
+/** The connect-flow gate: exactly "1", nothing else (fail closed). */
+export function debugConnectErrorsEnabled(env: CollectorEnv): boolean {
+  return env.CM_DEBUG_CONNECT_ERRORS === '1';
 }
 
 const MAX_MESSAGE_CHARS = 200;
