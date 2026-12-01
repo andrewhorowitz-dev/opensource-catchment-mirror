@@ -15,6 +15,23 @@ import {
   type HistoryRecord,
   type WatchState,
 } from '../feeds/mail/gmail-client.js';
+import { TokenBucket } from '../feeds/mail/throttle.js';
+
+/**
+ * Gmail's published per-call quota costs (units). Every call is
+ * paced through a token bucket before it is issued (see
+ * throttle.ts): the per-user budget is ~250 units/s, and an
+ * unpaced sync — even concurrency-capped — sustains more than
+ * that and is refused mid-run (403; Nov 30, 2026 sync fault).
+ */
+const OP_UNITS: Record<string, number> = {
+  getProfile: 1,
+  messagesList: 5,
+  getMessage: 5,
+  historyList: 5,
+  watch: 5,
+  stopWatch: 5,
+};
 
 export class GmailApiError extends Error {
   readonly status: number;
@@ -32,6 +49,8 @@ export interface RestGmailClientDeps {
   fetchFn?: typeof fetch;
   /** API origin; defaults to 'https://gmail.googleapis.com'. */
   baseUrl?: string;
+  /** Quota pacer; a default bucket (250 burst / 200 per s) is used when omitted. */
+  pacer?: TokenBucket;
 }
 
 const HISTORY_TYPES = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved'] as const;
@@ -50,11 +69,13 @@ export class RestGmailClient implements GmailClient {
   private readonly accessToken: () => Promise<string>;
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly baseUrl: string;
+  private readonly pacer: TokenBucket;
 
   constructor(deps: RestGmailClientDeps) {
     this.accessToken = deps.accessToken;
     this.fetchImpl = deps.fetchFn;
     this.baseUrl = (deps.baseUrl ?? 'https://gmail.googleapis.com').replace(/\/$/, '');
+    this.pacer = deps.pacer ?? new TokenBucket();
   }
 
   /**
@@ -74,6 +95,7 @@ export class RestGmailClient implements GmailClient {
   }
 
   private async request(operation: string, path: string, init?: { method?: string; body?: unknown }): Promise<unknown> {
+    await this.pacer.acquire(OP_UNITS[operation] ?? 5);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${await this.accessToken()}`,
     };
