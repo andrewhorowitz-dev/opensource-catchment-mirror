@@ -31,6 +31,13 @@ export interface AccountHealth {
   lastSuccessfulSyncAt: number | null;
   lastFailedSyncAt: number | null;
   consecutiveFailures: number;
+  /**
+   * TEMPORARY diagnostic (Nov 30, 2026): the sanitized description
+   * of the account's most recent sync failure, present only while
+   * the CM_DEBUG_SYNC_ERRORS gate is on. Removed with the
+   * diagnostic.
+   */
+  debug?: string;
 }
 
 export interface CollectorHealth {
@@ -54,12 +61,15 @@ export interface HealthDeps {
   ingestionEnabled: boolean;
   /** Emails of the operator's own accounts (the §5.2 known set). */
   knownEmails: readonly string[];
+  /** TEMPORARY diagnostic gate: pass the probe's `debug` through only while on. */
+  debugSyncErrors?: boolean;
   /** Per-account DO health probe. */
   probe: (tenantId: TenantId, accountId: AccountId) => Promise<{
     freshness: FreshnessVerdict;
     lastSuccessfulSyncAt: number | null;
     lastFailedSyncAt: number | null;
     consecutiveFailures: number;
+    debug?: string;
   }>;
 }
 
@@ -91,6 +101,9 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         lastSuccessfulSyncAt: probeResult.lastSuccessfulSyncAt,
         lastFailedSyncAt: probeResult.lastFailedSyncAt,
         consecutiveFailures: probeResult.consecutiveFailures,
+        ...(deps.debugSyncErrors && typeof probeResult.debug === 'string'
+          ? { debug: probeResult.debug }
+          : {}),
       });
     } else {
       // A probe failure is itself a health signal: never-synced reads
