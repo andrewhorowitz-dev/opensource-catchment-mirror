@@ -112,14 +112,6 @@ export interface CollectorEnv extends Record<string, unknown> {
    * (src/host/debug-error.ts). Removed with the diagnostic.
    */
   CM_DEBUG_SYNC_ERRORS?: string;
-  /**
-   * TEMPORARY diagnostic gate (re-armed Dec 1, 2026): exactly "1"
-   * makes connect-flow failures surface the sanitized error
-   * name/message (see debug-error.ts). Absent/other = the §8.2
-   * minimal surface. Remove together with the diagnostic, right
-   * after the re-consent callback failure is diagnosed.
-   */
-  CM_DEBUG_CONNECT_ERRORS?: string;
 }
 
 const DEFAULT_PROJECT_ID_PLACEHOLDER = 'PROJECT_ID_UNSET';

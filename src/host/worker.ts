@@ -44,7 +44,7 @@ import {
   type CollectorEnv,
 } from './config.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
-import { debugConnectErrorsEnabled, debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
+import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
 import { buildHealth } from './health.js';
 import { handlePubSubPush } from './push.js';
 import { handleRead } from './reader.js';
@@ -79,9 +79,6 @@ function htmlPage(title: string, body: string): Response {
     { headers: { 'content-type': 'text/html; charset=utf-8' } },
   );
 }
-
-/** The §4 connect-flow routes — the only surface the temporary connect diagnostic names errors on. */
-const CONNECT_ROUTES = new Set(['/connect/start', '/oauth/callback', '/connect/confirm']);
 
 export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
   function wiring(env: CollectorEnv) {
@@ -285,13 +282,6 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       }
     } catch (err) {
       // Minimal surface (§8.2): no internal detail in responses.
-      // TEMPORARY diagnostic (re-armed Dec 1, 2026): with
-      // CM_DEBUG_CONNECT_ERRORS=1, failures on the connect-flow
-      // routes name the error instead — sanitized, value-free (see
-      // debug-error.ts). Remove with the var, right after diagnosis.
-      if (CONNECT_ROUTES.has(url.pathname) && debugConnectErrorsEnabled(env)) {
-        return new Response(`request failed: ${describeErrorForDebug(err)}`, { status: 500 });
-      }
       void err;
       return new Response('request failed', { status: 500 });
     }
