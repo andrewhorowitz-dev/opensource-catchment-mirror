@@ -11,12 +11,17 @@
 export const GMAIL_BURST_UNITS_PER_SECOND = 250;
 
 /**
- * The rate the token bucket refills at — deliberately under the
- * 250 units/s budget, leaving headroom for the calls the bucket
- * cannot see (a second client instance during a deploy overlap,
- * rounding in Google's own accounting).
+ * The rate the token bucket refills at. 100 units/s, not the
+ * headline 250: the per-second figure is not the only window
+ * Google enforces — at a 200/s refill, a re-baseline's first
+ * minute spends the 250-unit burst plus ~12,000 refilled units
+ * and still trips the limiter (live capture, Nov 30, 2026:
+ * messagesList 403, reason rateLimitExceeded, with pacing live).
+ * 100/s keeps every window — second, minute, and the burst
+ * arithmetic — comfortably inside the budget, at the cost of a
+ * slower (bounded, hourly-cadence) re-baseline.
  */
-export const GMAIL_PACE_UNITS_PER_SECOND = 200;
+export const GMAIL_PACE_UNITS_PER_SECOND = 100;
 
 /** Concurrency cap for message fetches (§3.1: batch or cap at ≤10). */
 export const MAX_FETCH_CONCURRENCY = 10;
