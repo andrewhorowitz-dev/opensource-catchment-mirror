@@ -1,10 +1,10 @@
 /**
  * The bind/unbind audit record (spec §4).
  *
- * Every account bind, unbind, revocation, re-baseline, and rejected
- * bind is recorded. Audit details NEVER contain tokens, message
- * content, or credentials — identifiers and event facts only
- * (spec §14.5 logging policy).
+ * Every account bind, unbind, revocation, re-baseline, rejected
+ * bind, and re-consent is recorded. Audit details NEVER contain
+ * tokens, message content, or credentials — identifiers and event
+ * facts only (spec §14.5 logging policy).
  */
 
 import type { AccountId, TenantId } from '../core/types.js';
@@ -12,6 +12,7 @@ import type { AccountId, TenantId } from '../core/types.js';
 export type AuditEventType =
   | 'bind-pending'
   | 'bind'
+  | 'reconsent'
   | 'bind-rejected'
   | 'unbind'
   | 'revocation-freeze'

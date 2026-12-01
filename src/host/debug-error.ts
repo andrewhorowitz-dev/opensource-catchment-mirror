@@ -9,9 +9,11 @@
  * at the OAuth callback with the bare "request failed", and §8.2's
  * minimal surface names no step. With CM_DEBUG_CONNECT_ERRORS=1,
  * failures on /connect/start, /oauth/callback and /connect/confirm
- * carry the same sanitized "debug" naming as the sync path. Remove
- * the connect gate together with the sync one, right after the
- * re-consent failure is diagnosed.
+ * carry the same sanitized "debug" naming as the sync path. The
+ * failure was diagnosed the same night ([already-bound]: the flow
+ * had no re-consent path) and the re-consent fix landed Dec 1,
+ * 2026; the gate stays armed through the operator's live
+ * re-consent proof, then is removed together with the sync one.
  *
  * The sync paths' failure responses are deliberately minimal (§8.2):
  * a failing sync becomes a bare 500 "request failed" at the Durable

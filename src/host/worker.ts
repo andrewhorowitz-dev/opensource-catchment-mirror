@@ -168,6 +168,17 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
               (s) => `<section><h2>${esc(s.feed)}</h2><p>${esc(s.caches)}</p><p>${esc(s.retention)}</p></section>`,
             )
             .join('');
+          if (pending.kind === 'reconsent') {
+            // A re-consent completes in the callback itself: the
+            // grant was refreshed in place, there is nothing to
+            // confirm, and nothing is re-armed — sync state is
+            // untouched and mail sync continues as before.
+            return htmlPage(
+              'Account re-connected',
+              `<p><strong>${esc(pending.email)}</strong> was already connected; its permission grant has been refreshed.</p>${statements}` +
+                `<p>No action is needed. Mail sync continues unchanged, and calendar caching starts only when the calendar feed is enabled for the account.</p>`,
+            );
+          }
           return htmlPage(
             'Confirm this connection',
             `<p>You are binding <strong>${esc(pending.email)}</strong> to this collector.</p>${statements}` +
