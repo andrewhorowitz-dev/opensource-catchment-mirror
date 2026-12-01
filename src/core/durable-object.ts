@@ -132,7 +132,18 @@ export class AccountSyncDO implements DurableObject {
     this.readService = new ReadService({
       coordinator: this.coordinator,
       fill: async () => {
-        await this.engine?.syncMail();
+        try {
+          await this.engine?.syncMail();
+        } catch (err) {
+          // A failed fill IS a failed sync: record it in the health
+          // signals, the same recording the alarm path has always
+          // made. Before this, a read-path failure was invisible to
+          // /health — it surfaced only as the read contract's
+          // SOMETHING_WORSE, and the account looked merely stale
+          // while every fill threw (Nov 30, 2026 sync fault).
+          await this.coordinator.recordSyncFailure();
+          throw err;
+        }
       },
     });
     return { engine: this.engine, readService: this.readService, stores };
@@ -164,26 +175,42 @@ export class AccountSyncDO implements DurableObject {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           const body = (await request.json().catch(() => ({}))) as { kind?: string };
           const { engine, stores } = this.wiring();
-          switch (body.kind) {
-            case 'stop-watch':
-              await engine.stopWatch();
-              return Response.json({ ok: true, kind: 'stop-watch' });
-            case 'renew-watch':
-              await engine.ensureWatch();
-              return Response.json({ ok: true, kind: 'renew-watch' });
-            case 'reconcile': {
-              const summary = await engine.reconcile();
-              return Response.json({ ok: true, kind: 'reconcile', ...summary });
+          try {
+            switch (body.kind) {
+              case 'stop-watch':
+                await engine.stopWatch();
+                return Response.json({ ok: true, kind: 'stop-watch' });
+              case 'renew-watch':
+                await engine.ensureWatch();
+                return Response.json({ ok: true, kind: 'renew-watch' });
+              case 'reconcile': {
+                const summary = await engine.reconcile();
+                return Response.json({ ok: true, kind: 'reconcile', ...summary });
+              }
+              case 'purge': {
+                const purged = await stores.tenantStore.purgeAccount(this.tenantId, this.accountId);
+                await this.coordinator.purgeLocal();
+                return Response.json({ ok: true, kind: 'purge', purged });
+              }
+              default: {
+                const summary = await engine.syncMail();
+                return Response.json({ ok: true, kind: 'sync', ...summary });
+              }
             }
-            case 'purge': {
-              const purged = await stores.tenantStore.purgeAccount(this.tenantId, this.accountId);
-              await this.coordinator.purgeLocal();
-              return Response.json({ ok: true, kind: 'purge', purged });
+          } catch (err) {
+            // Record the failure in the health signals before it
+            // propagates — the same recording the alarm path has
+            // always made. This route is also how queued work reaches
+            // the engine, so before this, queue-driven failures were
+            // invisible to /health too (Nov 30, 2026 sync fault).
+            // Token death additionally freezes the account at once,
+            // mirroring alarm() (Compliance C-F4); the outer catch
+            // still turns it into the 409 TOKEN_DEAD response.
+            if (err instanceof TokenDeadError) {
+              await this.coordinator.revoke('token-death');
             }
-            default: {
-              const summary = await engine.syncMail();
-              return Response.json({ ok: true, kind: 'sync', ...summary });
-            }
+            await this.coordinator.recordSyncFailure();
+            throw err;
           }
         }
         case '/read': {
