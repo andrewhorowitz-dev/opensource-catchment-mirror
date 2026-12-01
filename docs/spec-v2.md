@@ -313,7 +313,7 @@ Elements of the Google collector become an **open-source package**: the sync mec
 - **Publication is a separate decision gate**, and requires a security pass first — the package will be read by people looking for holes; its protections are architecture, not secrets, and the pass is what proves it.
 - **The package name must not imply Google endorsement.** "Google collector" is an internal working name only; the public name is cleared for trademark and Google branding before it hardens (§20).
 - **Working home (provisional):** the GitHub org **andrewhorowitz-dev**. This is Andrew's to reverse; the package does not move until he confirms.
-- License is chosen at the publication gate, not in this spec.
+- License is chosen at the publication gate, not in this spec. **Decided Dec 1, 2026 (Andrew): MIT** — the LICENSE file is in the repo now; the repo stays private and publication remains a separate gate.
 
 ## 19. Build phasing
 

@@ -90,6 +90,6 @@ npm test
 
 ## License
 
-No license file yet. Licensing is a publication-phase decision (spec
-§18) and will be chosen when — and if — the package is published.
-Until then, all rights are reserved by the author.
+MIT (see LICENSE). Copyright (c) 2026 Andrew Horowitz. The license was
+aligned across the collector repos on Dec 1, 2026; this repository
+stays private, and publication remains a separate decision (spec §18).
