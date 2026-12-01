@@ -216,3 +216,34 @@ describe('RestGmailClient fetch invocation (workerd receiver rule)', () => {
     expect(listed).toEqual({ messages: [{ id: 'm1' }], historyId: '999' });
   });
 });
+
+describe('RestGmailClient quota pacing', () => {
+  it('paces calls through the token bucket: a second 5-unit call waits for refill', async () => {
+    // Regression (Nov 30, 2026): unpaced calls sustained more than
+    // Gmail's ~250 units/s per-user budget and were refused (403)
+    // mid-sync. With a 5-unit bucket refilling at 50 units/s, the
+    // second message fetch cannot fire until ~100 ms of refill.
+    const { TokenBucket } = await import('../src/feeds/mail/throttle.js');
+    let now = 0;
+    const pacer = new TokenBucket({
+      capacity: 5,
+      refillPerSecond: 50,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const fetchTimes: number[] = [];
+    const fetchFn = (async (input: unknown) => {
+      fetchTimes.push(now);
+      const url = new URL(String(input));
+      const id = url.pathname.split('/').pop();
+      return jsonResponse(200, { id, historyId: '9', internalDate: '1000', labelIds: [] });
+    }) as unknown as typeof fetch;
+    const client = new RestGmailClient({ accessToken: async () => 'test-token', fetchFn, pacer });
+    const messages = await client.getMessages(['a', 'b']);
+    expect(messages).toHaveLength(2);
+    expect(fetchTimes).toHaveLength(2);
+    expect(Math.max(...fetchTimes)).toBeGreaterThanOrEqual(100);
+  });
+});
