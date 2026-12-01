@@ -66,7 +66,7 @@ function parseJsonSegment(segment: string): Record<string, unknown> {
 export class PubSubOidcVerifier {
   private readonly audience: string;
   private readonly expectedEmail: string;
-  private readonly fetchFn: typeof fetch;
+  private readonly fetchImpl: typeof fetch | undefined;
   private readonly certsUrl: string;
   private readonly now: () => number;
   private cachedKeys: JsonWebKey[] | undefined;
@@ -74,13 +74,25 @@ export class PubSubOidcVerifier {
   constructor(deps: PubSubOidcVerifierDeps) {
     this.audience = deps.audience;
     this.expectedEmail = deps.expectedEmail;
-    this.fetchFn = deps.fetchFn ?? fetch;
+    this.fetchImpl = deps.fetchFn;
     this.certsUrl = deps.certsUrl ?? DEFAULT_CERTS_URL;
     this.now = deps.now ?? Date.now;
   }
 
+  /**
+   * The fetch implementation, retrieved per call and then invoked
+   * as a BARE call — never as a method of this verifier. workerd's
+   * fetch throws "Illegal invocation" when its receiver is not the
+   * global object (the Nov 30, 2026 sync fault in the Gmail client;
+   * this verifier had the identical latent defect on the push
+   * path). Same idiom as the Firestore client.
+   */
+  private fetchFn(): typeof fetch {
+    return this.fetchImpl ?? fetch;
+  }
+
   private async fetchKeys(): Promise<JsonWebKey[]> {
-    const response = await this.fetchFn(this.certsUrl);
+    const response = await this.fetchFn()(this.certsUrl);
     if (!response.ok) throw new OidcVerificationError('unknown-kid');
     const data = (await response.json()) as { keys?: JsonWebKey[] };
     this.cachedKeys = data.keys ?? [];

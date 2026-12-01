@@ -180,3 +180,39 @@ describe('RestGmailClient.getMessages', () => {
     expect(calls.every((c) => c.headers['Authorization'] === 'Bearer test-token')).toBe(true);
   });
 });
+
+/**
+ * workerd receiver rule (regression test for the Nov 30, 2026 sync
+ * fault): the real fetch throws "Illegal invocation: function
+ * called with incorrect `this` reference" when invoked with a
+ * receiver that is neither undefined nor the global object — e.g.
+ * as a method of a client instance. Node's fetch ignores the
+ * receiver, so the fault shipped through a green suite. This fake
+ * enforces the rule; the client must call fetch bare.
+ */
+function strictReceiverFetch(handler: (url: URL) => Response | Promise<Response>) {
+  return function (this: unknown, input: unknown, _init?: RequestInit) {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
+    }
+    return handler(new URL(String(input)));
+  } as unknown as typeof fetch;
+}
+
+describe('RestGmailClient fetch invocation (workerd receiver rule)', () => {
+  it('invokes fetch with a bare receiver, never as a client method', async () => {
+    const fetchFn = strictReceiverFetch((url) => {
+      if (url.pathname.endsWith('/watch')) {
+        return jsonResponse(200, { historyId: '12345', expiration: '1700600000000' });
+      }
+      if (url.pathname.endsWith('/profile')) return jsonResponse(200, { historyId: '999' });
+      if (url.pathname.endsWith('/messages')) return jsonResponse(200, { messages: [{ id: 'm1' }] });
+      return jsonResponse(404, {});
+    });
+    const client = new RestGmailClient({ accessToken: async () => 'test-token', fetchFn });
+    const state = await client.watch('projects/p/topics/gmail-events');
+    expect(state.historyId).toBe('12345');
+    const listed = await client.messagesList('newer_than:30d');
+    expect(listed).toEqual({ messages: [{ id: 'm1' }], historyId: '999' });
+  });
+});

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CachedItem } from '../src/core/types.js';
-import { DailyDigestReader, type ReaderApi, type ReaderReadResult } from '../src/readers/daily-digest.js';
+import { DailyDigestReader, HttpReaderApi, type ReaderApi, type ReaderReadResult } from '../src/readers/daily-digest.js';
 
 const NOW = 1_800_000_000_000;
 
@@ -67,5 +67,25 @@ describe('DailyDigestReader (first reader; built, not cut over)', () => {
     const reader = new DailyDigestReader(api({ kind: 'answer', items: [] }), { now: () => NOW });
     const outcome = await reader.digest('sub-1');
     expect(outcome).toEqual({ status: 'ready', accountId: 'sub-1', generatedAt: NOW, entries: [] });
+  });
+});
+
+describe('HttpReaderApi fetch invocation (workerd receiver rule)', () => {
+  it('invokes fetch with a bare receiver, never as a client method', async () => {
+    // workerd's fetch throws "Illegal invocation" when its receiver
+    // is a random object; Node's ignores it (Nov 30, 2026 fault).
+    const fetchFn = function (this: unknown) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ kind: 'answer', items: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    } as unknown as typeof fetch;
+    const api = new HttpReaderApi('https://collector.example.com', 'reader-key', fetchFn);
+    await expect(api.readMail('sub-1' as never, 10)).resolves.toEqual({ kind: 'answer', items: [] });
   });
 });
