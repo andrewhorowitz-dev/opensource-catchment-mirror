@@ -247,3 +247,60 @@ describe('RestGmailClient quota pacing', () => {
     expect(Math.max(...fetchTimes)).toBeGreaterThanOrEqual(100);
   });
 });
+
+describe('RestGmailClient error reason slugs', () => {
+  it('surfaces the machine-readable reason from a 403 body — and nothing else from the body', async () => {
+    const { client } = makeClient(() =>
+      jsonResponse(403, {
+        error: {
+          code: 403,
+          message: 'User rate limit exceeded for mailbox containing secret subject text',
+          errors: [{ domain: 'usageLimits', reason: 'userRateLimitExceeded', message: 'User rate limit exceeded' }],
+          status: 'PERMISSION_DENIED',
+        },
+      }),
+    );
+    const err = await client.watch('projects/x/topics/t').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GmailApiError);
+    const apiErr = err as GmailApiError;
+    expect(apiErr.status).toBe(403);
+    expect(apiErr.reason).toBe('userRateLimitExceeded');
+    expect(apiErr.message).toContain('userRateLimitExceeded');
+    expect(apiErr.message).not.toContain('secret subject text');
+  });
+
+  it('omits the reason when the body carries no slug-shaped token', async () => {
+    const { client } = makeClient(() => jsonResponse(500, { error: { message: 'secret body text' } }));
+    const err = await client.watch('projects/x/topics/t').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GmailApiError);
+    const apiErr = err as GmailApiError;
+    expect(apiErr.reason).toBeUndefined();
+    expect(apiErr.message).toBe('Gmail API watch failed with status 500');
+    expect(apiErr.message).not.toContain('secret body text');
+  });
+});
+
+describe('gmailErrorReason — adversarial bodies', () => {
+  it('rejects reason values that are not single slug-shaped tokens', async () => {
+    const { gmailErrorReason } = await import('../src/google/gmail-rest.js');
+    const body = (reason: unknown) => JSON.stringify({ error: { errors: [{ reason }] } });
+    expect(gmailErrorReason(body('rate limit exceeded'))).toBeUndefined(); // spaces
+    expect(gmailErrorReason(body('user@example.com'))).toBeUndefined(); // punctuation + @
+    expect(gmailErrorReason(body('a'.repeat(65)))).toBeUndefined(); // over the 64-char cap
+    expect(gmailErrorReason(body(403))).toBeUndefined(); // not a string
+    expect(gmailErrorReason(body(''))).toBeUndefined(); // empty
+    expect(gmailErrorReason(body('rateLimitExceeded'))).toBe('rateLimitExceeded');
+    expect(gmailErrorReason(body('insufficientPermissions'))).toBe('insufficientPermissions');
+  });
+
+  it('falls back to the status enum, and survives malformed bodies', async () => {
+    const { gmailErrorReason } = await import('../src/google/gmail-rest.js');
+    expect(
+      gmailErrorReason(JSON.stringify({ error: { errors: [{ reason: 'has spaces' }], status: 'RESOURCE_EXHAUSTED' } })),
+    ).toBe('RESOURCE_EXHAUSTED');
+    expect(gmailErrorReason('not json at all')).toBeUndefined();
+    expect(gmailErrorReason('')).toBeUndefined();
+    expect(gmailErrorReason(JSON.stringify({}))).toBeUndefined();
+    expect(gmailErrorReason(JSON.stringify({ error: { errors: 'nope' } }))).toBeUndefined();
+  });
+});

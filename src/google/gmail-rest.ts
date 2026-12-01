@@ -4,8 +4,9 @@
  * Talks to the Gmail API v1 REST endpoints with a bearer token supplied
  * by the caller (the token vault hands out access tokens; this client
  * never sees refresh tokens or credentials). Error messages name only
- * the operation and HTTP status — response bodies are never surfaced,
- * because Gmail error bodies can quote message data.
+ * the operation, the HTTP status, and Google's machine-readable
+ * reason slug — response bodies are never surfaced whole, because
+ * Gmail error bodies can quote message data (see gmailErrorReason).
  */
 
 import {
@@ -35,11 +36,39 @@ const OP_UNITS: Record<string, number> = {
 
 export class GmailApiError extends Error {
   readonly status: number;
+  /** Google's machine-readable reason slug (e.g. rateLimitExceeded), when present. */
+  readonly reason?: string;
 
-  constructor(operation: string, status: number) {
-    super(`Gmail API ${operation} failed with status ${status}`);
+  constructor(operation: string, status: number, reason?: string) {
+    super(`Gmail API ${operation} failed with status ${status}${reason ? ` (${reason})` : ''}`);
     this.name = 'GmailApiError';
     this.status = status;
+    this.reason = reason;
+  }
+}
+
+/**
+ * Extract ONLY the machine-readable reason slug from a Gmail error
+ * body. Error bodies are never surfaced whole (they can quote
+ * message data); the slug is an enum-like token from a fixed
+ * vocabulary (rateLimitExceeded, userRateLimitExceeded,
+ * insufficientPermissions, forbidden, …) that names the failure
+ * class and carries no user data — the same treatment the spec
+ * already gives Firestore error codes. Anything that is not a
+ * single slug-shaped token is discarded.
+ */
+export function gmailErrorReason(bodyText: string): string | undefined {
+  try {
+    const body = JSON.parse(bodyText) as {
+      error?: { errors?: { reason?: unknown }[]; status?: unknown };
+    };
+    const reason = body.error?.errors?.[0]?.reason;
+    if (typeof reason === 'string' && /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(reason)) return reason;
+    const status = body.error?.status;
+    if (typeof status === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(status)) return status;
+    return undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -106,7 +135,8 @@ export class RestGmailClient implements GmailClient {
     }
     const response = await this.fetchFn()(`${this.baseUrl}${path}`, requestInit);
     if (!response.ok) {
-      throw new GmailApiError(operation, response.status);
+      const bodyText = await response.text().catch(() => '');
+      throw new GmailApiError(operation, response.status, gmailErrorReason(bodyText));
     }
     if (response.status === 204) return undefined;
     return (await response.json().catch(() => undefined)) as unknown;
