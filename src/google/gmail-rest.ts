@@ -48,13 +48,29 @@ interface HistoryEntryJson {
 
 export class RestGmailClient implements GmailClient {
   private readonly accessToken: () => Promise<string>;
-  private readonly fetchFn: typeof fetch;
+  private readonly fetchImpl: typeof fetch | undefined;
   private readonly baseUrl: string;
 
   constructor(deps: RestGmailClientDeps) {
     this.accessToken = deps.accessToken;
-    this.fetchFn = deps.fetchFn ?? fetch;
+    this.fetchImpl = deps.fetchFn;
     this.baseUrl = (deps.baseUrl ?? 'https://gmail.googleapis.com').replace(/\/$/, '');
+  }
+
+  /**
+   * The fetch implementation, retrieved per call and then invoked
+   * as a BARE call — never as a method of this client. workerd's
+   * fetch throws "Illegal invocation: function called with
+   * incorrect `this` reference" when its receiver is not the global
+   * object; storing fetch on the instance and calling
+   * this.fetchFn(...) was the Nov 30, 2026 sync fault — every sync
+   * threw on its first Gmail call, deterministically, while Node's
+   * receiver-insensitive fetch let the whole test suite pass. Same
+   * idiom as the Firestore client, which was live-proven the same
+   * day (the connect flow ran on it).
+   */
+  private fetchFn(): typeof fetch {
+    return this.fetchImpl ?? fetch;
   }
 
   private async request(operation: string, path: string, init?: { method?: string; body?: unknown }): Promise<unknown> {
@@ -66,7 +82,7 @@ export class RestGmailClient implements GmailClient {
       headers['Content-Type'] = 'application/json';
       requestInit.body = JSON.stringify(init.body);
     }
-    const response = await this.fetchFn(`${this.baseUrl}${path}`, requestInit);
+    const response = await this.fetchFn()(`${this.baseUrl}${path}`, requestInit);
     if (!response.ok) {
       throw new GmailApiError(operation, response.status);
     }

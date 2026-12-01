@@ -110,11 +110,22 @@ export class HttpReaderApi implements ReaderApi {
   constructor(
     private readonly baseUrl: string,
     private readonly readerKey: string,
-    private readonly fetchFn: typeof fetch = fetch,
+    private readonly fetchImpl: typeof fetch = fetch,
   ) {}
 
+  /**
+   * The fetch implementation, retrieved per call and then invoked
+   * as a BARE call — never as a method of this client. workerd's
+   * fetch throws "Illegal invocation" when its receiver is not the
+   * global object (the Nov 30, 2026 sync fault; this client had the
+   * identical latent defect). Same idiom as the Firestore client.
+   */
+  private fetchFn(): typeof fetch {
+    return this.fetchImpl;
+  }
+
   async readMail(accountId: AccountId, limit: number): Promise<ReaderReadResult> {
-    const res = await this.fetchFn(new URL('/read', this.baseUrl).toString(), {
+    const res = await this.fetchFn()(new URL('/read', this.baseUrl).toString(), {
       method: 'POST',
       headers: {
         'content-type': 'application/json',

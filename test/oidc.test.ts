@@ -193,3 +193,30 @@ describe('PubSubOidcVerifier', () => {
     expect(certsFetches()).toBe(1);
   });
 });
+
+describe('PubSubOidcVerifier fetch invocation (workerd receiver rule)', () => {
+  it('invokes the certs fetch with a bare receiver, never as a verifier method', async () => {
+    const keys = await generateKeys();
+    // workerd's fetch throws "Illegal invocation" when its receiver
+    // is a random object; Node's ignores it (Nov 30, 2026 fault).
+    const fetchFn = function (this: unknown) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ keys: [keys.publicJwk] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    } as unknown as typeof fetch;
+    const verifier = new PubSubOidcVerifier({
+      audience: AUDIENCE,
+      expectedEmail: EMAIL,
+      fetchFn,
+      now: () => NOW_MS,
+    });
+    const token = await signJwt(keys, validClaims());
+    await expect(verifier.verify(`Bearer ${token}`)).resolves.toEqual({ email: EMAIL });
+  });
+});
