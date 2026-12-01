@@ -37,6 +37,7 @@ import {
   type CollectorEnv,
 } from '../host/config.js';
 import { createFirestoreStores } from '../store/firestore-rest.js';
+import { debugSyncErrorsEnabled, describeErrorForDebug } from '../host/debug-error.js';
 
 type FirestoreStores = StoreBundle;
 
@@ -74,6 +75,15 @@ export class AccountSyncDO implements DurableObject {
   private engine: AccountEngine | null = null;
   private readService: ReadService | null = null;
   private stores: FirestoreStores | null = null;
+  /**
+   * TEMPORARY diagnostic (Nov 30, 2026): the sanitized description
+   * of the most recent fill failure, surfaced on the /read error
+   * response only while CM_DEBUG_SYNC_ERRORS=1. The ReadService
+   * contract collapses a fill throw into SOMETHING_WORSE, so the
+   * description is captured here, where the error still exists.
+   * Removed with the diagnostic (src/host/debug-error.ts).
+   */
+  private debugLastSyncError: string | null = null;
   readonly tenantId: TenantId;
   readonly accountId: AccountId;
 
@@ -142,6 +152,9 @@ export class AccountSyncDO implements DurableObject {
           // SOMETHING_WORSE, and the account looked merely stale
           // while every fill threw (Nov 30, 2026 sync fault).
           await this.coordinator.recordSyncFailure();
+          if (debugSyncErrorsEnabled(this.env)) {
+            this.debugLastSyncError = describeErrorForDebug(err);
+          }
           throw err;
         }
       },
@@ -223,6 +236,12 @@ export class AccountSyncDO implements DurableObject {
             return Response.json({ kind: 'answer', items });
           } catch (err) {
             if (isReadContractError(err)) {
+              // TEMPORARY diagnostic (Nov 30, 2026): while the gate
+              // is on, carry the sanitized fill error captured in
+              // wiring() so the operator can see the failing step.
+              if (debugSyncErrorsEnabled(this.env) && this.debugLastSyncError) {
+                return Response.json({ kind: 'error', code: err.code, debug: this.debugLastSyncError });
+              }
               return Response.json({ kind: 'error', code: err.code });
             }
             throw err;
@@ -242,6 +261,15 @@ export class AccountSyncDO implements DurableObject {
       // failure: the Worker turns it into the §9.4 revocation path.
       if (err instanceof TokenDeadError) {
         return Response.json({ kind: 'error', code: 'TOKEN_DEAD' }, { status: 409 });
+      }
+      // TEMPORARY diagnostic (Nov 30, 2026): while the gate is on, a
+      // /sync failure carries the sanitized error description. The
+      // status and the minimal shape are otherwise unchanged.
+      if (url.pathname === '/sync' && debugSyncErrorsEnabled(this.env)) {
+        return Response.json(
+          { error: 'request failed', debug: describeErrorForDebug(err) },
+          { status: 500 },
+        );
       }
       // Identical, minimal rejection surface (spec §8.2): no oracles.
       return Response.json({ error: 'request failed' }, { status: 500 });

@@ -106,6 +106,12 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_READER_SA_KEY?: string;
   /** Operator credential for destructive endpoints (Security S2). */
   CM_OPERATOR_KEY?: string;
+  /**
+   * TEMPORARY diagnostic gate (Nov 30, 2026): exactly "1" surfaces
+   * sanitized sync errors on the DO /sync + /read path
+   * (src/host/debug-error.ts). Removed with the diagnostic.
+   */
+  CM_DEBUG_SYNC_ERRORS?: string;
 }
 
 const DEFAULT_PROJECT_ID_PLACEHOLDER = 'PROJECT_ID_UNSET';

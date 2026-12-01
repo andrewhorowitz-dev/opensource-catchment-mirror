@@ -30,6 +30,13 @@ export interface ReaderDeps {
   accountStub: (tenantId: TenantId, accountId: AccountId) => {
     fetch(input: string, init?: RequestInit): Promise<Response>;
   };
+  /**
+   * TEMPORARY diagnostic gate (Nov 30, 2026): when true, a sanitized
+   * `debug` field from the DO's error payload is passed through on
+   * the SOMETHING_WORSE response. Removed with the diagnostic
+   * (src/host/debug-error.ts).
+   */
+  debugSyncErrors?: boolean;
 }
 
 const UNAUTHORIZED = () => Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
@@ -62,6 +69,7 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
     kind?: string;
     items?: unknown[];
     code?: string;
+    debug?: string;
   };
   if (payload.kind === 'answer') {
     return Response.json({ kind: 'answer', items: payload.items ?? [] });
@@ -71,6 +79,11 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
       { kind: 'error', code: 'WORK_IN_PROGRESS' },
       { status: 503, headers: { 'retry-after': '5' } },
     );
+  }
+  // TEMPORARY diagnostic (Nov 30, 2026): pass the DO's sanitized
+  // debug field through only while the operator gate is on.
+  if (deps.debugSyncErrors && typeof payload.debug === 'string') {
+    return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', debug: payload.debug }, { status: 503 });
   }
   return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
 }
