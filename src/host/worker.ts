@@ -174,7 +174,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
               `<p>${esc(pending.sharedAccountQuestion)}</p>` +
               `<label><input type="radio" name="sharedAccount" value="no" checked> No — this account is only mine</label><br>` +
               `<label><input type="radio" name="sharedAccount" value="yes"> Yes — someone else also uses this account</label>` +
-              `<p><em>If yes: connecting a shared account also caches the other person's mail. Scoping down is recommended.</em></p>` +
+              `<p><em>If yes: connecting a shared account also caches the other person's mail and calendar events. Scoping down is recommended.</em></p>` +
               `<button type="submit">Bind this account</button></form>`,
           );
         }
