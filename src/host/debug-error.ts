@@ -1,0 +1,104 @@
+/**
+ * TEMPORARY diagnostic surface (Andrew, Nov 30, 2026) — remove after
+ * the sync-engine failure is diagnosed. Same pattern as the earlier
+ * connect-flow diagnostic (PR #10, reverted by PR #12 once it had
+ * done its job).
+ *
+ * The sync paths' failure responses are deliberately minimal (§8.2):
+ * a failing sync becomes a bare 500 "request failed" at the Durable
+ * Object and a SOMETHING_WORSE at the reader API, with nothing
+ * logged. That posture is correct in steady state, but it made the
+ * Nov 30, 2026 sync fault (every account bound, never synced, every
+ * fill throwing on its first external step) undiagnosable from
+ * outside. When the operator sets CM_DEBUG_SYNC_ERRORS=1, failures
+ * on the DO /sync route and the DO /read fill carry a sanitized
+ * "debug" field — "<ErrorName>: <sanitized message>" — alongside the
+ * unchanged status and code, so the operator can read the failing
+ * step off the response.
+ *
+ * Sanitization is the safety-critical part. Only the error's NAME
+ * and a scrubbed message are surfaced:
+ *   - no authorization codes, tokens, secrets, or key material
+ *     (sensitive key=value / key: value pairs are replaced — in
+ *     plain AND JSON-quoted shapes, since the Firestore store
+ *     embeds raw JSON error bodies in its messages — and any long
+ *     base64-ish run is replaced wholesale);
+ *   - no identifiers: email addresses, dotted token shapes
+ *     (ya29.* / JWT segments), and long numeric IDs (a Google
+ *     `sub` is ~21 digits) are replaced;
+ *   - no URLs (a URL can carry a query string full of codes);
+ *   - no stack traces (name + message only, never err.stack);
+ *   - the message is whitespace-collapsed and truncated to 200
+ *     characters.
+ * Google's own error codes (invalid_client, invalid_grant, …) and
+ * Firestore/gRPC status text survive scrubbing by design — naming
+ * the failing step is the entire point. With the var absent or set
+ * to anything other than exactly "1", responses are byte-identical
+ * to the minimal surface.
+ */
+
+import type { CollectorEnv } from './config.js';
+
+/** The gate: exactly "1", nothing else (fail closed, like the rest). */
+export function debugSyncErrorsEnabled(env: CollectorEnv): boolean {
+  return env.CM_DEBUG_SYNC_ERRORS === '1';
+}
+
+const MAX_MESSAGE_CHARS = 200;
+
+/** Error names are class identifiers; anything else is not surfaced. */
+const SAFE_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/;
+
+/** ConnectError reasons and similar slugs: lowercase words + hyphens. */
+const SAFE_REASON = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+const URL_PATTERN = /https?:\/\/[^\s]+/gi;
+const BEARER_PATTERN = /\bBearer\s+[^\s,;]+/gi;
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+/**
+ * Sensitive key/value pairs, plain (`code=…`, `secret: …`) and
+ * JSON-shaped (`"client_secret": "…"` — note the optional closing
+ * quote between key and separator). Security review S-D1 (PR #10).
+ */
+const SENSITIVE_PAIR_PATTERN =
+  /\b(access_token|refresh_token|id_token|client_secret|private_key|confirm_token|api[_-]?key|authorization|password|secret|token|state|invite|code|key)["']?(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi;
+/** Dotted token shapes (ya29.*, JWTs): dot-joined segments defeat per-segment length rules. */
+const DOTTED_TOKEN_PATTERN = /\b[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]{2,})+\b/g;
+/** Long numeric identifiers (Google `sub` ≈ 21 digits; timestamps are 13 and survive). */
+const LONG_NUMBER_PATTERN = /\b\d{15,}\b/g;
+const LONG_RUN_PATTERN = /[A-Za-z0-9+/=_-]{24,}/g;
+
+/** Scrub a raw error message down to a value-free diagnostic line. */
+export function sanitizeErrorMessage(message: string): string {
+  const scrubbed = message
+    .replace(URL_PATTERN, '[url]')
+    .replace(BEARER_PATTERN, 'Bearer [redacted]')
+    .replace(EMAIL_PATTERN, '[email]')
+    .replace(SENSITIVE_PAIR_PATTERN, '$1$2[redacted]')
+    .replace(DOTTED_TOKEN_PATTERN, '[redacted]')
+    .replace(LONG_NUMBER_PATTERN, '[id]')
+    .replace(LONG_RUN_PATTERN, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return scrubbed.length > MAX_MESSAGE_CHARS ? scrubbed.slice(0, MAX_MESSAGE_CHARS) : scrubbed;
+}
+
+/**
+ * "<ErrorName>: <sanitized message>" for a thrown value. A
+ * ConnectError reason slug (invalid-state, email-mismatch, …) is
+ * prefixed to the message when present — it names the failing step
+ * most precisely.
+ */
+export function describeErrorForDebug(err: unknown): string {
+  const rawName = err instanceof Error ? err.name : '';
+  const name = SAFE_NAME.test(rawName) ? rawName : 'Error';
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const reason =
+    typeof err === 'object' && err !== null && 'reason' in err
+      ? (err as { reason: unknown }).reason
+      : undefined;
+  const message = sanitizeErrorMessage(rawMessage);
+  return typeof reason === 'string' && SAFE_REASON.test(reason)
+    ? `${name}: [${reason}] ${message}`
+    : `${name}: ${message}`;
+}

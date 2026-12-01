@@ -44,6 +44,7 @@ import {
   type CollectorEnv,
 } from './config.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
+import { debugSyncErrorsEnabled } from './debug-error.js';
 import { buildHealth } from './health.js';
 import { handlePubSubPush } from './push.js';
 import { handleRead } from './reader.js';
@@ -212,6 +213,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             readerKeyStore: w.stores.reader.readerKeyStore,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
+            debugSyncErrors: debugSyncErrorsEnabled(env),
           });
         }
         case '/health': {

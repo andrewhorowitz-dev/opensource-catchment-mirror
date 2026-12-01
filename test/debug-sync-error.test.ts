@@ -1,0 +1,241 @@
+import { describe, expect, it } from 'vitest';
+import type { GoogleOAuthHttp } from '../src/auth/oauth.js';
+import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
+import {
+  debugSyncErrorsEnabled,
+  describeErrorForDebug,
+  sanitizeErrorMessage,
+} from '../src/host/debug-error.js';
+import { handleRead } from '../src/host/reader.js';
+import { createMemoryStores } from '../src/store/memory.js';
+import { issueReaderKey } from '../src/host/reader-keys.js';
+import { configFromEnv } from '../src/host/config.js';
+
+/**
+ * The TEMPORARY sync diagnostic (Nov 30, 2026): gated on
+ * CM_DEBUG_SYNC_ERRORS === "1" exactly, sanitized, and confined to
+ * the DO /sync + /read path. These tests pin the gate, the
+ * sanitizer, and the on/off response shapes. They are removed with
+ * the diagnostic.
+ */
+
+const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
+
+describe('debugSyncErrorsEnabled — the gate fails closed', () => {
+  it('is on only for exactly "1"', () => {
+    expect(debugSyncErrorsEnabled({ CM_DEBUG_SYNC_ERRORS: '1' })).toBe(true);
+    expect(debugSyncErrorsEnabled({})).toBe(false);
+    expect(debugSyncErrorsEnabled({ CM_DEBUG_SYNC_ERRORS: 'true' })).toBe(false);
+    expect(debugSyncErrorsEnabled({ CM_DEBUG_SYNC_ERRORS: '0' })).toBe(false);
+    expect(debugSyncErrorsEnabled({ CM_DEBUG_SYNC_ERRORS: 'yes' })).toBe(false);
+    expect(debugSyncErrorsEnabled({ CM_DEBUG_SYNC_ERRORS: ' 1' })).toBe(false);
+  });
+});
+
+describe('sanitizeErrorMessage', () => {
+  it('strips URLs, Bearer tokens, and email addresses', () => {
+    const out = sanitizeErrorMessage(
+      'GET https://gmail.googleapis.com/users/me failed for fourpshot@gmail.com with Bearer ya29-secret-value',
+    );
+    expect(out).not.toContain('gmail.googleapis.com');
+    expect(out).not.toContain('fourpshot');
+    expect(out).not.toContain('ya29-secret-value');
+    expect(out).toContain('[url]');
+    expect(out).toContain('[email]');
+  });
+
+  it('strips sensitive key=value pairs, plain and JSON-quoted', () => {
+    const plain = sanitizeErrorMessage('refresh failed: refresh_token=rt-abcdef0123456789 code=4/0AfJohndoe');
+    expect(plain).not.toContain('rt-abcdef0123456789');
+    expect(plain).not.toContain('4/0AfJohndoe');
+    const json = sanitizeErrorMessage('{"error": "invalid_grant", "client_secret": "GOCSPX-abcdef0123456789"}');
+    expect(json).not.toContain('GOCSPX');
+    expect(json).toContain('invalid_grant');
+  });
+
+  it('strips long numeric IDs and long base64-ish runs', () => {
+    const out = sanitizeErrorMessage('account 101160831779494411941 key abcdefghijklmnopqrstuvwxyz0123456789 failed');
+    expect(out).not.toContain('101160831779494411941');
+    expect(out).not.toContain('abcdefghijklmnopqrstuvwxyz0123456789');
+    expect(out).toContain('[id]');
+  });
+
+  it('keeps Google error codes and collapses whitespace, capped at 200 chars', () => {
+    expect(sanitizeErrorMessage('token  exchange\n\nfailed: invalid_client')).toBe(
+      'token exchange failed: invalid_client',
+    );
+    const long = sanitizeErrorMessage('word '.repeat(120));
+    expect(long.length).toBe(200);
+  });
+});
+
+describe('describeErrorForDebug', () => {
+  it('surfaces the error name and sanitized message', () => {
+    const err = new Error('no token record for account 101160831779494411941');
+    err.name = 'VaultError';
+    const out = describeErrorForDebug(err);
+    expect(out.startsWith('VaultError: ')).toBe(true);
+    expect(out).not.toContain('101160831779494411941');
+  });
+
+  it('falls back to a plain Error name for exotic names and non-Error values', () => {
+    expect(describeErrorForDebug('boom')).toBe('Error: boom');
+    const weird = new Error('x');
+    weird.name = 'not a name!';
+    expect(describeErrorForDebug(weird)).toBe('Error: x');
+  });
+});
+
+// --- DO surface -------------------------------------------------
+
+const oauthHttp: GoogleOAuthHttp = {
+  async tokenRequest() {
+    return { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600 };
+  },
+  async userinfo() {
+    return { sub: 'sub-1', email: 'fourpshot@gmail.com', email_verified: true };
+  },
+};
+
+class FakeStorage {
+  private readonly map = new Map<string, unknown>();
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.map.get(key) as T | undefined;
+  }
+  async put(key: string, value: unknown): Promise<void> {
+    this.map.set(key, value);
+  }
+  async delete(key: string): Promise<boolean> {
+    return this.map.delete(key);
+  }
+  async setAlarm(): Promise<void> {}
+  async getAlarm(): Promise<number | null> {
+    return null;
+  }
+}
+
+function makeFailingDO(gate?: string): AccountSyncDO {
+  const stores = createMemoryStores();
+  const env: CoordinatorEnv = {
+    CM_TENANT_ID: 'andrew',
+    CM_PROJECT_ID: 'catchment-mirror-test',
+    CM_OAUTH_CLIENT_ID: 'client-1',
+    CM_OAUTH_CLIENT_SECRET: 'secret-1',
+    CM_TOKEN_KEK: KEK,
+    CM_HOSTNAME: 'collector.example.com',
+    ...(gate !== undefined ? { CM_DEBUG_SYNC_ERRORS: gate } : {}),
+    __test: {
+      stores,
+      oauthHttp,
+      gmailFetch: (async () => {
+        throw new Error('gmail transport unavailable');
+      }) as typeof fetch,
+    },
+  };
+  const state = { id: { name: 'andrew:sub-1' }, storage: new FakeStorage() } as never;
+  return new AccountSyncDO(state, env);
+}
+
+describe('DO diagnostic surface', () => {
+  it('a failing /sync carries a sanitized debug field while the gate is on', async () => {
+    const instance = makeFailingDO('1');
+    const res = await instance.fetch(
+      new Request('https://do/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'sync' }),
+      }),
+    );
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as { error: string; debug?: string };
+    expect(body.error).toBe('request failed');
+    expect(body.debug).toBeDefined();
+    expect(body.debug).toContain('no token record for account');
+  });
+
+  it('a failing /sync is byte-identical to the minimal surface while the gate is off', async () => {
+    const instance = makeFailingDO();
+    const res = await instance.fetch(
+      new Request('https://do/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'sync' }),
+      }),
+    );
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: 'request failed' });
+  });
+
+  it('a failing read fill carries the debug field on the /read error while the gate is on', async () => {
+    const instance = makeFailingDO('1');
+    const res = await instance.fetch(
+      new Request('https://do/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ feed: 'mail' }),
+      }),
+    );
+    const body = (await res.json()) as { kind: string; code: string; debug?: string };
+    expect(body.kind).toBe('error');
+    expect(body.code).toBe('SOMETHING_WORSE');
+    expect(body.debug).toBeDefined();
+    expect(body.debug).toContain('no token record for account');
+  });
+
+  it('a failing read fill has no debug field while the gate is off', async () => {
+    const instance = makeFailingDO();
+    const res = await instance.fetch(
+      new Request('https://do/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ feed: 'mail' }),
+      }),
+    );
+    expect(await res.json()).toEqual({ kind: 'error', code: 'SOMETHING_WORSE' });
+  });
+});
+
+// --- Reader API passthrough --------------------------------------
+
+async function readWithStub(debugField: string | undefined, gate: boolean) {
+  const stores = createMemoryStores();
+  const { key } = await issueReaderKey(stores.readerKeyStore, 'andrew', 'test');
+  const cfg = configFromEnv({ CM_TENANT_ID: 'andrew', CM_INGESTION_ENABLED: 'true' });
+  const request = new Request('https://collector.example.com/read', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify({ feed: 'mail', accountId: 'sub-1' }),
+  });
+  return handleRead(request, {
+    cfg,
+    readerKeyStore: stores.readerKeyStore,
+    tenantIds: ['andrew'],
+    accountStub: () => ({
+      fetch: async () =>
+        Response.json({
+          kind: 'error',
+          code: 'SOMETHING_WORSE',
+          ...(debugField !== undefined ? { debug: debugField } : {}),
+        }),
+    }),
+    debugSyncErrors: gate,
+  });
+}
+
+describe('reader API debug passthrough', () => {
+  it('passes the debug field through on the 503 while the gate is on', async () => {
+    const res = await readWithStub('Error: no token record for account [id]', true);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      kind: 'error',
+      code: 'SOMETHING_WORSE',
+      debug: 'Error: no token record for account [id]',
+    });
+  });
+
+  it('drops the debug field while the gate is off, even if the DO sent one', async () => {
+    const res = await readWithStub('Error: no token record for account [id]', false);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ kind: 'error', code: 'SOMETHING_WORSE' });
+  });
+});
