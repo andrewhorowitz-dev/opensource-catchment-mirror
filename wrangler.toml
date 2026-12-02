@@ -16,6 +16,26 @@ main = "src/index.ts"
 compatibility_date = "2024-11-01"
 workers_dev = true
 
+# Observability (fleet trace standard, Dec 2, 2026): declared so a
+# wrangler deploy cannot silently drop the live setting. Mirrors the
+# live script settings read back via the Cloudflare API on Dec 2, 2026:
+# observability enabled, logs enabled/persisted with invocation logs,
+# traces disabled but persisted.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+head_sampling_rate = 1
+persist = true
+
 [durable_objects]
 bindings = [{ name = "ACCOUNT_SYNC", class_name = "AccountSyncDO" }]
 
