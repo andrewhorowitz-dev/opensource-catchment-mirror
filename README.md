@@ -1,4 +1,6 @@
 # catchment-mirror
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fandrewhorowitz-dev%2Fopensource-catchment-mirror.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fandrewhorowitz-dev%2Fopensource-catchment-mirror?ref=badge_shield)
+
 
 A common, reused sync subsystem that keeps a cache of a connected Google
 account's data current — mail, calendar, tasks, and notes — so that reader
@@ -93,3 +95,6 @@ npm test
 MIT (see LICENSE). Copyright (c) 2026 Andrew Horowitz. The license was
 aligned across the collector repos on Dec 1, 2026; this repository
 stays private, and publication remains a separate decision (spec §18).
+
+
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fandrewhorowitz-dev%2Fopensource-catchment-mirror.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fandrewhorowitz-dev%2Fopensource-catchment-mirror?ref=badge_large)
