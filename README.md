@@ -1,4 +1,6 @@
 # catchment-mirror
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/andrewdhorowitz-dev/opensource-catchment-mirror/badge)](https://scorecard.dev/viewer/?uri=github.com/andrewdhorowitz-dev/opensource-catchment-mirror) [![CI](https://github.com/andrewdhorowitz-dev/opensource-catchment-mirror/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewdhorowitz-dev/opensource-catchment-mirror/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/andrewdhorowitz-dev/opensource-catchment-mirror)](LICENSE) [![Scorecard](https://github.com/andrewdhorowitz-dev/opensource-catchment-mirror/actions/workflows/scorecard.yml/badge.svg)](https://github.com/andrewdhorowitz-dev/opensource-catchment-mirror/actions/workflows/scorecard.yml)
+
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fandrewhorowitz-dev%2Fopensource-catchment-mirror.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fandrewhorowitz-dev%2Fopensource-catchment-mirror?ref=badge_shield)
 
 
