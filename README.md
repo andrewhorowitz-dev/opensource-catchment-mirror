@@ -100,3 +100,5 @@ stays private, and publication remains a separate decision (spec §18).
 
 
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fandrewhorowitz-dev%2Fopensource-catchment-mirror.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fandrewhorowitz-dev%2Fopensource-catchment-mirror?ref=badge_large)
+
+FOSSA verification: checks confirmed live 2026-12-08.
