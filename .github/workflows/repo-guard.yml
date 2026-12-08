@@ -1,0 +1,59 @@
+name: Repo Guard
+
+# Inline shape for repos outside the fleet-kit org: GitHub bars cross-org
+# calls to private reusable workflows, so this file runs the same steps as
+# fleet-kit's reusable repo-guard workflow directly. Nothing of fleet-kit is
+# committed to this repo — the kit is checked out at run time, only when the
+# guard runs, into the transient .repo-guard-kit/ path, using the read-only
+# FLEET_KIT_READ_TOKEN org secret.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  repo-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout caller repo (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout fleet-kit (the guard kit)
+        uses: actions/checkout@v4
+        with:
+          repository: andrewlabresearchstudio/fleet-kit
+          ref: main
+          token: ${{ secrets.FLEET_KIT_READ_TOKEN }}
+          path: .repo-guard-kit
+
+      - name: Install gitleaks (pinned)
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Run repo-guard over the PR/push range
+        env:
+          SIDE: ""
+        run: |
+          set -uo pipefail
+          # The guard's own checkout must not be part of the scanned tree.
+          rm -rf .repo-guard-kit/.git
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD_REF="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            HEAD_REF="${{ github.sha }}"
+          fi
+          # Run from the caller workspace; guard.sh finds its rules beside itself.
+          if [[ -z "$BASE" || "$BASE" == "0000000000000000000000000000000000000000" ]]; then
+            bash .repo-guard-kit/repo-guard/guard.sh --tree
+          else
+            bash .repo-guard-kit/repo-guard/guard.sh --range "$BASE..$HEAD_REF"
+          fi
