@@ -1,0 +1,10 @@
+name: Repo Guard
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  repo-guard:
+    uses: andrewlabresearchstudio/fleet-kit/.github/workflows/repo-guard.yml@main
+    secrets:
+      KIT_TOKEN: ${{ secrets.FLEET_KIT_READ_TOKEN }}
