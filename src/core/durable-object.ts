@@ -12,11 +12,21 @@
  *
  * Routes (internal — reached only through the Worker surface, never
  * directly by clients):
- *   GET  /health                  freshness verdict + signals
+ *   GET  /health                  freshness verdict + signals + breaker
  *   POST /sync {kind}             kind: sync | reconcile | renew-watch | purge
  *   POST /read {feed}             the §11 read contract for one feed
  *   POST /revoke                  freeze the account (§9.4)
+ *   POST /breaker-reset           operator reset of the circuit breaker
  *   POST /schedule-reconciliation arm the next jittered alarm
+ *
+ * Circuit breaker (Dec 8, 2026): every AUTOMATIC sync attempt —
+ * queue-driven /sync, the hourly alarm, and read fills — passes the
+ * coordinator's sync gate before any engine work runs. Attempts
+ * back off exponentially per consecutive failure, and at the
+ * threshold the account self-pauses: all three paths skip it until
+ * a single cooldown probe succeeds or the operator resets the
+ * breaker. Purge and stop-watch are never gated — deletions and
+ * revocation always continue, exactly as under the §9.4 freeze.
  */
 
 import { AccountCoordinator, type KeyValueStorage } from './coordinator.js';
@@ -160,6 +170,13 @@ export class AccountSyncDO implements DurableObject {
     this.readService = new ReadService({
       coordinator: this.coordinator,
       fill: async () => {
+        // Read fills are automatic attempts too: the same sync
+        // gate applies. A gated fill is not an error and records
+        // no failure — the read is served from whatever the cache
+        // holds (or the contract's retry-later outcomes), and no
+        // attempt reaches the upstream API.
+        const gate = await this.syncGate();
+        if (!gate.allowed) return;
         try {
           await this.engine?.syncMail();
         } catch (err) {
@@ -179,6 +196,29 @@ export class AccountSyncDO implements DurableObject {
       },
     });
     return { engine: this.engine, readService: this.readService, stores };
+  }
+
+  /**
+   * The single choke point for automatic sync attempts. Every
+   * trigger path — queue-driven /sync, the hourly alarm, read
+   * fills — consults this gate before any engine work. Operator
+   * pauses (the ingestion switch) and the circuit breaker both
+   * live here, so no path can hammer the upstream API around them:
+   * before this, the ingestion switch alone did NOT gate the queue
+   * path, and nothing gated retries at all (Dec 2–8, 2026: ~150
+   * hours of unbounded retries per account).
+   */
+  private async syncGate(): Promise<
+    | { allowed: true; probe: boolean }
+    | { allowed: false; reason: 'ingestion-disabled' | 'backoff' | 'circuit-open'; retryAt: number | null }
+  > {
+    const cfg = configFromEnv(this.env);
+    if (!cfg.ingestionEnabled) {
+      return { allowed: false, reason: 'ingestion-disabled', retryAt: null };
+    }
+    const decision = await this.coordinator.checkSyncGate();
+    if (decision.allowed) return { allowed: true, probe: decision.probe };
+    return { allowed: false, reason: decision.reason, retryAt: decision.retryAt };
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -202,6 +242,12 @@ export class AccountSyncDO implements DurableObject {
           // Dec 3, 2026 block. IDs only, never content.
           const tombstones = await this.coordinator.getTombstones();
           const recentTombstones = tombstones.slice(-5);
+          // The circuit-breaker state, always present: an open
+          // breaker is the account's self-pause escalation, and the
+          // operator's health surface must show the state and the
+          // trip reason — not just a failure count. Codes, counts,
+          // and timestamps only.
+          const breakerState = await this.coordinator.getBreakerState();
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
@@ -210,6 +256,16 @@ export class AccountSyncDO implements DurableObject {
             lastSuccessfulSyncAt: signals.lastSuccessfulSyncAt,
             lastFailedSyncAt: signals.lastFailedSyncAt,
             consecutiveFailures: signals.consecutiveFailures,
+            breaker: {
+              status: breakerState.status,
+              consecutiveFailures: breakerState.consecutiveFailures,
+              trippedAt: breakerState.trippedAt,
+              tripReason: breakerState.tripReason,
+              tripCount: breakerState.tripCount,
+              nextAttemptAt: breakerState.nextAttemptAt,
+              lastSkippedAt: breakerState.lastSkippedAt,
+              lastSkipReason: breakerState.lastSkipReason,
+            },
             ...(recentTombstones.length > 0 ? { recentTombstones } : {}),
             ...(debug !== undefined ? { debug } : {}),
           });
@@ -219,9 +275,34 @@ export class AccountSyncDO implements DurableObject {
           const notice = await this.coordinator.revoke('user');
           return Response.json(notice);
         }
+        case '/breaker-reset': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action only — the Worker route that reaches
+          // this is operator-key gated, like /revoke (Security S2).
+          const breaker = await this.coordinator.resetBreaker();
+          return Response.json({ kind: 'breaker-reset', breaker });
+        }
         case '/sync': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           const body = (await request.json().catch(() => ({}))) as { kind?: string };
+          // Automatic work passes the sync gate first (queue path —
+          // the path the ingestion switch alone never gated).
+          // A skip is a SUCCESS outcome, answered 200: the queue
+          // consumer must ack the message, not retry it — retrying
+          // a gated message would recreate the hammering the gate
+          // exists to stop. stop-watch and purge are exempt:
+          // revocation work always continues.
+          if (body.kind !== 'stop-watch' && body.kind !== 'purge') {
+            const gate = await this.syncGate();
+            if (!gate.allowed) {
+              return Response.json({
+                ok: true,
+                kind: body.kind ?? 'sync',
+                skipped: gate.reason,
+                ...(gate.retryAt !== null ? { retryAt: gate.retryAt } : {}),
+              });
+            }
+          }
           const { engine, stores } = this.wiring();
           try {
             switch (body.kind) {
@@ -323,6 +404,13 @@ export class AccountSyncDO implements DurableObject {
       const cfg = configFromEnv(this.env);
       if (!cfg.ingestionEnabled) return;
       if (await this.coordinator.isRevoked()) return;
+      // The alarm is an automatic attempt: the circuit breaker
+      // gates it exactly like the queue and read-fill paths. A
+      // skip records no failure — the alarm was already
+      // rescheduled above, so the cadence survives (§10.3) and the
+      // next wake-up re-checks the gate.
+      const gate = await this.coordinator.checkSyncGate();
+      if (!gate.allowed) return;
       const { engine } = this.wiring();
       await engine.reconcile();
     } catch (err) {

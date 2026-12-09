@@ -19,8 +19,46 @@
 
 import { computeFreshness, type FreshnessVerdict } from '../core/freshness.js';
 import type { TombstoneRecord } from '../core/coordinator.js';
+import { CIRCUIT_OPEN_CODE, type BreakerState } from '../core/breaker.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
+
+/**
+ * The circuit-breaker state as carried on the health surface: the
+ * account's self-pause state, its trip reason code, and when the
+ * next attempt becomes possible. Codes, counts, and timestamps
+ * only — the escalation must be visible here, not inferable only
+ * from a raw failure count (Dec 8, 2026).
+ */
+export interface AccountBreakerHealth {
+  status: BreakerState['status'];
+  consecutiveFailures: number;
+  trippedAt: number | null;
+  tripReason: string | null;
+  tripCount: number;
+  nextAttemptAt: number;
+  lastSkippedAt: number | null;
+  lastSkipReason: BreakerState['lastSkipReason'];
+}
+
+/**
+ * One tripped-breaker escalation, in the fleet's bad-state marker
+ * shape: a structured, machine-readable record (code, counts,
+ * state, timestamps — no message content, no error text) that a
+ * Muse-side watcher can pick up from the health read and raise
+ * as one alert per incident. This is the watcher hook; the
+ * watcher itself lives on the Muse side, not in this repo.
+ */
+export interface CircuitEscalation {
+  code: typeof CIRCUIT_OPEN_CODE;
+  accountId: AccountId;
+  email: string;
+  state: 'open';
+  consecutiveFailures: number;
+  trippedAt: number;
+  tripReason: string;
+  nextAttemptAt: number;
+}
 
 export interface AccountHealth {
   accountId: AccountId;
@@ -32,6 +70,13 @@ export interface AccountHealth {
   lastSuccessfulSyncAt: number | null;
   lastFailedSyncAt: number | null;
   consecutiveFailures: number;
+  /**
+   * The account's circuit-breaker state — present when the probe
+   * reports it. An `open` status means the account has paused its
+   * own syncing after repeated failures; see also the top-level
+   * `escalations` marker list.
+   */
+  breaker?: AccountBreakerHealth;
   /**
    * The account's most recent tombstones — source message IDs a
    * sync found permanently gone at fetch (404) and treated as
@@ -62,6 +107,13 @@ export interface CollectorHealth {
    */
   authorizedUserCount: number;
   unknownIdentities: AccountId[];
+  /**
+   * Bad-state markers for every account whose circuit breaker is
+   * currently open (empty when none). The escalation leg of the
+   * breaker: a watcher keys off this list — one entry per tripped
+   * account — instead of scraping failure counts.
+   */
+  escalations: CircuitEscalation[];
 }
 
 export interface HealthDeps {
@@ -78,6 +130,7 @@ export interface HealthDeps {
     lastSuccessfulSyncAt: number | null;
     lastFailedSyncAt: number | null;
     consecutiveFailures: number;
+    breaker?: AccountBreakerHealth;
     recentTombstones?: TombstoneRecord[];
     debug?: string;
   }>;
@@ -88,6 +141,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
   const known = new Set(deps.knownEmails.map((e) => e.toLowerCase()));
   const out: AccountHealth[] = [];
   const unknownIdentities: AccountId[] = [];
+  const escalations: CircuitEscalation[] = [];
   let authorizedUserCount = 0;
 
   for (const account of accounts) {
@@ -111,6 +165,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         lastSuccessfulSyncAt: probeResult.lastSuccessfulSyncAt,
         lastFailedSyncAt: probeResult.lastFailedSyncAt,
         consecutiveFailures: probeResult.consecutiveFailures,
+        ...(probeResult.breaker !== undefined ? { breaker: probeResult.breaker } : {}),
         ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0
           ? { recentTombstones: probeResult.recentTombstones }
           : {}),
@@ -118,6 +173,28 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
           ? { debug: probeResult.debug }
           : {}),
       });
+      // The escalation marker: one entry per tripped account. A
+      // revoked account is frozen by the revocation mechanism, not
+      // by the breaker, so it never escalates here.
+      const breaker = probeResult.breaker;
+      if (
+        breaker !== undefined &&
+        breaker.status === 'open' &&
+        account.status !== 'revoked' &&
+        breaker.trippedAt !== null &&
+        breaker.tripReason !== null
+      ) {
+        escalations.push({
+          code: CIRCUIT_OPEN_CODE,
+          accountId: account.accountId,
+          email: account.email,
+          state: 'open',
+          consecutiveFailures: breaker.consecutiveFailures,
+          trippedAt: breaker.trippedAt,
+          tripReason: breaker.tripReason,
+          nextAttemptAt: breaker.nextAttemptAt,
+        });
+      }
     } else {
       // A probe failure is itself a health signal: never-synced reads
       // as stale/unknown, never as healthy (§10.2).
@@ -150,5 +227,6 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
     accounts: out,
     authorizedUserCount,
     unknownIdentities,
+    escalations,
   };
 }

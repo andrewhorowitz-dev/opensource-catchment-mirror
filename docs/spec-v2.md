@@ -193,6 +193,17 @@ Any reader whose output drives real-world action (alerts, alarms, leave-times, p
 
 At least hourly, each instance wakes into Pub/Sub and verifies nothing was missed, re-syncing any gap — so a dropped push is caught within the hour. "Hourly" is jittered: each instance schedules its next refresh at **60 minutes ± a random 5 minutes**, so instances never wake in lockstep and never burst Google or Pub/Sub on the hour.
 
+### 10.4 Failure discipline: backoff, circuit breaker, self-pause (Dec 8, 2026)
+
+Automatic work never retries unboundedly — the fleet principle for anything not literally manually triggered. Every sync attempt, from every trigger path (queue drain, hourly alarm, read fill), passes a single per-account gate in the Durable Object before any engine work runs:
+
+- **Backoff.** Consecutive failures space attempts exponentially (1m, 2m, 4m, 8m …, equal-jittered, 30-minute ceiling), computed from the same failure recording the freshness signals use, so all paths share one count.
+- **Circuit breaker.** At 5 consecutive failures the breaker trips open and the account self-pauses: all paths skip it. The trip is an escalation, not a silent state — the health surface (§15.2) carries the account's `breaker` state and reason code plus a top-level `escalations` marker list (machine-readable; code, counts, state, timestamps only) for watcher consumers.
+- **Reset.** A tripped breaker never resets on a timer alone. After the cooldown (6h, doubling per failed probe to a 24h ceiling) exactly one probe attempt is allowed; its success closes the breaker, its failure re-opens it. The operator can also reset it (`POST /breaker/reset`, operator key only, audit-logged).
+- **Exemptions.** Revocation work — purge and watch-stop — is never gated: deletions always continue, exactly as under the §9.4 freeze. The operator's ingestion switch (§13.4) is enforced at the same gate, on every path.
+
+Motivating incident (Dec 2–8, 2026): with no backoff anywhere, three independent retry paths sustained ~63–87 failed attempts per hour per account for ~150 hours, and the upstream penalty they kept re-triggering could only clear inside a genuine zero-attempt window the retries themselves prevented.
+
 ## 11. Read contract
 
 Callers see one interface and no layers. Every read is served from the Durable Object cache; a caller never reads the bottom layer (Google) directly, and values found by a bottom-layer pull are never handed straight back — they land in the cache first and the caller is then served from there. A fill makes a read slower, never different in shape. Concurrent misses for one account collapse into a single pull via the Durable Object's serialization (§7).
