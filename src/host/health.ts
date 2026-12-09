@@ -18,6 +18,7 @@
  */
 
 import { computeFreshness, type FreshnessVerdict } from '../core/freshness.js';
+import type { TombstoneRecord } from '../core/coordinator.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
 
@@ -31,6 +32,14 @@ export interface AccountHealth {
   lastSuccessfulSyncAt: number | null;
   lastFailedSyncAt: number | null;
   consecutiveFailures: number;
+  /**
+   * The account's most recent tombstones — source message IDs a
+   * sync found permanently gone at fetch (404) and treated as
+   * deleted — present only when the log is non-empty. IDs only,
+   * never content: this is what makes a poisoned ID identifiable
+   * (it was visible on no surface during the Dec 3, 2026 block).
+   */
+  recentTombstones?: TombstoneRecord[];
   /**
    * TEMPORARY diagnostic (Nov 30, 2026): the sanitized description
    * of the account's most recent sync failure, present only while
@@ -69,6 +78,7 @@ export interface HealthDeps {
     lastSuccessfulSyncAt: number | null;
     lastFailedSyncAt: number | null;
     consecutiveFailures: number;
+    recentTombstones?: TombstoneRecord[];
     debug?: string;
   }>;
 }
@@ -101,6 +111,9 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         lastSuccessfulSyncAt: probeResult.lastSuccessfulSyncAt,
         lastFailedSyncAt: probeResult.lastFailedSyncAt,
         consecutiveFailures: probeResult.consecutiveFailures,
+        ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0
+          ? { recentTombstones: probeResult.recentTombstones }
+          : {}),
         ...(deps.debugSyncErrors && typeof probeResult.debug === 'string'
           ? { debug: probeResult.debug }
           : {}),

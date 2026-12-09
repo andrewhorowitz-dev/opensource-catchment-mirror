@@ -11,6 +11,7 @@
 
 import {
   HistoryNotFoundError,
+  type GetMessagesResult,
   type GmailClient,
   type GmailMessage,
   type HistoryRecord,
@@ -219,26 +220,47 @@ export class RestGmailClient implements GmailClient {
     return { messages, historyId: profile.historyId };
   }
 
-  async getMessages(ids: string[]): Promise<GmailMessage[]> {
-    return Promise.all(
-      ids.map(async (id) => {
-        const msg = (await this.request(
-          'getMessage',
-          `/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`,
-        )) as {
-          id: string;
-          historyId: string;
-          internalDate: string;
-          labelIds?: string[];
-        };
-        return {
-          id: msg.id,
-          historyId: msg.historyId,
-          internalDate: Number(msg.internalDate),
-          labelIds: msg.labelIds ?? [],
-          payload: msg,
-        } satisfies GmailMessage;
+  async getMessages(ids: string[]): Promise<GetMessagesResult> {
+    // A 404 for an individual message means it was deleted or
+    // expunged between the listing/history event and this fetch:
+    // report it in notFoundIds (the caller tombstones it) instead
+    // of failing the whole batch. Before this, one poisoned ID
+    // rejected the Promise.all and aborted every sync whose window
+    // contained it — deterministically, forever (the Dec 3, 2026
+    // andrew@ block: 3,095 consecutive failures on one dead ID).
+    // Every other status keeps the old behavior: throw.
+    const results = await Promise.all(
+      ids.map(async (id): Promise<GmailMessage | null> => {
+        try {
+          const msg = (await this.request(
+            'getMessage',
+            `/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`,
+          )) as {
+            id: string;
+            historyId: string;
+            internalDate: string;
+            labelIds?: string[];
+          };
+          return {
+            id: msg.id,
+            historyId: msg.historyId,
+            internalDate: Number(msg.internalDate),
+            labelIds: msg.labelIds ?? [],
+            payload: msg,
+          } satisfies GmailMessage;
+        } catch (error) {
+          if (error instanceof GmailApiError && error.status === 404) return null;
+          throw error;
+        }
       }),
     );
+    const messages: GmailMessage[] = [];
+    const notFoundIds: string[] = [];
+    ids.forEach((id, i) => {
+      const msg = results[i];
+      if (msg) messages.push(msg);
+      else notFoundIds.push(id);
+    });
+    return { messages, notFoundIds };
   }
 }

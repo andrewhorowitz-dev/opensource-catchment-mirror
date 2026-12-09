@@ -23,6 +23,14 @@ export interface SyncResult {
   deleted: number;
   /** True when the sync went through the bounded re-baseline path. */
   rebaselined: boolean;
+  /**
+   * Source IDs this sync found permanently gone at fetch time
+   * (per-message 404) and tombstoned — treated as deletions.
+   * Present only when at least one tombstone occurred. Recorded
+   * so a poisoned ID is identifiable after the fact (before this
+   * field existed, the failing ID was visible on no surface).
+   */
+  tombstonedIds?: string[];
 }
 
 export interface FeedModule {

@@ -195,6 +195,13 @@ export class AccountSyncDO implements DurableObject {
             const stashed = await this.state.storage.get<string>('cmDebugLastSyncError');
             if (typeof stashed === 'string') debug = stashed;
           }
+          // The most recent tombstones (source IDs a sync found
+          // permanently gone at fetch and treated as deleted), so a
+          // poisoned ID is identifiable from the operator's health
+          // surface — it was visible on no surface during the
+          // Dec 3, 2026 block. IDs only, never content.
+          const tombstones = await this.coordinator.getTombstones();
+          const recentTombstones = tombstones.slice(-5);
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
@@ -203,6 +210,7 @@ export class AccountSyncDO implements DurableObject {
             lastSuccessfulSyncAt: signals.lastSuccessfulSyncAt,
             lastFailedSyncAt: signals.lastFailedSyncAt,
             consecutiveFailures: signals.consecutiveFailures,
+            ...(recentTombstones.length > 0 ? { recentTombstones } : {}),
             ...(debug !== undefined ? { debug } : {}),
           });
         }

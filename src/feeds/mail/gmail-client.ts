@@ -38,6 +38,21 @@ export class HistoryNotFoundError extends Error {
   }
 }
 
+export interface GetMessagesResult {
+  /** The messages that could be fetched, in request order. */
+  messages: GmailMessage[];
+  /**
+   * IDs the source reported as permanently gone (404) during this
+   * fetch, in request order. A per-message 404 is NOT an error for
+   * the batch: the message was deleted or expunged between the
+   * listing/history event and the fetch, so there is nothing to
+   * fetch — the caller applies deletion semantics (tombstoning)
+   * for these IDs instead of aborting the sync. Any other failure
+   * still throws for the whole call.
+   */
+  notFoundIds: string[];
+}
+
 export interface GmailClient {
   /** Register (or replace) the INBOX watch for this mailbox. */
   watch(topicName: string): Promise<WatchState>;
@@ -46,6 +61,10 @@ export interface GmailClient {
   historyList(startHistoryId: string): Promise<{ records: HistoryRecord[]; historyId: string }>;
   /** Bounded window listing used by re-baseline, e.g. query "newer_than:30d". */
   messagesList(query: string): Promise<{ messages: { id: string }[]; historyId: string }>;
-  /** Fetch full messages. Implementations batch or cap concurrency (§3.1). */
-  getMessages(ids: string[]): Promise<GmailMessage[]>;
+  /**
+   * Fetch full messages. Implementations batch or cap concurrency
+   * (§3.1). Per-message 404s are reported in the result's
+   * notFoundIds, never thrown; any other failure throws.
+   */
+  getMessages(ids: string[]): Promise<GetMessagesResult>;
 }

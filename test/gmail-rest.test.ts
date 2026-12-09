@@ -164,7 +164,8 @@ describe('RestGmailClient.getMessages', () => {
       return jsonResponse(404, {});
     });
 
-    const messages = await client.getMessages(['m1', 'm2']);
+    const { messages, notFoundIds } = await client.getMessages(['m1', 'm2']);
+    expect(notFoundIds).toEqual([]);
     expect(messages).toHaveLength(2);
     expect(messages[0]).toEqual({
       id: 'm1',
@@ -178,6 +179,52 @@ describe('RestGmailClient.getMessages', () => {
     expect(messages[1]!.payload).toEqual(full2);
     expect(calls.every((c) => c.url.searchParams.get('format') === 'full')).toBe(true);
     expect(calls.every((c) => c.headers['Authorization'] === 'Bearer test-token')).toBe(true);
+  });
+
+  it('reports a per-message 404 in notFoundIds and still returns the fetched messages', async () => {
+    // Regression (Dec 3, 2026 poison-message block): one message in
+    // the window was permanently deleted before the fetch; its 404
+    // rejected the whole Promise.all, the sync aborted before its
+    // cursor advanced, and every later sync died on the same ID.
+    const full = { id: 'm1', threadId: 't1', historyId: '500', internalDate: '1700000000123' };
+    const { client } = makeClient((url) => {
+      if (url.pathname.endsWith('/messages/m1')) return jsonResponse(200, full);
+      if (url.pathname.endsWith('/messages/gone')) {
+        return jsonResponse(404, { error: { message: 'Requested entity was not found' } });
+      }
+      return jsonResponse(404, {});
+    });
+    const { messages, notFoundIds } = await client.getMessages(['gone', 'm1']);
+    expect(notFoundIds).toEqual(['gone']);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]!.id).toBe('m1');
+  });
+
+  it('still throws for the whole fetch when a message fails with a non-404 status', async () => {
+    const { client } = makeClient((url) => {
+      if (url.pathname.endsWith('/messages/m1')) {
+        return jsonResponse(200, { id: 'm1', historyId: '500', internalDate: '1700000000123' });
+      }
+      return jsonResponse(500, { error: { message: 'secret body text' } });
+    });
+    const error = await client.getMessages(['m1', 'm2']).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(GmailApiError);
+    expect((error as GmailApiError).status).toBe(500);
+  });
+
+  it('still throws on a 403 mid-batch (rate limit is not a tombstone)', async () => {
+    const { client } = makeClient((url) => {
+      if (url.pathname.endsWith('/messages/m1')) {
+        return jsonResponse(200, { id: 'm1', historyId: '500', internalDate: '1700000000123' });
+      }
+      return jsonResponse(403, {
+        error: { errors: [{ reason: 'rateLimitExceeded' }], status: 'RESOURCE_EXHAUSTED' },
+      });
+    });
+    const error = await client.getMessages(['m1', 'm2']).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(GmailApiError);
+    expect((error as GmailApiError).status).toBe(403);
+    expect((error as GmailApiError).reason).toBe('rateLimitExceeded');
   });
 });
 
@@ -241,7 +288,7 @@ describe('RestGmailClient quota pacing', () => {
       return jsonResponse(200, { id, historyId: '9', internalDate: '1000', labelIds: [] });
     }) as unknown as typeof fetch;
     const client = new RestGmailClient({ accessToken: async () => 'test-token', fetchFn, pacer });
-    const messages = await client.getMessages(['a', 'b']);
+    const { messages } = await client.getMessages(['a', 'b']);
     expect(messages).toHaveLength(2);
     expect(fetchTimes).toHaveLength(2);
     expect(Math.max(...fetchTimes)).toBeGreaterThanOrEqual(100);

@@ -3,6 +3,7 @@ import {
   AccountCoordinator,
   FrozenAccountError,
   MemoryStorage,
+  TOMBSTONE_LOG_LIMIT,
 } from '../src/core/coordinator.js';
 import { makeItem, NOW } from './helpers.js';
 
@@ -105,5 +106,43 @@ describe('revocation semantics', () => {
     expect((await c.freshness()).state).toBe('fresh');
     await c.revoke('user');
     expect((await c.freshness()).state).toBe('down');
+  });
+});
+
+describe('tombstone log', () => {
+  it('records tombstoned IDs with their time, oldest first', async () => {
+    const c = coordinator();
+    await c.serialize(async () => {
+      await c.recordTombstonesLocked(['gone-1']);
+      await c.recordTombstonesLocked(['gone-2', 'gone-3']);
+    });
+    expect(await c.getTombstones()).toEqual([
+      { id: 'gone-1', at: NOW },
+      { id: 'gone-2', at: NOW },
+      { id: 'gone-3', at: NOW },
+    ]);
+  });
+
+  it('an empty record is a no-op', async () => {
+    const c = coordinator();
+    await c.serialize(() => c.recordTombstonesLocked([]));
+    expect(await c.getTombstones()).toEqual([]);
+  });
+
+  it('keeps only the most recent TOMBSTONE_LOG_LIMIT records', async () => {
+    const c = coordinator();
+    const ids = Array.from({ length: TOMBSTONE_LOG_LIMIT + 5 }, (_, i) => `m${i}`);
+    await c.serialize(() => c.recordTombstonesLocked(ids));
+    const log = await c.getTombstones();
+    expect(log).toHaveLength(TOMBSTONE_LOG_LIMIT);
+    expect(log[0]!.id).toBe('m5');
+    expect(log[log.length - 1]!.id).toBe(`m${TOMBSTONE_LOG_LIMIT + 4}`);
+  });
+
+  it('purgeLocal clears the tombstone log with the rest of local state', async () => {
+    const c = coordinator();
+    await c.serialize(() => c.recordTombstonesLocked(['gone']));
+    await c.purgeLocal();
+    expect(await c.getTombstones()).toEqual([]);
   });
 });
