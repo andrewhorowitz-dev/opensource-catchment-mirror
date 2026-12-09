@@ -67,9 +67,26 @@ const CURSORS_KEY = 'cursors';
 const SIGNALS_KEY = 'signals';
 const REVOKED_KEY = 'revoked';
 const WINDOW_KEY = 'window';
+const TOMBSTONES_KEY = 'tombstones';
 
 /** Cap on the hot-cache recent window held by the coordinator. */
 export const RECENT_WINDOW_LIMIT = 200;
+
+/**
+ * One tombstone record: a source item ID a sync found permanently
+ * gone at fetch time (per-message 404) and treated as deleted.
+ * Kept so the ID is identifiable after the fact — the Dec 3, 2026
+ * poison-message block ran 3,095 failed syncs without the failing
+ * ID being visible on any surface.
+ */
+export interface TombstoneRecord {
+  id: string;
+  /** Epoch ms at which the sync tombstoned the ID. */
+  at: number;
+}
+
+/** Cap on the retained tombstone log (most recent wins). */
+export const TOMBSTONE_LOG_LIMIT = 100;
 
 const DEFAULT_SIGNALS: HealthSignals = {
   lastSuccessfulSyncAt: null,
@@ -211,17 +228,32 @@ export class AccountCoordinator {
     return feed ? window.filter((i) => i.feed === feed) : window;
   }
 
+  /** The retained tombstone log, oldest first. */
+  async getTombstones(): Promise<TombstoneRecord[]> {
+    return (await this.storage.get<TombstoneRecord[]>(TOMBSTONES_KEY)) ?? [];
+  }
+
+  /** recordTombstones without the lock — call ONLY inside serialize(). */
+  async recordTombstonesLocked(ids: readonly string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const at = this.now();
+    const next = [...(await this.getTombstones()), ...ids.map((id) => ({ id, at }))];
+    await this.storage.put(TOMBSTONES_KEY, next.slice(-TOMBSTONE_LOG_LIMIT));
+  }
+
   /**
-   * Clear all local state (hot window, cursors, signals) — the local
-   * half of a revocation purge (§9.4). The durable half is the
-   * store's purgeAccount. The revoked flag itself is kept: a purged
-   * account stays frozen, it does not silently resurrect.
+   * Clear all local state (hot window, cursors, signals, tombstone
+   * log) — the local half of a revocation purge (§9.4). The durable
+   * half is the store's purgeAccount. The revoked flag itself is
+   * kept: a purged account stays frozen, it does not silently
+   * resurrect.
    */
   async purgeLocal(): Promise<void> {
     await this.serialize(async () => {
       await this.storage.delete(WINDOW_KEY);
       await this.storage.delete(CURSORS_KEY);
       await this.storage.delete(SIGNALS_KEY);
+      await this.storage.delete(TOMBSTONES_KEY);
     });
   }
 }

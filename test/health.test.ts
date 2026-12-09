@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest';
+import { MemoryAccountRegistry } from '../src/auth/oauth.js';
+import type { FreshnessVerdict } from '../src/core/freshness.js';
+import { buildHealth } from '../src/host/health.js';
+import { NOW } from './helpers.js';
+
+const FRESH: FreshnessVerdict = { state: 'fresh', reasons: [], lastSuccessAgeMs: 0 };
+
+async function registryWithBoundAccount() {
+  const registry = new MemoryAccountRegistry();
+  await registry.putAccount({
+    tenantId: 'tenant-1',
+    accountId: 'sub-123',
+    email: 'andrew@example.com',
+    status: 'bound',
+    feeds: ['mail'],
+  });
+  return registry;
+}
+
+function probeWith(extra: { recentTombstones?: { id: string; at: number }[] }) {
+  return async () => ({
+    freshness: FRESH,
+    lastSuccessfulSyncAt: NOW,
+    lastFailedSyncAt: null,
+    consecutiveFailures: 0,
+    ...extra,
+  });
+}
+
+describe('buildHealth tombstone pass-through', () => {
+  it("surfaces the probe's recentTombstones on the account's health", async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: probeWith({ recentTombstones: [{ id: 'poison', at: NOW }] }),
+    });
+    expect(health.accounts).toHaveLength(1);
+    expect(health.accounts[0]!.recentTombstones).toEqual([{ id: 'poison', at: NOW }]);
+  });
+
+  it('omits recentTombstones when the probe reports none', async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: probeWith({}),
+    });
+    expect(health.accounts).toHaveLength(1);
+    expect(health.accounts[0]).not.toHaveProperty('recentTombstones');
+  });
+
+  it('omits recentTombstones when the probe reports an empty log', async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: probeWith({ recentTombstones: [] }),
+    });
+    expect(health.accounts[0]).not.toHaveProperty('recentTombstones');
+  });
+});

@@ -7,6 +7,10 @@
  *  - Incremental sync via users.history.list from the stored
  *    historyId, fetching only new/changed messages; Gmail deletion
  *    and label events are applied as first-class sync operations (§9.2).
+ *  - A message that 404s at fetch time (deleted or expunged between
+ *    the history event and the fetch) is tombstoned — applied as a
+ *    deletion and recorded on the coordinator — never an abort:
+ *    one poisoned ID must not block the account's cursor.
  *  - A stale historyId (404) triggers a BOUNDED re-baseline:
  *    messages.list with newer_than:30d reconciled against the cache
  *    in both directions (§9.3), then adoption of the newest
@@ -119,6 +123,7 @@ export class MailModule implements FeedModule {
         for (const m of record.messagesDeleted) deleteIds.add(m.id);
       }
 
+      const tombstonedIds: string[] = [];
       if (upsertIds.size > 0) {
         const ids = [...upsertIds];
         // Fetch under the concurrency cap (§3.1): the cap counts
@@ -131,15 +136,24 @@ export class MailModule implements FeedModule {
         const fetched = await mapWithConcurrency(ids, MAX_FETCH_CONCURRENCY, (id) =>
           client.getMessages([id]),
         );
-        for (const messages of fetched) {
-          for (const msg of messages) {
+        for (const result of fetched) {
+          for (const msg of result.messages) {
             const item = this.toCachedItem(ctx, msg);
             await store.putItem(ctx.tenantId, item);
             await coordinator.applyChangeLocked({ kind: 'update', item });
             upserted++;
           }
+          tombstonedIds.push(...result.notFoundIds);
         }
       }
+      // Tombstones: an ID the history window names but the source
+      // now 404s was deleted or expunged between the history event
+      // and the fetch. It is gone, so it takes the deletion path
+      // below like any messagesDeleted ID — never an abort. Before
+      // this, the fetch threw and the cursor never advanced, so
+      // every later sync replayed the same window and died on the
+      // same ID (the Dec 3, 2026 poison-message block).
+      for (const id of tombstonedIds) deleteIds.add(id);
       for (const id of deleteIds) {
         if (await store.deleteItem(ctx.tenantId, 'mail', id)) deleted++;
         const existing = (await coordinator.getWindow('mail')).find((i) => i.id === id);
@@ -148,9 +162,16 @@ export class MailModule implements FeedModule {
         }
       }
 
+      await coordinator.recordTombstonesLocked(tombstonedIds);
       await coordinator.advanceCursorsLocked('mail', { historyId: history.historyId });
       await coordinator.recordSyncSuccess();
-      return { feed: 'mail' as const, upserted, deleted, rebaselined: false };
+      return {
+        feed: 'mail' as const,
+        upserted,
+        deleted,
+        rebaselined: false,
+        ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+      };
     });
   }
 
@@ -171,6 +192,7 @@ export class MailModule implements FeedModule {
     const liveIds = new Set(listing.messages.map((m) => m.id));
 
     let upserted = 0;
+    const tombstonedIds: string[] = [];
     if (listing.messages.length > 0) {
       const ids = listing.messages.map((m) => m.id);
       // Per-message fetch under the cap, as in sync() — the cap
@@ -178,15 +200,21 @@ export class MailModule implements FeedModule {
       const fetched = await mapWithConcurrency(ids, MAX_FETCH_CONCURRENCY, (id) =>
         client.getMessages([id]),
       );
-      for (const messages of fetched) {
-        for (const msg of messages) {
+      for (const result of fetched) {
+        for (const msg of result.messages) {
           const item = this.toCachedItem(ctx, msg);
           await store.putItem(ctx.tenantId, item);
           await coordinator.applyChangeLocked({ kind: 'update', item });
           upserted++;
         }
+        tombstonedIds.push(...result.notFoundIds);
       }
     }
+    // Tombstones: listed a moment ago but already 404 at fetch —
+    // the message is gone, so it is NOT live: removing it from
+    // liveIds lets the reconcile below delete any cached in-window
+    // copy, exactly as for a ghost the listing no longer returns.
+    for (const id of tombstonedIds) liveIds.delete(id);
 
     const windowStart = this.now() - 30 * 24 * 60 * 60 * 1000;
     let deleted = 0;
@@ -198,8 +226,15 @@ export class MailModule implements FeedModule {
       }
     }
 
+    await coordinator.recordTombstonesLocked(tombstonedIds);
     await coordinator.advanceCursorsLocked('mail', { historyId: listing.historyId }, { rebaseline: true });
     await coordinator.recordSyncSuccess();
-    return { feed: 'mail' as const, upserted, deleted, rebaselined: true };
+    return {
+      feed: 'mail' as const,
+      upserted,
+      deleted,
+      rebaselined: true,
+      ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+    };
   }
 }

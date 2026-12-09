@@ -4,6 +4,7 @@ import { InMemoryTenantStore } from '../src/store/firestore.js';
 import { MailModule, REBASELINE_QUERY } from '../src/feeds/mail/mail.js';
 import {
   HistoryNotFoundError,
+  type GetMessagesResult,
   type GmailClient,
   type GmailMessage,
   type HistoryRecord,
@@ -22,6 +23,10 @@ class FakeGmail implements GmailClient {
   historyResult: { records: HistoryRecord[]; historyId: string } = { records: [], historyId: '1001' };
   listResult: { messages: { id: string }[]; historyId: string } = { messages: [], historyId: '2000' };
   throw404 = false;
+  /** IDs the fake source reports as permanently gone (404) at fetch time. */
+  notFoundIds = new Set<string>();
+  /** When set, getMessages throws it — the non-404 failure model. */
+  fetchError: Error | null = null;
   messages = new Map<string, GmailMessage>();
 
   async watch(topicName: string): Promise<WatchState> {
@@ -37,8 +42,14 @@ class FakeGmail implements GmailClient {
     this.listQueries.push(query);
     return this.listResult;
   }
-  async getMessages(ids: string[]): Promise<GmailMessage[]> {
-    return ids.map((id) => this.messages.get(id)).filter((m): m is GmailMessage => m !== undefined);
+  async getMessages(ids: string[]): Promise<GetMessagesResult> {
+    if (this.fetchError) throw this.fetchError;
+    return {
+      messages: ids
+        .map((id) => this.messages.get(id))
+        .filter((m): m is GmailMessage => m !== undefined),
+      notFoundIds: ids.filter((id) => this.notFoundIds.has(id)),
+    };
   }
 }
 
@@ -137,6 +148,92 @@ describe('mail incremental sync', () => {
     const result = await mail.sync(CTX);
     expect(result.rebaselined).toBe(true);
     expect(result.upserted).toBe(1);
+  });
+});
+
+describe('mail tombstoning (per-message 404 at fetch)', () => {
+  it('a 404 mid-window does not block the sync: the cursor advances and the rest of the window applies', async () => {
+    // The Dec 3, 2026 poison-message block, as a regression test:
+    // one ID in the history window was expunged before the fetch,
+    // its 404 aborted every sync before the cursor could advance,
+    // and the account replayed the same window 3,095 times.
+    const { client, store, coordinator, mail } = setup();
+    await coordinator.advanceCursors('mail', { historyId: '1000' });
+    client.messages.set('live', msg('live'));
+    client.notFoundIds.add('poison');
+    client.historyResult = {
+      historyId: '1005',
+      records: [
+        {
+          messagesAdded: [{ id: 'live' }, { id: 'poison' }],
+          messagesDeleted: [],
+          labelsChanged: [],
+        },
+      ],
+    };
+    const result = await mail.sync(CTX);
+    expect(result.upserted).toBe(1);
+    expect(result.tombstonedIds).toEqual(['poison']);
+    expect(await store.getItem('tenant-1', 'mail', 'live')).toBeDefined();
+    expect((await coordinator.getCursors()).historyId).toBe('1005');
+    const signals = await coordinator.getSignals();
+    expect(signals.lastSuccessfulSyncAt).toBe(NOW);
+    expect(signals.consecutiveFailures).toBe(0);
+  });
+
+  it('the tombstoned ID is treated as deleted: a cached copy leaves the store and the window, and the tombstone is recorded', async () => {
+    const { client, store, coordinator, mail } = setup();
+    await coordinator.advanceCursors('mail', { historyId: '1000' });
+    const cached = makeItem('mail', { id: 'poison' });
+    await store.putItem('tenant-1', cached);
+    await coordinator.applyChange({ kind: 'update', item: cached });
+    // A label change names the cached message; by fetch time it has
+    // been expunged, so the source 404s it.
+    client.notFoundIds.add('poison');
+    client.historyResult = {
+      historyId: '1005',
+      records: [{ messagesAdded: [], messagesDeleted: [], labelsChanged: [{ id: 'poison' }] }],
+    };
+    const result = await mail.sync(CTX);
+    expect(result.upserted).toBe(0);
+    expect(result.deleted).toBe(1);
+    expect(result.tombstonedIds).toEqual(['poison']);
+    expect(await store.getItem('tenant-1', 'mail', 'poison')).toBeUndefined();
+    expect((await coordinator.getWindow('mail')).find((i) => i.id === 'poison')).toBeUndefined();
+    // The ID is on the record — identifiable after the fact.
+    expect(await coordinator.getTombstones()).toEqual([{ id: 'poison', at: NOW }]);
+    expect((await coordinator.getCursors()).historyId).toBe('1005');
+  });
+
+  it('a re-baseline tombstones a listed message that 404s at fetch: its cached in-window copy is deleted', async () => {
+    const { client, store, coordinator, mail } = setup();
+    await store.putItem('tenant-1', makeItem('mail', { id: 'poison', sourceCreatedAt: NOW - DAY }));
+    client.messages.set('live', msg('live'));
+    client.notFoundIds.add('poison');
+    client.listResult = { messages: [{ id: 'live' }, { id: 'poison' }], historyId: '2000' };
+    const result = await mail.sync(CTX);
+    expect(result.rebaselined).toBe(true);
+    expect(result.upserted).toBe(1);
+    expect(result.deleted).toBe(1);
+    expect(result.tombstonedIds).toEqual(['poison']);
+    expect(await store.getItem('tenant-1', 'mail', 'poison')).toBeUndefined();
+    expect(await store.getItem('tenant-1', 'mail', 'live')).toBeDefined();
+    expect((await coordinator.getCursors()).historyId).toBe('2000');
+  });
+
+  it('a non-404 fetch failure still aborts the sync: nothing applies and the cursor does not advance', async () => {
+    const { client, store, coordinator, mail } = setup();
+    await coordinator.advanceCursors('mail', { historyId: '1000' });
+    client.messages.set('live', msg('live'));
+    client.fetchError = new Error('Gmail API getMessage failed with status 500');
+    client.historyResult = {
+      historyId: '1005',
+      records: [{ messagesAdded: [{ id: 'live' }], messagesDeleted: [], labelsChanged: [] }],
+    };
+    await expect(mail.sync(CTX)).rejects.toThrow('500');
+    expect(await store.getItem('tenant-1', 'mail', 'live')).toBeUndefined();
+    expect((await coordinator.getCursors()).historyId).toBe('1000');
+    expect(await coordinator.getTombstones()).toEqual([]);
   });
 });
 

@@ -35,7 +35,7 @@ export interface AccountEngine {
   readonly accountId: AccountId;
   readonly coordinator: AccountCoordinator;
   /** Run one incremental mail sync (or a bounded re-baseline on 404). */
-  syncMail(): Promise<{ upserted: number; deleted: number; rebaselined: boolean }>;
+  syncMail(): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
   /** Register/renew the INBOX watch if it is near expiry (§3.1). */
   ensureWatch(): Promise<void>;
   /** Stop the Gmail watch (revocation path). */
@@ -45,7 +45,13 @@ export interface AccountEngine {
    * then apply the retention trim. Returns a small factual summary
    * (counts only — never content, never timing).
    */
-  reconcile(): Promise<{ upserted: number; deleted: number; trimmed: number; rebaselined: boolean }>;
+  reconcile(): Promise<{
+    upserted: number;
+    deleted: number;
+    trimmed: number;
+    rebaselined: boolean;
+    tombstonedIds?: string[];
+  }>;
   /** Apply the mail retention trim on its own. Chunked at BURST_THRESHOLD. */
   trimRetention(): Promise<number>;
 }

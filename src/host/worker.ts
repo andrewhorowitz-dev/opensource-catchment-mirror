@@ -248,6 +248,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 lastSuccessfulSyncAt: number | null;
                 lastFailedSyncAt: number | null;
                 consecutiveFailures: number;
+                recentTombstones?: { id: string; at: number }[];
                 debug?: string;
               };
             },
