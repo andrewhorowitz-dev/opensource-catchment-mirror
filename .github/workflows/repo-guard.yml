@@ -8,6 +8,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   repo-guard:
     uses: andrewhorowitz-dev/.github/.github/workflows/repo-guard.yml@main
