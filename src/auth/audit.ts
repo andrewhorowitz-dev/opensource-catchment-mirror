@@ -16,6 +16,7 @@ export type AuditEventType =
   | 'bind-rejected'
   | 'unbind'
   | 'revocation-freeze'
+  | 'circuit-breaker-reset'
   | 'purge-complete'
   | 'rebaseline'
   | 'unknown-user-detected';

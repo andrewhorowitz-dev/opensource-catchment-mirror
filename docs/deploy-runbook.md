@@ -149,6 +149,33 @@ unless the Worker already exists with a readable secret list:
 
 - Ingestion epoch off: set `CM_INGESTION_ENABLED=false` and redeploy
   — reads refuse as SOMETHING_WORSE, nothing new is ingested (§13.4).
+  The Durable Objects also honor the switch on every sync path,
+  including queued work — no redeploy-independent drain is needed.
 - Per-account freeze/purge: `POST /revoke` with a reader key.
 - Full stop: `wrangler delete` removes the Worker; Firestore data
   remains until deleted in the console (YOU).
+
+## Circuit breaker (automatic-work self-pause)
+
+Every automatic sync attempt — Pub/Sub queue work, the hourly DO
+alarm, read fills — passes one gate in the account's Durable
+Object. Consecutive failures back off exponentially (1m → 2m → 4m
+→ 8m, jittered, 30m ceiling); at 5 consecutive failures the
+account's breaker trips OPEN and the account pauses its own
+syncing for 6 hours. Nothing about a trip needs the operator for
+the pause itself — the pause IS the escalation:
+
+- Health shows it: each account carries a `breaker` object
+  (`status`, `trippedAt`, `tripReason`, `nextAttemptAt`), and the
+  top-level `escalations` list carries one machine-readable
+  `circuit-open` marker per tripped account — the hook a
+  Muse-side watcher alerts on.
+- A tripped breaker does not reset on a timer. After the cooldown,
+  exactly ONE probe attempt is allowed; success closes the
+  breaker, failure re-opens it with a doubled cooldown (12h, then
+  the 24h ceiling).
+- Operator reset (before the cooldown, or to clear a known-fixed
+  account): `POST /breaker/reset` with the OPERATOR key and body
+  `{"accountId": "<sub>"}`. The reset is audit-logged
+  (`circuit-breaker-reset`). Reader keys can never reset a
+  breaker.

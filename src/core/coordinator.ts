@@ -25,6 +25,20 @@ import type {
   TenantId,
 } from './types.js';
 import { computeFreshness, type FreshnessVerdict } from './freshness.js';
+import {
+  applyFailure,
+  applyProbeStart,
+  applyReset,
+  applySuccess,
+  gateDecision,
+  initialBreakerState,
+  DEFAULT_BREAKER_POLICY,
+  type BreakerState,
+  type GateDecision,
+} from './breaker.js';
+
+export type { BreakerState, GateDecision } from './breaker.js';
+export { DEFAULT_BREAKER_POLICY } from './breaker.js';
 
 /** Minimal key-value storage, satisfied by Durable Object storage. */
 export interface KeyValueStorage {
@@ -68,6 +82,14 @@ const SIGNALS_KEY = 'signals';
 const REVOKED_KEY = 'revoked';
 const WINDOW_KEY = 'window';
 const TOMBSTONES_KEY = 'tombstones';
+const BREAKER_KEY = 'breaker';
+
+/**
+ * Minimum interval between persisted skip records: a gated path can
+ * be hit by a queue burst, and the skip record is visibility state,
+ * not an audit log — one write per minute per account is plenty.
+ */
+const SKIP_RECORD_INTERVAL_MS = 60_000;
 
 /** Cap on the hot-cache recent window held by the coordinator. */
 export const RECENT_WINDOW_LIMIT = 200;
@@ -160,16 +182,87 @@ export class AccountCoordinator {
       connectionState: 'connected' as const,
       ...(expectedCadenceMs !== undefined ? { expectedCadenceMs } : {}),
     });
+    // A success closes the circuit breaker from any state — the
+    // closed state is what a half-open probe is trying to earn.
+    const breaker = await this.getBreakerState();
+    if (breaker.status !== 'closed' || breaker.consecutiveFailures !== 0 || breaker.nextAttemptAt !== 0) {
+      await this.storage.put(BREAKER_KEY, applySuccess(breaker));
+    }
   }
 
   async recordSyncFailure(opts: { apiHealthy?: boolean } = {}): Promise<void> {
     const signals = await this.getSignals();
+    const consecutiveFailures = signals.consecutiveFailures + 1;
     await this.storage.put(SIGNALS_KEY, {
       ...signals,
       lastFailedSyncAt: this.now(),
-      consecutiveFailures: signals.consecutiveFailures + 1,
+      consecutiveFailures,
       ...(opts.apiHealthy !== undefined ? { apiHealthy: opts.apiHealthy } : {}),
     });
+    // The same recording drives the circuit breaker (src/core/
+    // breaker.ts): backoff below the threshold, self-pause at it.
+    // Every trigger path records failures through here, so the
+    // breaker state is per-account and path-independent.
+    const breaker = await this.getBreakerState();
+    await this.storage.put(
+      BREAKER_KEY,
+      applyFailure(breaker, consecutiveFailures, this.now(), DEFAULT_BREAKER_POLICY),
+    );
+  }
+
+  /** The persisted circuit-breaker state for this account. */
+  async getBreakerState(): Promise<BreakerState> {
+    return (await this.storage.get<BreakerState>(BREAKER_KEY)) ?? initialBreakerState();
+  }
+
+  /**
+   * The single gate every automatic sync attempt must pass (the
+   * Durable Object calls this on the queue, alarm, and read-fill
+   * paths alike). A skipped attempt is NOT a failure and records
+   * none — it only leaves a throttled visibility trace in the
+   * breaker state for the health surface. An allowed probe takes
+   * its lease immediately, so a concurrent path skips instead of
+   * doubling the probe.
+   */
+  async checkSyncGate(): Promise<GateDecision> {
+    const state = await this.getBreakerState();
+    const now = this.now();
+    const decision = gateDecision(state, now);
+    if (decision.allowed) {
+      if (decision.probe) {
+        await this.storage.put(BREAKER_KEY, applyProbeStart(state, now, DEFAULT_BREAKER_POLICY));
+      }
+      return decision;
+    }
+    if (
+      state.lastSkippedAt === null ||
+      now - state.lastSkippedAt >= SKIP_RECORD_INTERVAL_MS ||
+      state.lastSkipReason !== decision.reason
+    ) {
+      await this.storage.put(BREAKER_KEY, {
+        ...state,
+        lastSkippedAt: now,
+        lastSkipReason: decision.reason,
+      });
+    }
+    return decision;
+  }
+
+  /**
+   * Operator reset of the circuit breaker (the manual leg of the
+   * reset pair — the other is a successful cooldown probe). Also
+   * zeroes the signals failure counter: leaving it high would make
+   * the very next failure re-trip the breaker instantly, which
+   * would make the reset meaningless. Last-failure history is kept.
+   */
+  async resetBreaker(): Promise<BreakerState> {
+    const next = applyReset(await this.getBreakerState());
+    await this.storage.put(BREAKER_KEY, next);
+    const signals = await this.getSignals();
+    if (signals.consecutiveFailures !== 0) {
+      await this.storage.put(SIGNALS_KEY, { ...signals, consecutiveFailures: 0 });
+    }
+    return next;
   }
 
   async freshness(feedSignals?: Partial<HealthSignals>): Promise<FreshnessVerdict> {
@@ -243,7 +336,7 @@ export class AccountCoordinator {
 
   /**
    * Clear all local state (hot window, cursors, signals, tombstone
-   * log) — the local half of a revocation purge (§9.4). The durable
+   * log, breaker state) — the local half of a revocation purge (§9.4). The durable
    * half is the store's purgeAccount. The revoked flag itself is
    * kept: a purged account stays frozen, it does not silently
    * resurrect.
@@ -254,6 +347,7 @@ export class AccountCoordinator {
       await this.storage.delete(CURSORS_KEY);
       await this.storage.delete(SIGNALS_KEY);
       await this.storage.delete(TOMBSTONES_KEY);
+      await this.storage.delete(BREAKER_KEY);
     });
   }
 }
