@@ -135,6 +135,7 @@ async function setup() {
   const handlers = createCollectorWorker({
     stores: { writer: stores, reader: stores },
     oauthHttp,
+    knownEmails: [EMAIL],
     verifier: {
       async verify(authorization) {
         if (!authorization) throw new Error('missing');

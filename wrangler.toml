@@ -3,24 +3,19 @@
 # A deployment additionally requires the operator's own Google Cloud project,
 # OAuth client, and Cloudflare account — see README.md ("code, not compliance").
 #
-# Phase 1 collector additions below. The HOSTNAME is DECIDED
-# (worksheet ledger L4): catchmentmirror.andrewdhorowitz.com, ruled
-# by Andrew on Nov 30, 2026 (see docs/deploy-runbook.md).
-# `workers_dev = true` keeps the workers.dev route available for
-# staging only; a production deploy binds a route on the
-# Google-verified custom domain. CM_HOSTNAME in [vars] is the
-# single config value the redirect URI and the Pub/Sub push endpoint
-# derive from.
+# The CM_* values in [vars] below are PLACEHOLDERS. A real deployment's
+# values are operator-private and are kept outside this repo: set them
+# in your own copy of this file or as Worker vars at deploy time. The
+# hostname is a single config value — the OAuth redirect URI and the
+# Pub/Sub push endpoint derive from it.
 name = "catchment-mirror"
 main = "src/index.ts"
 compatibility_date = "2024-11-01"
 workers_dev = true
 
-# Observability (fleet trace standard, Dec 2, 2026): declared so a
-# wrangler deploy cannot silently drop the live setting. Mirrors the
-# live script settings read back via the Cloudflare API on Dec 2, 2026:
-# observability enabled, logs enabled/persisted with invocation logs,
-# traces disabled but persisted.
+# Observability: declared so a wrangler deploy cannot silently drop
+# the setting (observability enabled, logs enabled/persisted with
+# invocation logs, traces disabled but persisted).
 [observability]
 enabled = true
 head_sampling_rate = 1
@@ -60,25 +55,24 @@ max_retries = 5
 crons = ["17 6 * * *"]
 
 [vars]
-CM_TENANT_ID = "andrew"
-CM_PROJECT_NUMBER = "433340300416"
-# RESOLVED Nov 30, 2026 (deploy step C6): the GCP project ID string.
-# Confirmed from the console pass — every console URL used
-# ?project=catchment-mirror against project number 433340300416, and
-# the service-account emails (cm-*@catchment-mirror.iam.gserviceaccount.com)
-# derive from it.
-CM_PROJECT_ID = "catchment-mirror"
-CM_OAUTH_CLIENT_ID = "433340300416-ckeu43cpjeu7dan0tbuldqqpo0b79b8d.apps.googleusercontent.com"
+# PLACEHOLDER deployment values — replace with your own deployment's.
+# A real deployment's values are operator-private and never committed.
+CM_TENANT_ID = "example-tenant"
+CM_PROJECT_NUMBER = "000000000000"
+CM_PROJECT_ID = "your-gcp-project-id"
+CM_OAUTH_CLIENT_ID = "your-oauth-client-id.apps.googleusercontent.com"
 CM_TOPIC_ID = "cm-gmail-events"
 CM_FIRESTORE_LOCATION = "nam5"
-# DECIDED Nov 30, 2026 (ledger L4): Andrew's chosen hostname for the
-# collector. The OAuth redirect URI and the Pub/Sub push endpoint
-# derive from this value.
-CM_HOSTNAME = "catchmentmirror.andrewdhorowitz.com"
-CM_INGESTION_ENABLED = "true"
+# The .invalid TLD (RFC 2606) can never resolve: a deployment that
+# forgets to set its real hostname fails loudly instead of pointing
+# OAuth or Pub/Sub at a real-but-wrong host.
+CM_HOSTNAME = "collector.invalid"
+# Fail-closed for a fresh deployment: flip to "true" only once the
+# deployment is fully registered and verified.
+CM_INGESTION_ENABLED = "false"
 
 # Secrets — deposited at deploy time via `wrangler secret put`, NEVER
-# committed (see docs/deploy-runbook.md):
+# committed:
 #   CM_OAUTH_CLIENT_SECRET  OAuth web client secret (deposited via the secure path)
 #   CM_TOKEN_KEK            base64 32-byte key-encryption key (generated at deploy)
 #   CM_INGEST_SA_KEY        cm-ingest-writer service-account key JSON
