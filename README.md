@@ -51,7 +51,8 @@ connect flow, envelope-encrypted token custody, Gmail watch/history
 ingestion, the Firestore store, the reader API, the health surface,
 and the first reader adapter — the daily digest, built but not cut
 over) are built. Deployment is a separate, operator-run step:
-see [docs/deploy-runbook.md](docs/deploy-runbook.md). The module's
+the operator's runbook and deployment values are kept with the
+operator, outside this repo. The module's
 data-handling statement is [docs/privacy-module.md](docs/privacy-module.md);
 the breach-response note is [docs/breach-response.md](docs/breach-response.md).
 
