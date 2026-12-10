@@ -223,7 +223,7 @@ describe('collector worker — temporary connect diagnostic', () => {
     const handlers = makeHandlers(stores);
     const res = await handlers.fetch(
       new Request('https://collector.example.com/health', {
-        headers: { authorization: 'Bearer cmr_0123456789abcdef0123456789' },
+        headers: { authorization: 'Bearer fake-test-token' },
       }),
       makeEnv({ CM_DEBUG_CONNECT_ERRORS: '1' }),
     );
