@@ -64,11 +64,19 @@ export interface CollectorWorkerDeps {
   retentionPolicy?: RetentionPolicy;
 }
 
-const DEFAULT_KNOWN_EMAILS = [
-  'fourpshot@gmail.com',
-  'andrewhorowitz3@gmail.com',
-  'andrew@andrewdhorowitz.com',
-] as const;
+/**
+ * The operator's own account emails for the §5.2 health monitor come
+ * from the deployment's CM_KNOWN_EMAILS var (comma-separated) or the
+ * knownEmails dep override — never from a list committed here. With
+ * neither set, no account is "known" and every bound account reports
+ * as an unknown identity on the health surface (fail-loud).
+ */
+function knownEmailsFromEnv(env: CollectorEnv): readonly string[] {
+  return (env.CM_KNOWN_EMAILS ?? '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.length > 0);
+}
 
 function esc(text: string): string {
   return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
@@ -239,7 +247,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             registry: w.stores.reader.registry,
             tenantId: w.cfg.tenantId,
             ingestionEnabled: w.cfg.ingestionEnabled,
-            knownEmails: overrides.knownEmails ?? DEFAULT_KNOWN_EMAILS,
+            knownEmails: overrides.knownEmails ?? knownEmailsFromEnv(env),
             debugSyncErrors: debugSyncErrorsEnabled(env),
             probe: async (tenantId, accountId) => {
               const stub = w.accountStub(tenantId, accountId);
