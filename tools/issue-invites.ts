@@ -3,7 +3,7 @@
  * connect flow. The Worker only VERIFIES invite codes at
  * /connect/start; until now nothing could ISSUE them outside tests.
  *
- * This tool runs on the operator's own machine (Andrew's Termux),
+ * This tool runs on the operator's own machine,
  * exactly like the secrets-deposit converger, because issuance needs
  * the token KEK (CM_TOKEN_KEK) and the KEK never leaves the
  * operator's custody: it is read from a HIDDEN interactive prompt
@@ -29,18 +29,41 @@ import { base64Decode } from '../src/auth/crypto.js';
 import { InviteCodec } from '../src/auth/oauth.js';
 import type { TenantId } from '../src/core/types.js';
 
-/** The tenant the deployed collector serves (CM_TENANT_ID). */
-export const INVITE_TENANT_ID = 'andrew' as TenantId;
+export interface InviteConfig {
+  tenantId: TenantId;
+  hostname: string;
+  accounts: readonly string[];
+}
 
-/** The deployed collector hostname (CM_HOSTNAME, ledger L4). */
-export const INVITE_HOSTNAME = 'catchmentmirror.andrewdhorowitz.com';
+/**
+ * The deployment this tool issues for comes from the environment —
+ * the same CM_* values the Worker is configured with — never from a
+ * list committed here:
+ *   CM_TENANT_ID        tenant the deployed collector serves
+ *   CM_HOSTNAME         the deployed collector hostname
+ *   CM_INVITE_ACCOUNTS  comma-separated account emails, in consent order
+ * Missing or empty values are an operator error, reported plainly.
+ */
+export function inviteConfigFromEnv(env: Record<string, string | undefined>): InviteConfig {
+  const tenantId = (env.CM_TENANT_ID ?? '').trim();
+  const hostname = (env.CM_HOSTNAME ?? '').trim();
+  const accounts = (env.CM_INVITE_ACCOUNTS ?? '')
+    .split(',')
+    .map((e) => e.trim())
+    .filter((e) => e.length > 0);
+  if (!tenantId || !hostname || accounts.length === 0) {
+    throw new InviteIssueError(
+      'Set CM_TENANT_ID, CM_HOSTNAME and CM_INVITE_ACCOUNTS (comma-separated account emails) ' +
+        'for the deployment you are issuing invites for, then re-run.',
+    );
+  }
+  return { tenantId: tenantId as TenantId, hostname, accounts };
+}
 
-/** The three operator accounts bound in Phase 1, in consent order. */
-export const INVITE_ACCOUNTS = [
-  'fourpshot@gmail.com',
-  'andrewhorowitz3@gmail.com',
-  'andrew@andrewdhorowitz.com',
-] as const;
+function nodeEnv(): Record<string, string | undefined> {
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  return proc?.env ?? {};
+}
 
 /** Operator-facing failure: print the message plainly, deposit nothing, exit nonzero. */
 export class InviteIssueError extends Error {
@@ -98,19 +121,22 @@ export interface IssuedInvite {
  * codec's verify() — the exact path /connect/start uses — before
  * returning it. A code that does not verify is never handed out.
  */
-export async function issueInvites(kekBase64: string): Promise<IssuedInvite[]> {
+export async function issueInvites(
+  kekBase64: string,
+  config: InviteConfig = inviteConfigFromEnv(nodeEnv()),
+): Promise<IssuedInvite[]> {
   const codec = new InviteCodec(validateKekBase64(kekBase64));
   const issued: IssuedInvite[] = [];
-  for (const email of INVITE_ACCOUNTS) {
-    const code = await codec.issue(email, INVITE_TENANT_ID);
+  for (const email of config.accounts) {
+    const code = await codec.issue(email, config.tenantId);
     const payload = await codec.verify(code);
-    if (!payload || payload.email !== email.toLowerCase() || payload.tenantId !== INVITE_TENANT_ID) {
+    if (!payload || payload.email !== email.toLowerCase() || payload.tenantId !== config.tenantId) {
       throw new InviteIssueError(`internal error: the invite for ${email} did not verify after issue`);
     }
     issued.push({
       email,
       code,
-      url: `https://${INVITE_HOSTNAME}/connect/start?invite=${code}`,
+      url: `https://${config.hostname}/connect/start?invite=${code}`,
       expiresAt: payload.expiresAt,
     });
   }
@@ -193,12 +219,13 @@ async function main(): Promise<void> {
   const proc = nodeProcess();
   try {
     requireTty(proc.stdin);
+    const config = inviteConfigFromEnv(nodeEnv());
     proc.stdout.write(
       'Catchment Mirror — issue operator invite codes\n' +
-        'One link per account, for tenant "andrew". Links expire 24 hours after issue.\n\n',
+        `One link per account, for tenant "${config.tenantId}". Links expire 24 hours after issue.\n\n`,
     );
     const kek = await readHiddenLine(proc, 'Paste CM_TOKEN_KEK (hidden, from 1Password): ');
-    const issued = await issueInvites(kek);
+    const issued = await issueInvites(kek, config);
     const expires = new Date(issued[0]?.expiresAt ?? 0);
     proc.stdout.write(`\nAll links expire at ${expires.toLocaleString()} (${expires.toISOString()}).\n`);
     for (const invite of issued) {
