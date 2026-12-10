@@ -4,15 +4,15 @@
  * Everything operator-specific is configuration, never a literal
  * scattered through code: the GCP project, the OAuth client, the
  * Pub/Sub topic, the service accounts, the Firestore location. The
- * values below are the collector's own deployment facts (created in
- * the dedicated GCP project, Nov 30, 2026); each can be overridden by
- * a Worker var of the same CM_* name. Secrets are NOT configuration —
+ * defaults below are fail-loud placeholders, not any real
+ * deployment's values; a deployment's real values are supplied by
+ * Worker vars of the same CM_* name and are kept with the operator,
+ * outside this repo. Secrets are NOT configuration —
  * they arrive only through the secret slots in CollectorSecrets and
  * are never defaulted, logged, or written anywhere.
  *
- * The Worker HOSTNAME was decided by Andrew on Nov 30, 2026
- * (worksheet ledger L4): catchmentmirror.andrewdhorowitz.com, set as
- * CM_HOSTNAME in wrangler.toml. It remains a single config value —
+ * The Worker HOSTNAME is set as CM_HOSTNAME in the deployment's
+ * Worker vars (see wrangler.toml). It is a single config value —
  * the OAuth redirect URI and the Pub/Sub push endpoint derive from
  * it — and the placeholder below is only the fail-loud fallback for
  * a deployment that leaves CM_HOSTNAME unset. Do not treat the
@@ -22,9 +22,8 @@
 import type { TenantId } from '../core/types.js';
 
 /**
- * Fallback placeholder for the Worker hostname (ledger L4; the
- * hostname itself was decided Nov 30, 2026 and is configured in
- * wrangler.toml). The `.invalid` TLD is reserved (RFC 2606) and can
+ * Fallback placeholder for the Worker hostname (the hostname itself
+ * is configured via CM_HOSTNAME in the deployment's Worker vars). The `.invalid` TLD is reserved (RFC 2606) and can
  * never resolve, so a deployment that forgets to set CM_HOSTNAME
  * fails loudly instead of silently pointing OAuth or Pub/Sub at a
  * real-but-wrong host.
@@ -32,14 +31,13 @@ import type { TenantId } from '../core/types.js';
 export const HOSTNAME_PLACEHOLDER = 'collector.invalid';
 
 export interface CollectorConfig {
-  /** Tenant this deployment serves (Andrew is tenant one). */
+  /** Tenant this deployment serves. */
   tenantId: TenantId;
   /** GCP project NUMBER of the dedicated collector project. */
   projectNumber: string;
   /**
-   * GCP project ID (string form). Unconfirmed at build time — the
-   * console display name is "catchment-mirror", but the ID string is
-   * only read off the console at deploy. Placeholder until then.
+   * GCP project ID (string form), supplied by CM_PROJECT_ID.
+   * Placeholder until the deployment sets it.
    */
   projectId: string;
   /** OAuth client ID (Web application client). Not a secret. */
@@ -48,7 +46,7 @@ export interface CollectorConfig {
   topicId: string;
   /** Firestore location of the (default) database. Permanent choice. */
   firestoreLocation: string;
-  /** Worker hostname (ledger L4 — decided Nov 30, 2026; configured via CM_HOSTNAME). */
+  /** Worker hostname (configured via CM_HOSTNAME). */
   hostname: string;
   /** Service-account emails, split by function (spec §14.2). */
   serviceAccounts: {
@@ -96,6 +94,8 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_TOPIC_ID?: string;
   CM_FIRESTORE_LOCATION?: string;
   CM_HOSTNAME?: string;
+  /** Operator's own account emails for the §5.2 health monitor (comma-separated). */
+  CM_KNOWN_EMAILS?: string;
   CM_INGEST_WRITER_SA?: string;
   CM_READER_SA?: string;
   CM_PUBSUB_PUSH_SA?: string;
@@ -123,12 +123,10 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
       ? `${local}@${DEFAULT_PROJECT_ID_PLACEHOLDER}.iam.gserviceaccount.com`
       : `${local}@${projectId}.iam.gserviceaccount.com`;
   return {
-    tenantId: (env.CM_TENANT_ID ?? 'andrew') as TenantId,
-    projectNumber: env.CM_PROJECT_NUMBER ?? '433340300416',
+    tenantId: (env.CM_TENANT_ID ?? 'default') as TenantId,
+    projectNumber: env.CM_PROJECT_NUMBER ?? 'PROJECT_NUMBER_UNSET',
     projectId,
-    oauthClientId:
-      env.CM_OAUTH_CLIENT_ID ??
-      '433340300416-ckeu43cpjeu7dan0tbuldqqpo0b79b8d.apps.googleusercontent.com',
+    oauthClientId: env.CM_OAUTH_CLIENT_ID ?? 'OAUTH_CLIENT_ID_UNSET',
     topicId: env.CM_TOPIC_ID ?? 'cm-gmail-events',
     firestoreLocation: env.CM_FIRESTORE_LOCATION ?? 'nam5',
     hostname: env.CM_HOSTNAME ?? HOSTNAME_PLACEHOLDER,
@@ -156,12 +154,12 @@ export function topicName(cfg: CollectorConfig): string {
   return `projects/${cfg.projectId}/topics/${cfg.topicId}`;
 }
 
-/** OAuth redirect URI (ledger L5 — derived from L4, never stored). */
+/** OAuth redirect URI (derived from the configured hostname, never stored). */
 export function redirectUri(cfg: CollectorConfig): string {
   return `https://${cfg.hostname}/oauth/callback`;
 }
 
-/** Pub/Sub push endpoint URL (ledger L7 — derived from L4). */
+/** Pub/Sub push endpoint URL (derived from the configured hostname). */
 export function pushEndpoint(cfg: CollectorConfig): string {
   return `https://${cfg.hostname}/pubsub/push`;
 }
