@@ -54,7 +54,7 @@ describe('reader keys (§14.5)', () => {
   it('unknown, malformed, and revoked keys all fail identically (undefined)', async () => {
     const store = new MemoryReaderKeyStore();
     const { key, record } = await issueReaderKey(store, TENANT, 'digest');
-    expect(await resolveReaderKey(store, [TENANT], 'Bearer cmr_nope-nope-nope')).toBeUndefined();
+    expect(await resolveReaderKey(store, [TENANT], 'Bearer fake-test-token')).toBeUndefined();
     expect(await resolveReaderKey(store, [TENANT], 'Basic abc')).toBeUndefined();
     expect(await resolveReaderKey(store, [TENANT], null)).toBeUndefined();
     await store.putReaderKey(TENANT, { ...record, revoked: true });
