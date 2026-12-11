@@ -12,7 +12,7 @@
  * Why not the message: error messages in this system can embed
  * provider payloads, identifiers, and request detail. A class and
  * a code name the failing step without carrying any of that — the
- * same discipline as the circuit breaker's reason codes and the
+ * same discipline as the collation log's reason codes and the
  * health surface's standing "codes, counts, and timestamps only"
  * rule. The full sanitized message remains available on the
  * operator-gated temporary diagnostic (src/host/debug-error.ts);
