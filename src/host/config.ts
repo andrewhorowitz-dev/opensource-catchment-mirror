@@ -21,6 +21,7 @@
 
 import type { TenantId } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
+import { DAY_MS, MAIL_RETENTION_DEFAULT_MS } from '../core/retention.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
 import {
   DEFAULT_PULL_BATCH_SIZE,
@@ -94,6 +95,15 @@ export interface CollectorConfig {
   pullBatchSize: number;
   pullMaxRecords: number;
   pullSubBatchPauseMs: number;
+  /**
+   * Mail retention (spec §13.2) in milliseconds: cached mail is
+   * trimmed once it is this old. From CM_MAIL_RETENTION_DAYS
+   * (whole days); falls back to the ruled 30-day module default
+   * (MAIL_RETENTION_DEFAULT_MS) when absent or unparseable.
+   * Ruled by Andrew, Dec 11, 2026 — supersedes the Nov 30, 2026
+   * 3-day ruling.
+   */
+  mailRetentionMs: number;
 }
 
 /** Secret slots (names only — values are deposited at deploy time). */
@@ -154,6 +164,12 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_PULL_BATCH_SIZE?: string;
   CM_PULL_MAX_RECORDS?: string;
   CM_PULL_SUBBATCH_PAUSE_MS?: string;
+  /**
+   * Mail retention in whole DAYS (spec §13.2) — a plain var, never
+   * a secret. Falls back to the ruled 30-day default when absent
+   * or unparseable; parsing never throws.
+   */
+  CM_MAIL_RETENTION_DAYS?: string;
   CM_OAUTH_CLIENT_SECRET?: string;
   CM_TOKEN_KEK?: string;
   CM_INGEST_SA_KEY?: string;
@@ -244,6 +260,8 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),
     pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),
     pullSubBatchPauseMs: parseBoundedInt(env.CM_PULL_SUBBATCH_PAUSE_MS, DEFAULT_PULL_SUBBATCH_PAUSE_MS, 0),
+    mailRetentionMs:
+      parseBoundedInt(env.CM_MAIL_RETENTION_DAYS, MAIL_RETENTION_DEFAULT_MS / DAY_MS, 1) * DAY_MS,
   };
 }
 

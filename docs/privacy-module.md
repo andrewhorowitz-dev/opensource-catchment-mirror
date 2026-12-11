@@ -5,6 +5,9 @@ a host's privacy policy incorporates for this module's data handling.
 It describes the mechanism as built; each host remains responsible
 for its own policy page and its own verification.
 
+**Effective date: December 11, 2026** (mail retention updated this
+date — see Retention, below).
+
 ## What is cached
 
 For each connected Google account, the collector caches the account's
@@ -43,11 +46,13 @@ Identity scopes (`openid`/`email`) are also requested.
 
 ## Retention
 
-Retention is module configuration (§13.1). The mail default is
-**3 days**: cached messages older than the configured limit are
-trimmed by the sync engine. (The mail *ceiling* is 3 days, ruled by
-Andrew on Nov 30, 2026 — resolving the open question at
-§13.2/§20.1. A host may configure a lower limit.)
+Retention is module configuration (§13.1). The mail retention is
+**30 days**: cached messages older than the configured limit are
+trimmed by the sync engine. (The 30-day retention was ruled by
+Andrew on December 11, 2026, superseding the 3-day retention ruled
+on Nov 30, 2026. It is held as configuration — the
+CM_MAIL_RETENTION_DAYS variable, default 30 — and a host may
+configure a different limit.)
 
 ## Deletion and revocation (§9)
 

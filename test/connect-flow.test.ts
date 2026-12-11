@@ -117,7 +117,7 @@ describe('ConnectFlow (§4)', () => {
     expect(pending.statements).toHaveLength(2);
     expect(pending.statements[0]?.feed).toBe('mail');
     expect(pending.statements[0]?.caches).toContain('INBOX');
-    expect(pending.statements[0]?.retention).toContain('3 days');
+    expect(pending.statements[0]?.retention).toContain('30 days');
     // The confirmation discloses every granted scope (§4): the
     // calendar statement names its scope, its retention (a week
     // past the event's end, §13.2), and that caching starts when

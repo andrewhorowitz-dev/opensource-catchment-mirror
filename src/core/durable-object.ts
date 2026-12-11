@@ -191,7 +191,10 @@ export class AccountSyncDO implements DurableObject {
       stores: { tenantStore: stores.tenantStore, audit: stores.auditLog, registry: stores.registry },
       vault,
       oauth,
-      retentionPolicy: this.env.CM_RETENTION_POLICY ?? {},
+      // The configured mail retention (CM_MAIL_RETENTION_DAYS via
+      // cfg) is the base policy; an explicitly injected host policy
+      // still wins per feed (§13.1).
+      retentionPolicy: { mail: cfg.mailRetentionMs, ...(this.env.CM_RETENTION_POLICY ?? {}) },
       ...(this.env.__test?.gmailFetch ? { fetchFn: this.env.__test.gmailFetch } : {}),
     });
     this.readService = new ReadService({

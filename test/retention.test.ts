@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DAY_MS,
+  MAIL_RETENTION_DEFAULT_MS,
   RETENTION_CEILINGS_MS,
   RetentionPolicyError,
   effectiveLimitMs,
@@ -11,11 +12,21 @@ import {
 import { makeItem, NOW } from './helpers.js';
 
 describe('retention ceilings', () => {
-  it('mail is kept at 2.9 days old and trimmed at 3.1 days old', () => {
-    const fresh = makeItem('mail', { sourceCreatedAt: NOW - 2.9 * DAY_MS });
-    const stale = makeItem('mail', { sourceCreatedAt: NOW - 3.1 * DAY_MS });
+  it('mail is kept at 29 days old and trimmed at 31 days old', () => {
+    const fresh = makeItem('mail', { sourceCreatedAt: NOW - 29 * DAY_MS });
+    const stale = makeItem('mail', { sourceCreatedAt: NOW - 31 * DAY_MS });
     expect(shouldTrim(fresh, {}, NOW)).toBe(false);
     expect(shouldTrim(stale, {}, NOW)).toBe(true);
+  });
+
+  it('a configured non-default mail retention trims older mail and keeps newer', () => {
+    // A short configured retention (2 days) is honored by the trim:
+    // mail younger than the limit is kept, older mail is trimmed.
+    const policy = { mail: 2 * DAY_MS };
+    const kept = makeItem('mail', { sourceCreatedAt: NOW - DAY_MS });
+    const trimmed = makeItem('mail', { sourceCreatedAt: NOW - 3 * DAY_MS });
+    expect(shouldTrim(kept, policy, NOW)).toBe(false);
+    expect(shouldTrim(trimmed, policy, NOW)).toBe(true);
   });
 
   it('a completed task is trimmed once 3 days past completion', () => {
@@ -45,7 +56,7 @@ describe('retention ceilings', () => {
   it('retainedItems filters a mixed set down to what the policy keeps', () => {
     const items = [
       makeItem('mail', { id: 'a', sourceCreatedAt: NOW - DAY_MS }),
-      makeItem('mail', { id: 'b', sourceCreatedAt: NOW - 10 * DAY_MS }),
+      makeItem('mail', { id: 'b', sourceCreatedAt: NOW - 31 * DAY_MS }),
       makeItem('notes', { id: 'c', sourceUpdatedAt: NOW - 10 * DAY_MS }),
     ];
     expect(retainedItems(items, {}, NOW).map((i) => i.id)).toEqual(['a', 'c']);
@@ -63,17 +74,19 @@ describe('host policy validation', () => {
     );
   });
 
-  it('mail has no system-max ceiling entry (ruled 3-day ceiling carried by the module default)', () => {
-    // Andrew ruled Nov 30, 2026: mail is kept up to 3 days old,
-    // resolving spec §13.2/§20.1 for mail. The ruling is carried by
-    // the 3-day module default, so the system-max table keeps no mail
-    // entry and host-limit validation runs against Infinity here.
+  it('mail has no system-max ceiling entry (ruled 30-day retention carried by the module default)', () => {
+    // Andrew ruled Dec 11, 2026: mail is kept up to 30 days old,
+    // superseding the Nov 30, 2026 3-day ruling (spec §13.2/§20.1).
+    // The ruling is carried by the 30-day module default, so the
+    // system-max table keeps no mail entry and host-limit validation
+    // runs against Infinity here.
     expect(RETENTION_CEILINGS_MS.mail).toBe(Number.POSITIVE_INFINITY);
     expect(() => validateHostPolicy({ mail: 30 * DAY_MS })).not.toThrow();
   });
 
-  it('mail falls back to the 3-day module default when undeclared', () => {
-    expect(effectiveLimitMs({}, 'mail')).toBe(3 * DAY_MS);
+  it('mail falls back to the 30-day module default when undeclared', () => {
+    expect(MAIL_RETENTION_DEFAULT_MS).toBe(30 * DAY_MS);
+    expect(effectiveLimitMs({}, 'mail')).toBe(30 * DAY_MS);
     expect(effectiveLimitMs({ mail: 7 * DAY_MS }, 'mail')).toBe(7 * DAY_MS);
   });
 

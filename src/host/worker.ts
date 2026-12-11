@@ -130,7 +130,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       registry: stores.writer.registry,
       vault,
       audit: stores.writer.auditLog,
-      retentionPolicy: overrides.retentionPolicy ?? {},
+      retentionPolicy: overrides.retentionPolicy ?? { mail: cfg.mailRetentionMs },
     });
     const verifier =
       overrides.verifier ??

@@ -25,11 +25,13 @@ It is built from:
   (retry soon) or `SOMETHING_WORSE` (retry later). An empty answer
   dressed as data is impossible by contract.
 - **Retention enforced in the common code, configured per module** —
-  defaults: mail 3 days, completed tasks 3 days, calendar events a
-  week past their end, notes 30 days unmodified. The mail ceiling —
-  3 days — was ruled by Andrew on Nov 30, 2026, resolving the spec's
-  open question (§13.2/§20.1); it ships as configuration with the
-  3-day default — see `src/core/retention.ts`.
+  defaults: mail 30 days, completed tasks 3 days, calendar events a
+  week past their end, notes 30 days unmodified. The mail retention —
+  30 days — was ruled by Andrew on Dec 11, 2026 (superseding his
+  Nov 30, 2026 3-day ruling, which had resolved the spec's open
+  question at §13.2/§20.1); it ships as configuration via the
+  CM_MAIL_RETENTION_DAYS variable with the 30-day default — see
+  `src/core/retention.ts`.
 - **Deletion and modification propagation for every data class**, and
   revocation semantics on top: on revocation a notice issues, the
   account freezes at once — nothing new, no updates — except deletions,
