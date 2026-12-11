@@ -236,10 +236,13 @@ Configuration — every knob is a plain (non-secret) Worker variable, read when 
 | `CM_COLLATE_PAUSE_DURATION_SECONDS` | 3600 | How long an auto-pause lasts before self-resume. |
 | `CM_COLLATE_JITTER_MAX_SECONDS` | 5 | Upper bound of the per-fire random jitter. |
 | `CM_CURSOR_MAX_AGE_SECONDS` | 3600 | The §3.1 pull cap: no pull reaches back further than this. |
-| `CM_MAX_HISTORY_PAGES` | 50 | history.list page cap per pull (a count, not seconds). |
-| `CM_MAX_LISTED_MESSAGES` | 2000 | messages.list result cap — the listing brake (a count, not seconds). |
+| `CM_PULL_BATCH_SIZE` | 50 | Records per sub-batch — one Gmail request (`maxResults` on history.list and on the re-anchor messages.list). |
+| `CM_PULL_MAX_RECORDS` | 150 | Total records per pull — a ceiling, not a target; a pull ends early when the data runs out. |
+| `CM_PULL_SUBBATCH_PAUSE_MS` | 1000 | Pause between sub-batches of one pull (milliseconds). |
 
 With no variables set, behavior is exactly the designed defaults above.
+
+**Pull shape (Dec 11, 2026).** The window above decides *when* a pull runs; this decides *how* it reads. Every pull — a normal history pull and the re-anchor listing alike, no exceptions — pages in sub-batches of `CM_PULL_BATCH_SIZE` records per Gmail request (`maxResults` set on every history.list and messages.list call), pauses `CM_PULL_SUBBATCH_PAUSE_MS` between sub-batches, and returns at most `CM_PULL_MAX_RECORDS` records in total. The total is a ceiling, not a target: a pull ends early when the data runs out — 149 records means the third sub-batch is partial and the loop simply stops. A pull that hits the ceiling advances the cursor only over the records it actually read, so the next pull resumes where this one stopped and nothing is skipped.
 
 ## 11. Read contract
 

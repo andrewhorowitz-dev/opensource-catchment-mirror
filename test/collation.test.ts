@@ -220,8 +220,9 @@ describe('collation configuration fallback', () => {
 
     expect(cfg.collation).toEqual(DEFAULT_COLLATION_POLICY);
     expect(cfg.cursorMaxAgeMs).toBe(HOUR);
-    expect(cfg.maxHistoryPages).toBe(50);
-    expect(cfg.maxListedMessages).toBe(2000);
+    expect(cfg.pullBatchSize).toBe(50);
+    expect(cfg.pullMaxRecords).toBe(150);
+    expect(cfg.pullSubBatchPauseMs).toBe(1000);
   });
 
   it('present variables override the defaults', () => {
@@ -233,8 +234,9 @@ describe('collation configuration fallback', () => {
       CM_COLLATE_PAUSE_DURATION_SECONDS: '1800',
       CM_COLLATE_JITTER_MAX_SECONDS: '7',
       CM_CURSOR_MAX_AGE_SECONDS: '1800',
-      CM_MAX_HISTORY_PAGES: '5',
-      CM_MAX_LISTED_MESSAGES: '25',
+      CM_PULL_BATCH_SIZE: '25',
+      CM_PULL_MAX_RECORDS: '75',
+      CM_PULL_SUBBATCH_PAUSE_MS: '250',
     });
 
     expect(cfg.collation).toEqual({
@@ -246,8 +248,9 @@ describe('collation configuration fallback', () => {
       jitterMaxMs: 7 * SECOND,
     });
     expect(cfg.cursorMaxAgeMs).toBe(30 * MINUTE);
-    expect(cfg.maxHistoryPages).toBe(5);
-    expect(cfg.maxListedMessages).toBe(25);
+    expect(cfg.pullBatchSize).toBe(25);
+    expect(cfg.pullMaxRecords).toBe(75);
+    expect(cfg.pullSubBatchPauseMs).toBe(250);
   });
 
   it('invalid variables fall back to the defaults and never throw', () => {
@@ -259,14 +262,16 @@ describe('collation configuration fallback', () => {
       CM_COLLATE_PAUSE_DURATION_SECONDS: 'soon',
       CM_COLLATE_JITTER_MAX_SECONDS: '-1',
       CM_CURSOR_MAX_AGE_SECONDS: '0',
-      CM_MAX_HISTORY_PAGES: '0',
-      CM_MAX_LISTED_MESSAGES: 'many',
+      CM_PULL_BATCH_SIZE: '0',
+      CM_PULL_MAX_RECORDS: 'many',
+      CM_PULL_SUBBATCH_PAUSE_MS: '-5',
     });
 
     expect(cfg.collation).toEqual(DEFAULT_COLLATION_POLICY);
     expect(cfg.cursorMaxAgeMs).toBe(HOUR);
-    expect(cfg.maxHistoryPages).toBe(50);
-    expect(cfg.maxListedMessages).toBe(2000);
+    expect(cfg.pullBatchSize).toBe(50);
+    expect(cfg.pullMaxRecords).toBe(150);
+    expect(cfg.pullSubBatchPauseMs).toBe(1000);
   });
 });
 

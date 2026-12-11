@@ -81,17 +81,23 @@ export interface RestGmailClientDeps {
   baseUrl?: string;
   /** Quota pacer; a default bucket (250 burst / 100 per s) is used when omitted. */
   pacer?: TokenBucket;
-  /** history.list page cap per pull; defaults to DEFAULT_MAX_HISTORY_PAGES. */
-  maxHistoryPages?: number;
-  /** messages.list result cap; defaults to DEFAULT_MAX_LISTED_MESSAGES. */
-  maxListedMessages?: number;
+  /** Records requested per sub-batch (one Gmail request); defaults to DEFAULT_PULL_BATCH_SIZE. */
+  pullBatchSize?: number;
+  /** Total records any one pull may return; defaults to DEFAULT_PULL_MAX_RECORDS. */
+  pullMaxRecords?: number;
+  /** Pause between sub-batches of one pull, in ms; defaults to DEFAULT_PULL_SUBBATCH_PAUSE_MS. */
+  subBatchPauseMs?: number;
+  /** Sleep implementation for the sub-batch pause; injectable for tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 const HISTORY_TYPES = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved'] as const;
-/** Default history.list page cap per pull (CM_MAX_HISTORY_PAGES overrides it). */
-export const DEFAULT_MAX_HISTORY_PAGES = 50;
-/** Default messages.list result cap — the hard brake on any listing (CM_MAX_LISTED_MESSAGES overrides it). */
-export const DEFAULT_MAX_LISTED_MESSAGES = 2000;
+/** Default records per sub-batch — one Gmail request (CM_PULL_BATCH_SIZE overrides it). */
+export const DEFAULT_PULL_BATCH_SIZE = 50;
+/** Default total records per pull — the ceiling, never a target (CM_PULL_MAX_RECORDS overrides it). */
+export const DEFAULT_PULL_MAX_RECORDS = 150;
+/** Default pause between sub-batches of one pull, in ms (CM_PULL_SUBBATCH_PAUSE_MS overrides it). */
+export const DEFAULT_PULL_SUBBATCH_PAUSE_MS = 1000;
 
 interface HistoryEntryJson {
   id?: string;
@@ -106,16 +112,27 @@ export class RestGmailClient implements GmailClient {
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly baseUrl: string;
   private readonly pacer: TokenBucket;
-  private readonly maxHistoryPages: number;
-  private readonly maxListedMessages: number;
+  private readonly pullBatchSize: number;
+  private readonly pullMaxRecords: number;
+  private readonly subBatchPauseMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(deps: RestGmailClientDeps) {
     this.accessToken = deps.accessToken;
     this.fetchImpl = deps.fetchFn;
     this.baseUrl = (deps.baseUrl ?? 'https://gmail.googleapis.com').replace(/\/$/, '');
     this.pacer = deps.pacer ?? new TokenBucket();
-    this.maxHistoryPages = deps.maxHistoryPages ?? DEFAULT_MAX_HISTORY_PAGES;
-    this.maxListedMessages = deps.maxListedMessages ?? DEFAULT_MAX_LISTED_MESSAGES;
+    this.pullBatchSize = deps.pullBatchSize ?? DEFAULT_PULL_BATCH_SIZE;
+    this.pullMaxRecords = deps.pullMaxRecords ?? DEFAULT_PULL_MAX_RECORDS;
+    this.subBatchPauseMs = deps.subBatchPauseMs ?? DEFAULT_PULL_SUBBATCH_PAUSE_MS;
+    this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  /** The pause between sub-batches of one pull (never before the first, never after the last). */
+  private async pauseBetweenSubBatches(subBatchIndex: number): Promise<void> {
+    if (subBatchIndex > 0 && this.subBatchPauseMs > 0) {
+      await this.sleep(this.subBatchPauseMs);
+    }
   }
 
   /**
@@ -166,13 +183,25 @@ export class RestGmailClient implements GmailClient {
   }
 
   async historyList(startHistoryId: string): Promise<{ records: HistoryRecord[]; historyId: string }> {
+    // Every pull has the same shape (Dec 11, 2026): sub-batches of
+    // pullBatchSize records per request (maxResults on every call),
+    // a pause between sub-batches, and a per-pull total ceiling of
+    // pullMaxRecords. The ceiling is not a target — the pull ends
+    // when the data runs out (the final sub-batch is partial and
+    // no next page follows it).
+    // The returned historyId advances only over records actually
+    // read, so hitting the ceiling skips nothing: the next pull
+    // resumes from the last record this one returned.
     const records: HistoryRecord[] = [];
     let maxHistoryId = startHistoryId;
     let pageToken: string | undefined;
 
-    for (let page = 0; page < this.maxHistoryPages; page++) {
+    for (let subBatch = 0; records.length < this.pullMaxRecords; subBatch++) {
+      await this.pauseBetweenSubBatches(subBatch);
+      const requestSize = Math.min(this.pullBatchSize, this.pullMaxRecords - records.length);
       const params = new URLSearchParams();
       params.set('startHistoryId', startHistoryId);
+      params.set('maxResults', String(requestSize));
       for (const type of HISTORY_TYPES) params.append('historyTypes', type);
       if (pageToken !== undefined) params.set('pageToken', pageToken);
 
@@ -186,7 +215,8 @@ export class RestGmailClient implements GmailClient {
         throw error;
       }
 
-      for (const entry of data.history ?? []) {
+      const entries = (data.history ?? []).slice(0, requestSize);
+      for (const entry of entries) {
         const ids = (list: { message?: { id?: string } }[] | undefined): { id: string }[] =>
           (list ?? []).flatMap((item) => (item.message?.id !== undefined ? [{ id: item.message.id }] : []));
         records.push({
@@ -199,6 +229,10 @@ export class RestGmailClient implements GmailClient {
         }
       }
 
+      // The pull ends when the data runs out: a partial final
+      // sub-batch (149 records = 50 + 50 + 49) comes with no next
+      // page and simply ends the loop — the ceiling is never
+      // chased. A page token, when present, is followed.
       pageToken = data.nextPageToken;
       if (pageToken === undefined) break;
     }
@@ -207,21 +241,32 @@ export class RestGmailClient implements GmailClient {
   }
 
   async messagesList(query: string): Promise<{ messages: { id: string }[]; historyId: string }> {
+    // The same pull shape as historyList (Dec 11, 2026): sub-batches
+    // of pullBatchSize with maxResults set on every request, a pause
+    // between sub-batches, and the pullMaxRecords ceiling — a partial
+    // sub-batch ends the listing cleanly. This is the listing the
+    // re-anchor (§3.1) derives its anchor from, so its brake is the
+    // per-pull ceiling, exactly like a normal pull.
     const messages: { id: string }[] = [];
     let pageToken: string | undefined;
 
-    while (messages.length < this.maxListedMessages) {
+    for (let subBatch = 0; messages.length < this.pullMaxRecords; subBatch++) {
+      await this.pauseBetweenSubBatches(subBatch);
+      const requestSize = Math.min(this.pullBatchSize, this.pullMaxRecords - messages.length);
       const params = new URLSearchParams();
       params.set('q', query);
+      params.set('maxResults', String(requestSize));
       if (pageToken !== undefined) params.set('pageToken', pageToken);
       const data = (await this.request('messagesList', `/gmail/v1/users/me/messages?${params.toString()}`)) as {
         messages?: { id: string }[];
         nextPageToken?: string;
       };
-      for (const message of data.messages ?? []) {
-        if (messages.length >= this.maxListedMessages) break;
+      const batch = (data.messages ?? []).slice(0, requestSize);
+      for (const message of batch) {
         messages.push({ id: message.id });
       }
+      // A partial final sub-batch comes with no next page and
+      // ends the listing cleanly; a page token is followed.
       pageToken = data.nextPageToken;
       if (pageToken === undefined) break;
     }

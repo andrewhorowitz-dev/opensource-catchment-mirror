@@ -23,8 +23,9 @@ function cfg(ingestionEnabled = true): CollectorConfig {
     ingestionEnabled,
     collation: DEFAULT_COLLATION_POLICY,
     cursorMaxAgeMs: 60 * 60 * 1000,
-    maxHistoryPages: 50,
-    maxListedMessages: 2000,
+    pullBatchSize: 50,
+    pullMaxRecords: 150,
+    pullSubBatchPauseMs: 1000,
   };
 }
 
