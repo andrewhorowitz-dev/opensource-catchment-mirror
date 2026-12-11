@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GoogleOAuthHttp } from '../src/auth/oauth.js';
+import { TokenVault } from '../src/auth/token-vault.js';
 import {
   applyPullFailure,
   applyPullSuccess,
@@ -468,6 +469,41 @@ function makeDO() {
   return { instance: new AccountSyncDO(state, env), storage };
 }
 
+/** Fake Gmail transport for a healthy, empty mailbox: every pull succeeds and finds nothing. */
+const emptyGmailFetch = (async (input: unknown) => {
+  const url = String(input);
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  if (url.endsWith('/users/me/watch')) return json({ historyId: '100', expiration: String(Date.now() + 7 * 86400_000) });
+  if (url.endsWith('/users/me/profile')) return json({ historyId: '100', messagesTotal: 0 });
+  if (url.includes('/users/me/history')) return json({ history: [], historyId: '100' });
+  if (url.includes('/users/me/messages')) return json({ messages: [], resultSizeEstimate: 0 });
+  return json({});
+}) as typeof fetch;
+
+/** A DO whose account holds a seeded token and whose Gmail answers empty — pulls succeed. */
+async function makeEmptyDO() {
+  const stores = createMemoryStores();
+  const vault = new TokenVault({
+    store: stores.tokenStore,
+    kekBase64: KEK,
+    exchanger: { async refresh() { return { accessToken: 'x', expiresAt: Date.now() + 3600_000 }; } },
+  });
+  await vault.putRefreshToken('tenant-1', 'sub-123', 'rt-seed');
+  const storage = new RecordingStorage();
+  const env: CoordinatorEnv = {
+    CM_TENANT_ID: 'tenant-1',
+    CM_PROJECT_ID: 'catchment-mirror-test',
+    CM_OAUTH_CLIENT_ID: 'client-1',
+    CM_OAUTH_CLIENT_SECRET: 'test-secret',
+    CM_TOKEN_KEK: KEK,
+    CM_HOSTNAME: 'collector.example.com',
+    __test: { stores, oauthHttp, gmailFetch: emptyGmailFetch },
+  };
+  const state = { id: { name: 'tenant-1:sub-123' }, storage } as never;
+  return { instance: new AccountSyncDO(state, env), storage };
+}
+
 async function post(instance: AccountSyncDO, path: string, body?: unknown) {
   return instance.fetch(
     new Request(`https://do${path}`, {
@@ -555,5 +591,109 @@ describe('Durable Object collation timer', () => {
     expect(health.collation.windowMs).toBe(40 * SECOND);
     expect(health.collation.pausedUntil).toBeNull();
     expect(health.collation.log.map((entry) => entry.kind)).toContain('pause-resume');
+  });
+});
+
+describe('Durable Object collation timer arming', () => {
+  it('an alarm tick re-arms after an empty pull', async () => {
+    const { instance, storage } = await makeEmptyDO();
+    const before = Date.now();
+
+    await instance.alarm();
+    const after = Date.now();
+
+    // The pull succeeded and found nothing: the window stays at
+    // the floor, the next pull is due one window out, and the
+    // timer is armed for it (+ bounded jitter).
+    expect(storage.alarmAt).not.toBeNull();
+    expect(storage.alarmAt!).toBeGreaterThanOrEqual(before + 10 * SECOND);
+    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 15 * SECOND);
+    const health = await doHealth(instance);
+    expect(health.collation.windowMs).toBe(10 * SECOND);
+    expect(health.collation.nextPullAt).toBeGreaterThan(0);
+  });
+
+  it('an alarm tick re-arms after a failed pull', async () => {
+    const { instance, storage } = makeDO();
+    const before = Date.now();
+
+    await instance.alarm();
+    const after = Date.now();
+
+    // The failure stepped the window up once (10s -> 40s) and the
+    // timer is re-armed at the later of the new window and the
+    // breaker's first-failure backoff (60s nominal, equal-jittered
+    // to [30s, 60s)) — so somewhere in [40s, 60s) from the failure,
+    // plus the collation jitter.
+    expect(storage.alarmAt).not.toBeNull();
+    expect(storage.alarmAt!).toBeGreaterThanOrEqual(before + 40 * SECOND);
+    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 65 * SECOND);
+    expect((await doHealth(instance)).collation.windowMs).toBe(40 * SECOND);
+  });
+
+  it('an alarm tick re-arms after a skipped pull', async () => {
+    const { instance, storage } = makeDO();
+    const nextPullAt = Date.now() + MINUTE;
+    await storage.put('collation', {
+      windowMs: 10 * SECOND,
+      nextPullAt,
+      pausedUntil: null,
+      manualHold: false,
+      lastReconcileAt: Date.now(),
+    } satisfies CollationState);
+
+    await instance.alarm();
+
+    // The collation gate denied the pull (the window has not
+    // elapsed), nothing was recorded — and the timer is still
+    // armed for the window's end (+ bounded jitter).
+    expect(storage.alarmAt).not.toBeNull();
+    expect(storage.alarmAt!).toBeGreaterThanOrEqual(nextPullAt);
+    expect(storage.alarmAt!).toBeLessThan(nextPullAt + 5 * SECOND);
+    const health = await doHealth(instance);
+    expect(health.collation.windowMs).toBe(10 * SECOND);
+    expect(health.collation.log).toEqual([]);
+  });
+
+  it('a dormant account with no alarm set is armed by a fetch', async () => {
+    const { instance, storage } = makeDO();
+    expect(storage.alarmAt).toBeNull();
+    const before = Date.now();
+
+    const res = await instance.fetch(new Request('https://do/health'));
+    const after = Date.now();
+
+    expect(res.status).toBe(200);
+    expect(storage.alarmAt).not.toBeNull();
+    expect(storage.alarmAt!).toBeGreaterThanOrEqual(before + 10 * SECOND);
+    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 15 * SECOND);
+  });
+
+  it('a dormant account carrying only a legacy hourly alarm is pulled onto the collation cadence by a fetch', async () => {
+    const { instance, storage } = makeDO();
+    // The pre-scheduler arm: an hourly reconciliation wake-up,
+    // far later than the collation schedule allows for an
+    // account whose pull is already due.
+    await storage.setAlarm(Date.now() + HOUR);
+    const before = Date.now();
+
+    const res = await instance.fetch(new Request('https://do/health'));
+    const after = Date.now();
+
+    expect(res.status).toBe(200);
+    expect(storage.alarmAt!).toBeGreaterThanOrEqual(before + 10 * SECOND);
+    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 15 * SECOND);
+  });
+
+  it('a fetch leaves a scheduler-set alarm in place', async () => {
+    const { instance, storage } = makeDO();
+    const armed = await post(instance, '/schedule-reconciliation');
+    const { nextReconciliationAt } = (await armed.json()) as { nextReconciliationAt: number };
+    expect(storage.alarmAt).toBe(nextReconciliationAt);
+
+    const res = await instance.fetch(new Request('https://do/health'));
+
+    expect(res.status).toBe(200);
+    expect(storage.alarmAt).toBe(nextReconciliationAt);
   });
 });
