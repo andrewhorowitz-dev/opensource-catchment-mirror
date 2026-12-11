@@ -16,7 +16,6 @@ export type AuditEventType =
   | 'bind-rejected'
   | 'unbind'
   | 'revocation-freeze'
-  | 'circuit-breaker-reset'
   | 'collation-hold'
   | 'collation-release'
   | 'purge-complete'

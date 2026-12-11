@@ -23,7 +23,7 @@ import { NOW } from './helpers.js';
  * adopts the mailbox's CURRENT profile historyId as the sync cursor
  * so a post-pause sync requests only what arrives afterwards. The
  * properties pinned here: operator-key discipline identical to
- * /breaker/reset, exactly one Gmail call (the profile read), no
+ * /revoke, exactly one Gmail call (the profile read), no
  * listing / history / message fetch anywhere on the path, the
  * cursor moves through the §8.3 re-baseline path (a lower profile
  * value is adopted, not rejected), and every re-baseline leaves the

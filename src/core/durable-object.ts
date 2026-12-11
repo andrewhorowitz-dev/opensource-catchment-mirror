@@ -13,24 +13,25 @@
  *
  * Routes (internal — reached only through the Worker surface, never
  * directly by clients):
- *   GET  /health                  freshness verdict + signals + breaker + collation
+ *   GET  /health                  freshness verdict + signals + collation
  *   POST /sync {kind}             kind: sync | reconcile | renew-watch | purge
  *   POST /read {feed}             the §11 read contract for one feed
  *   POST /revoke                  freeze the account (§9.4)
- *   POST /breaker-reset           operator reset of the circuit breaker
  *   POST /cursor-rebaseline       operator cursor re-baseline to now
  *   POST /collation-hold          operator manual hold on pulls
  *   POST /collation-release       operator release of the manual hold
  *   POST /schedule-reconciliation arm the next collation timer fire
  *
- * Circuit breaker (Dec 8, 2026): every AUTOMATIC sync attempt —
- * queue-driven /sync, the hourly alarm, and read fills — passes the
- * coordinator's sync gate before any engine work runs. Attempts
- * back off exponentially per consecutive failure, and at the
- * threshold the account self-pauses: all three paths skip it until
- * a single cooldown probe succeeds or the operator resets the
- * breaker. Purge and stop-watch are never gated — deletions and
- * revocation always continue, exactly as under the §9.4 freeze.
+ * Failure discipline (§10.4): every AUTOMATIC sync attempt —
+ * queue-driven /sync, the collation alarm, and read fills — passes
+ * the sync gate (the operator's ingestion switch, then the
+ * collation window) before any engine work runs. The circuit
+ * breaker that also gated these paths was removed on Dec 11,
+ * 2026 at the operator's direction: the collation window — its
+ * geometric error step and its auto-pause — is now the only
+ * failure-backoff mechanism. Purge and stop-watch are never
+ * gated — deletions and revocation always continue, exactly as
+ * under the §9.4 freeze.
  *
  * Collation scheduler (Dec 11, 2026, §10.5): pulls are
  * timer-driven. The Object's alarm IS the collation timer: it
@@ -231,27 +232,23 @@ export class AccountSyncDO implements DurableObject {
   /**
    * The single choke point for automatic sync attempts. Every
    * trigger path — queue-driven /sync, the collation alarm, read
-   * fills — consults this gate before any engine work. Three
-   * independent checks live here, in order: the operator's
-   * ingestion switch, the circuit breaker (§10.4), and the
+   * fills — consults this gate before any engine work. Two checks
+   * live here, in order: the operator's ingestion switch, and the
    * collation window (§10.5) — so no path can hammer the upstream
-   * API around any of them: before the breaker, the ingestion
+   * API around either of them: before the gate, the ingestion
    * switch alone did NOT gate the queue path, and nothing gated
    * retries at all (Dec 2–8, 2026: ~150 hours of unbounded
    * retries per account); before collation, every push hint
-   * pulled immediately, however close together they arrived.
+   * pulled immediately, however close together they arrived. The
+   * circuit breaker that also stood here was removed on Dec 11,
+   * 2026 (§10.4): the collation window's geometric error step and
+   * auto-pause are the failure discipline now.
    */
   private async syncGate(): Promise<
-    | { allowed: true; probe: boolean }
+    | { allowed: true }
     | {
         allowed: false;
-        reason:
-          | 'ingestion-disabled'
-          | 'backoff'
-          | 'circuit-open'
-          | 'collating'
-          | 'auto-pause'
-          | 'manual-hold';
+        reason: 'ingestion-disabled' | 'collating' | 'auto-pause' | 'manual-hold';
         retryAt: number | null;
       }
   > {
@@ -259,30 +256,22 @@ export class AccountSyncDO implements DurableObject {
     if (!cfg.ingestionEnabled) {
       return { allowed: false, reason: 'ingestion-disabled', retryAt: null };
     }
-    const decision = await this.coordinator.checkSyncGate();
-    if (!decision.allowed) {
-      return { allowed: false, reason: decision.reason, retryAt: decision.retryAt };
-    }
     const collation = await this.coordinator.collationGate();
     if (!collation.allowed) {
       return { allowed: false, reason: collation.reason, retryAt: collation.retryAt };
     }
-    return { allowed: true, probe: decision.probe };
+    return { allowed: true };
   }
 
   /**
    * The moment the collation timer should next fire: the end of
    * the current collation window (the pause deadline while
    * auto-paused; a slow re-check while manually held), plus one
-   * jitter sample so accounts never fire in lockstep — and never
-   * earlier than the circuit breaker's next allowed attempt, so
-   * a tripped account's timer sleeps at the breaker's cadence
-   * instead of spinning at the floor.
+   * jitter sample so accounts never fire in lockstep.
    */
   private async collationAlarmTime(): Promise<number> {
     const policy = configFromEnv(this.env).collation;
     const state = await this.coordinator.getCollationState();
-    const breaker = await this.coordinator.getBreakerState();
     const now = Date.now();
     let at: number;
     if (state.manualHold) {
@@ -291,9 +280,6 @@ export class AccountSyncDO implements DurableObject {
       at = state.pausedUntil + collationJitterMs(policy);
     } else {
       at = (state.nextPullAt > now ? state.nextPullAt : now + state.windowMs) + collationJitterMs(policy);
-    }
-    if (breaker.nextAttemptAt > at) {
-      at = breaker.nextAttemptAt + collationJitterMs(policy);
     }
     return at;
   }
@@ -361,7 +347,6 @@ export class AccountSyncDO implements DurableObject {
       'cm.route': url.pathname,
       ...([
         '/revoke',
-        '/breaker-reset',
         '/cursor-rebaseline',
         '/collation-hold',
         '/collation-release',
@@ -394,12 +379,6 @@ export class AccountSyncDO implements DurableObject {
           // Dec 3, 2026 block. IDs only, never content.
           const tombstones = await this.coordinator.getTombstones();
           const recentTombstones = tombstones.slice(-5);
-          // The circuit-breaker state, always present: an open
-          // breaker is the account's self-pause escalation, and the
-          // operator's health surface must show the state and the
-          // trip reason — not just a failure count. Codes, counts,
-          // and timestamps only.
-          const breakerState = await this.coordinator.getBreakerState();
           // The collation scheduler state (§10.5), always present:
           // the current window, the pause/hold state, and the most
           // recent window transitions — a window that keeps
@@ -421,16 +400,6 @@ export class AccountSyncDO implements DurableObject {
             lastFailedSyncAt: signals.lastFailedSyncAt,
             consecutiveFailures: signals.consecutiveFailures,
             ...(lastSyncError !== null ? { lastSyncError } : {}),
-            breaker: {
-              status: breakerState.status,
-              consecutiveFailures: breakerState.consecutiveFailures,
-              trippedAt: breakerState.trippedAt,
-              tripReason: breakerState.tripReason,
-              tripCount: breakerState.tripCount,
-              nextAttemptAt: breakerState.nextAttemptAt,
-              lastSkippedAt: breakerState.lastSkippedAt,
-              lastSkipReason: breakerState.lastSkipReason,
-            },
             collation: {
               windowMs: collationState.windowMs,
               nextPullAt: collationState.nextPullAt,
@@ -446,13 +415,6 @@ export class AccountSyncDO implements DurableObject {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           const notice = await this.coordinator.revoke('user');
           return Response.json(notice);
-        }
-        case '/breaker-reset': {
-          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
-          // Operator action only — the Worker route that reaches
-          // this is operator-key gated, like /revoke (Security S2).
-          const breaker = await this.coordinator.resetBreaker();
-          return Response.json({ kind: 'breaker-reset', breaker });
         }
         case '/cursor-rebaseline': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
@@ -639,10 +601,6 @@ export class AccountSyncDO implements DurableObject {
         revoked = true;
         return;
       }
-      // The circuit breaker gates the timer exactly like every
-      // other automatic path (§10.4). A skip records no failure.
-      const gate = await this.coordinator.checkSyncGate();
-      if (!gate.allowed) return;
       // The collation gate (§10.5): before the window elapses the
       // notifications keep collecting; while auto-paused or
       // manually held, no pull runs. An elapsed auto-pause

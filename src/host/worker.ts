@@ -11,7 +11,6 @@
  *   POST /read              the §11 reader API (reader-key auth)
  *   GET  /health            health surface (reader-key auth)
  *   POST /revoke            revoke an account (operator-key auth)
- *   POST /breaker/reset     reset an account's circuit breaker (operator-key auth)
  *   POST /cursors/rebaseline  re-baseline an account's sync cursor to now (operator-key auth)
  *   POST /collation/hold    set an account's manual pull hold (operator-key auth)
  *   POST /collation/release release an account's manual pull hold (operator-key auth)
@@ -49,7 +48,7 @@ import {
 } from './config.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
-import { buildHealth, type AccountBreakerHealth, type AccountCollationHealth } from './health.js';
+import { buildHealth, type AccountCollationHealth } from './health.js';
 import type { LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
@@ -271,7 +270,6 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 lastFailedSyncAt: number | null;
                 consecutiveFailures: number;
                 lastSyncError?: LastSyncError | null;
-                breaker?: AccountBreakerHealth;
                 collation?: AccountCollationHealth;
                 recentTombstones?: { id: string; at: number }[];
                 debug?: string;
@@ -303,44 +301,10 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           await revokeAccount(w, body.accountId, 'user');
           return Response.json({ kind: 'revoked', accountId: body.accountId });
         }
-        case '/breaker/reset': {
-          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
-          // Operator action: the OPERATOR key only, under exactly
-          // the /revoke discipline (Security S2) — resetting a
-          // self-paused account restarts its sync attempts, so a
-          // read-only reader key must never authorize it. Fail
-          // closed when the operator slot is not deposited.
-          if (!w.secrets.operatorKey) {
-            return Response.json({ kind: 'error', code: 'OPERATOR_KEY_NOT_SET' }, { status: 503 });
-          }
-          const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer /, '');
-          const presentedHash = await sha256Hex(presented);
-          const expectedHash = await sha256Hex(w.secrets.operatorKey);
-          if (
-            !presented ||
-            !timingSafeEqual(new TextEncoder().encode(presentedHash), new TextEncoder().encode(expectedHash))
-          ) {
-            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
-          }
-          const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
-          if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
-          const res = await stub.fetch('https://do/breaker-reset', { method: 'POST' });
-          if (!res.ok) return Response.json({ kind: 'error', code: 'RESET_FAILED' }, { status: 502 });
-          const payload = (await res.json()) as { breaker?: unknown };
-          await w.stores.writer.auditLog.append({
-            type: 'circuit-breaker-reset',
-            tenantId: w.cfg.tenantId,
-            accountId: body.accountId,
-            at: Date.now(),
-            detail: { via: 'operator' },
-          });
-          return Response.json({ kind: 'breaker-reset', accountId: body.accountId, breaker: payload.breaker });
-        }
         case '/cursors/rebaseline': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           // Operator action: the OPERATOR key only, under exactly
-          // the /revoke and /breaker/reset discipline (Security S2) —
+          // the /revoke discipline (Security S2) —
           // moving an account's sync cursor decides what the
           // collector will and will not ingest, so a read-only
           // reader key must never authorize it. Fail closed when

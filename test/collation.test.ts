@@ -679,13 +679,14 @@ describe('Durable Object collation timer arming', () => {
     const after = Date.now();
 
     // The failure stepped the window up once (10s -> 40s) and the
-    // timer is re-armed at the later of the new window and the
-    // breaker's first-failure backoff (60s nominal, equal-jittered
-    // to [30s, 60s)) — so somewhere in [40s, 60s) from the failure,
-    // plus the collation jitter.
+    // timer is re-armed at the new window's end, plus the
+    // collation jitter — so somewhere in [40s, 45s] from the
+    // failure. (Before the circuit breaker's removal the arm was
+    // also clamped by the breaker's first-failure backoff, which
+    // widened this bound to 65s.)
     expect(storage.alarmAt).not.toBeNull();
     expect(storage.alarmAt!).toBeGreaterThanOrEqual(before + 40 * SECOND);
-    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 65 * SECOND);
+    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 45 * SECOND);
     expect((await doHealth(instance)).collation.windowMs).toBe(40 * SECOND);
   });
 

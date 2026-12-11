@@ -32,17 +32,6 @@ import type {
 } from './types.js';
 import { computeFreshness, type FreshnessVerdict } from './freshness.js';
 import {
-  applyFailure,
-  applyProbeStart,
-  applyReset,
-  applySuccess,
-  gateDecision,
-  initialBreakerState,
-  DEFAULT_BREAKER_POLICY,
-  type BreakerState,
-  type GateDecision,
-} from './breaker.js';
-import {
   applyManualHold,
   applyPullFailure,
   applyPullSuccess,
@@ -57,8 +46,6 @@ import {
 } from './collation.js';
 import { classifySyncError, type LastSyncError } from './sync-error.js';
 
-export type { BreakerState, GateDecision } from './breaker.js';
-export { DEFAULT_BREAKER_POLICY } from './breaker.js';
 export type { LastSyncError } from './sync-error.js';
 export type { CollationGateDecision, CollationLogEntry, CollationPolicy, CollationState } from './collation.js';
 export { DEFAULT_COLLATION_POLICY } from './collation.js';
@@ -106,7 +93,6 @@ const SIGNALS_KEY = 'signals';
 const REVOKED_KEY = 'revoked';
 const WINDOW_KEY = 'window';
 const TOMBSTONES_KEY = 'tombstones';
-const BREAKER_KEY = 'breaker';
 const LAST_SYNC_ERROR_KEY = 'last-sync-error';
 const COLLATION_KEY = 'collation';
 const COLLATION_LOG_KEY = 'collation-log';
@@ -118,13 +104,6 @@ const COLLATION_LOG_KEY = 'collation-log';
  * hourly at the floor, but the heavyweight legs stay hourly.
  */
 export const RECONCILE_INTERVAL_MS = 60 * 60 * 1000;
-
-/**
- * Minimum interval between persisted skip records: a gated path can
- * be hit by a queue burst, and the skip record is visibility state,
- * not an audit log — one write per minute per account is plenty.
- */
-const SKIP_RECORD_INTERVAL_MS = 60_000;
 
 /** Cap on the hot-cache recent window held by the coordinator. */
 export const RECENT_WINDOW_LIMIT = 200;
@@ -253,8 +232,9 @@ export class AccountCoordinator {
 
   /**
    * The collation gate: may a pull start now? Consulted by the
-   * Durable Object alongside the circuit-breaker gate on every
-   * automatic path. The decision may transition the state (an
+   * Durable Object on every automatic path — since the circuit
+   * breaker's removal (Dec 11, 2026) it is the only pacing gate
+   * beside the operator's ingestion switch. The decision may transition the state (an
    * elapsed auto-pause resumes here); that transition is
    * persisted before the decision is returned. A denied pull is
    * not a failure and records none — the notifications simply
@@ -308,17 +288,11 @@ export class AccountCoordinator {
       connectionState: 'connected' as const,
       ...(expectedCadenceMs !== undefined ? { expectedCadenceMs } : {}),
     });
-    // A success closes the circuit breaker from any state — the
-    // closed state is what a half-open probe is trying to earn.
-    const breaker = await this.getBreakerState();
-    if (breaker.status !== 'closed' || breaker.consecutiveFailures !== 0 || breaker.nextAttemptAt !== 0) {
-      await this.storage.put(BREAKER_KEY, applySuccess(breaker));
-    }
-    // A successful (or empty) pull also steps the collation
-    // window down toward the floor (src/core/collation.ts):
+    // A successful (or empty) pull steps the collation window
+    // down toward the floor (src/core/collation.ts):
     // recordSyncSuccess is the one recording every successful
     // pull on every path funnels through, so the scheduler's
-    // step-down lives here beside the breaker's.
+    // step-down lives here.
     const collation = applyPullSuccess(await this.getCollationState(), this.now(), this.collationPolicy);
     await this.persistCollation(collation.state, collation.entries);
   }
@@ -349,17 +323,10 @@ export class AccountCoordinator {
       errorRecord = { ...classifySyncError(opts.error), at: this.now() };
       await this.storage.put(LAST_SYNC_ERROR_KEY, errorRecord);
     }
-    // The same recording drives the circuit breaker (src/core/
-    // breaker.ts): backoff below the threshold, self-pause at it.
-    // Every trigger path records failures through here, so the
-    // breaker state is per-account and path-independent.
-    const breaker = await this.getBreakerState();
-    await this.storage.put(
-      BREAKER_KEY,
-      applyFailure(breaker, consecutiveFailures, this.now(), DEFAULT_BREAKER_POLICY),
-    );
-    // And it drives the collation scheduler (src/core/
-    // collation.ts): the window steps up per failed pull, and at
+    // The same recording drives the collation scheduler (src/
+    // core/collation.ts) — since the circuit breaker's removal
+    // (Dec 11, 2026) it is the only failure-backoff mechanism:
+    // the window steps up geometrically per failed pull, and at
     // the pause threshold the account auto-pauses. Same choke
     // point, same per-account, path-independent recording.
     const collation = applyPullFailure(await this.getCollationState(), this.now(), this.collationPolicy);
@@ -370,61 +337,6 @@ export class AccountCoordinator {
   /** The persisted last-sync-error record (§10.6), or null when no failure has recorded one. */
   async getLastSyncError(): Promise<LastSyncError | null> {
     return (await this.storage.get<LastSyncError>(LAST_SYNC_ERROR_KEY)) ?? null;
-  }
-
-  /** The persisted circuit-breaker state for this account. */
-  async getBreakerState(): Promise<BreakerState> {
-    return (await this.storage.get<BreakerState>(BREAKER_KEY)) ?? initialBreakerState();
-  }
-
-  /**
-   * The single gate every automatic sync attempt must pass (the
-   * Durable Object calls this on the queue, alarm, and read-fill
-   * paths alike). A skipped attempt is NOT a failure and records
-   * none — it only leaves a throttled visibility trace in the
-   * breaker state for the health surface. An allowed probe takes
-   * its lease immediately, so a concurrent path skips instead of
-   * doubling the probe.
-   */
-  async checkSyncGate(): Promise<GateDecision> {
-    const state = await this.getBreakerState();
-    const now = this.now();
-    const decision = gateDecision(state, now);
-    if (decision.allowed) {
-      if (decision.probe) {
-        await this.storage.put(BREAKER_KEY, applyProbeStart(state, now, DEFAULT_BREAKER_POLICY));
-      }
-      return decision;
-    }
-    if (
-      state.lastSkippedAt === null ||
-      now - state.lastSkippedAt >= SKIP_RECORD_INTERVAL_MS ||
-      state.lastSkipReason !== decision.reason
-    ) {
-      await this.storage.put(BREAKER_KEY, {
-        ...state,
-        lastSkippedAt: now,
-        lastSkipReason: decision.reason,
-      });
-    }
-    return decision;
-  }
-
-  /**
-   * Operator reset of the circuit breaker (the manual leg of the
-   * reset pair — the other is a successful cooldown probe). Also
-   * zeroes the signals failure counter: leaving it high would make
-   * the very next failure re-trip the breaker instantly, which
-   * would make the reset meaningless. Last-failure history is kept.
-   */
-  async resetBreaker(): Promise<BreakerState> {
-    const next = applyReset(await this.getBreakerState());
-    await this.storage.put(BREAKER_KEY, next);
-    const signals = await this.getSignals();
-    if (signals.consecutiveFailures !== 0) {
-      await this.storage.put(SIGNALS_KEY, { ...signals, consecutiveFailures: 0 });
-    }
-    return next;
   }
 
   async freshness(feedSignals?: Partial<HealthSignals>): Promise<FreshnessVerdict> {
@@ -498,7 +410,7 @@ export class AccountCoordinator {
 
   /**
    * Clear all local state (hot window, cursors, signals, tombstone
-   * log, breaker state) — the local half of a revocation purge (§9.4). The durable
+   * log, collation state) — the local half of a revocation purge (§9.4). The durable
    * half is the store's purgeAccount. The revoked flag itself is
    * kept: a purged account stays frozen, it does not silently
    * resurrect.
@@ -510,7 +422,10 @@ export class AccountCoordinator {
       await this.storage.delete(CURSOR_STAMPS_KEY);
       await this.storage.delete(SIGNALS_KEY);
       await this.storage.delete(TOMBSTONES_KEY);
-      await this.storage.delete(BREAKER_KEY);
+      // Legacy circuit-breaker record: the mechanism was removed
+      // (Dec 11, 2026) and nothing reads the key anymore; a purge
+      // still clears any pre-removal residue.
+      await this.storage.delete('breaker');
       await this.storage.delete(LAST_SYNC_ERROR_KEY);
       await this.storage.delete(COLLATION_KEY);
       await this.storage.delete(COLLATION_LOG_KEY);

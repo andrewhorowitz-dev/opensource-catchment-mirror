@@ -34,16 +34,16 @@
  *
  * This module is the policy + transitions only: pure functions
  * over a small state record, with the caller passing `now` and
- * an injectable RNG (the breaker.ts shape). The
- * AccountCoordinator persists the state in the account's Durable
- * Object storage; the Durable Object enforces the gate at the
- * same choke point every sync path passes through, alongside the
- * circuit breaker (§10.4). The two mechanisms are independent:
- * the breaker spaces FAILED attempts and self-pauses at its
- * threshold; the collation window paces ALL pulls, successful
- * ones included. The one-hour cursor cap (§3.1) is a third,
- * independent bound: no pull ever reaches back more than the
- * cap, whatever the window size.
+ * an injectable RNG. The AccountCoordinator persists the state
+ * in the account's Durable Object storage; the Durable Object
+ * enforces the gate at the same choke point every sync path
+ * passes through. Since the circuit breaker's removal (Dec 11,
+ * 2026, §10.4) the collation window is the ONLY failure-backoff
+ * mechanism: its geometric error step spaces failed attempts,
+ * its auto-pause is the self-pause, and it paces ALL pulls,
+ * successful ones included. The one-hour cursor cap (§3.1) is a
+ * separate, independent bound: no pull ever reaches back more
+ * than the cap, whatever the window size.
  */
 
 export interface CollationPolicy {
