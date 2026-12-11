@@ -147,6 +147,178 @@ describe('RestGmailClient.messagesList', () => {
   });
 });
 
+describe('RestGmailClient pull shape (sub-batches, Dec 11, 2026)', () => {
+  function historyPage(startId: number, count: number, nextPageToken?: string): Response {
+    return jsonResponse(200, {
+      history: Array.from({ length: count }, (_, i) => ({
+        id: String(startId + i),
+        messagesAdded: [{ message: { id: `m${startId + i}` } }],
+      })),
+      ...(nextPageToken !== undefined ? { nextPageToken } : {}),
+    });
+  }
+
+  function makePullClient(
+    handler: (url: URL) => Response | Promise<Response>,
+    deps: { pullBatchSize?: number; pullMaxRecords?: number; subBatchPauseMs?: number } = {},
+  ) {
+    const calls: RecordedCall[] = [];
+    const sleeps: number[] = [];
+    const fetchFn = (async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input));
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      });
+      return handler(url);
+    }) as unknown as typeof fetch;
+    const client = new RestGmailClient({
+      accessToken: async () => 'test-token',
+      fetchFn,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      ...deps,
+    });
+    return { client, calls, sleeps };
+  }
+
+  it('historyList pages at 50 records per request (maxResults=50 on every call)', async () => {
+    const { client, calls } = makePullClient((url) => {
+      const token = url.searchParams.get('pageToken');
+      if (token === 't2') return historyPage(150, 50, 't3');
+      if (token === 't3') return historyPage(200, 50);
+      return historyPage(100, 50, 't2');
+    });
+
+    const { records, historyId } = await client.historyList('99');
+
+    expect(calls).toHaveLength(3);
+    expect(calls.map((c) => c.url.searchParams.get('maxResults'))).toEqual(['50', '50', '50']);
+    expect(records).toHaveLength(150);
+    expect(historyId).toBe('249');
+  });
+
+  it('historyList stops at 150 total records even when more pages exist', async () => {
+    let page = 0;
+    const { client, calls } = makePullClient(() => historyPage(100 + page++ * 50, 50, 'more'));
+
+    const { records, historyId } = await client.historyList('99');
+
+    expect(calls).toHaveLength(3);
+    expect(records).toHaveLength(150);
+    expect(historyId).toBe('249');
+  });
+
+  it('historyList ends cleanly on a partial final sub-batch (149 records)', async () => {
+    const { client, calls } = makePullClient((url) => {
+      const token = url.searchParams.get('pageToken');
+      if (token === 't2') return historyPage(150, 50, 't3');
+      if (token === 't3') return historyPage(200, 49);
+      return historyPage(100, 50, 't2');
+    });
+
+    const { records, historyId } = await client.historyList('99');
+
+    expect(calls).toHaveLength(3);
+    expect(records).toHaveLength(149);
+    expect(historyId).toBe('248');
+  });
+
+  it('the pause is applied between sub-batches only — never before the first or after the last', async () => {
+    const twoPages = makePullClient(
+      (url) => {
+        if (url.searchParams.get('pageToken') === 't2') return historyPage(150, 10);
+        return historyPage(100, 50, 't2');
+      },
+      { subBatchPauseMs: 250 },
+    );
+    await twoPages.client.historyList('99');
+    expect(twoPages.sleeps).toEqual([250]);
+
+    const onePage = makePullClient(() => historyPage(100, 5), { subBatchPauseMs: 250 });
+    await onePage.client.historyList('99');
+    expect(onePage.sleeps).toEqual([]);
+  });
+
+  it('the default pause between sub-batches is 1000 ms', async () => {
+    const { client, sleeps } = makePullClient((url) => {
+      const token = url.searchParams.get('pageToken');
+      if (token === 't2') return historyPage(150, 50, 't3');
+      if (token === 't3') return historyPage(200, 50);
+      return historyPage(100, 50, 't2');
+    });
+
+    await client.historyList('99');
+
+    expect(sleeps).toEqual([1000, 1000]);
+  });
+
+  it('messagesList has the same pull shape: maxResults=50 per request, 150 total ceiling', async () => {
+    const { client, calls, sleeps } = makePullClient((url) => {
+      if (url.pathname === '/gmail/v1/users/me/profile') {
+        return jsonResponse(200, { emailAddress: 'me@example.com', messagesTotal: 500, historyId: '777' });
+      }
+      const token = url.searchParams.get('pageToken');
+      const start = token === 'p2' ? 50 : token === 'p3' ? 100 : 0;
+      const next = token === 'p2' ? 'p3' : 'p2';
+      return jsonResponse(200, {
+        messages: Array.from({ length: 50 }, (_, i) => ({ id: `m${start + i}` })),
+        nextPageToken: next,
+      });
+    });
+
+    const result = await client.messagesList('after:123');
+
+    const listCalls = calls.filter((c) => c.url.pathname === '/gmail/v1/users/me/messages');
+    expect(listCalls).toHaveLength(3);
+    expect(listCalls.map((c) => c.url.searchParams.get('maxResults'))).toEqual(['50', '50', '50']);
+    expect(result.messages).toHaveLength(150);
+    expect(result.historyId).toBe('777');
+    expect(sleeps).toEqual([1000, 1000]);
+  });
+
+  it('messagesList ends cleanly on a partial final sub-batch', async () => {
+    const { client, calls } = makePullClient((url) => {
+      if (url.pathname === '/gmail/v1/users/me/profile') {
+        return jsonResponse(200, { emailAddress: 'me@example.com', messagesTotal: 80, historyId: '777' });
+      }
+      if (url.searchParams.get('pageToken') === 'p2') {
+        return jsonResponse(200, {
+          messages: Array.from({ length: 30 }, (_, i) => ({ id: `m${50 + i}` })),
+        });
+      }
+      return jsonResponse(200, {
+        messages: Array.from({ length: 50 }, (_, i) => ({ id: `m${i}` })),
+        nextPageToken: 'p2',
+      });
+    });
+
+    const result = await client.messagesList('after:123');
+
+    expect(calls.filter((c) => c.url.pathname === '/gmail/v1/users/me/messages')).toHaveLength(2);
+    expect(result.messages).toHaveLength(80);
+  });
+
+  it('configured batch size and record ceiling reshape the loop', async () => {
+    let page = 0;
+    const { client, calls } = makePullClient(() => historyPage(100 + page++ * 10, 10, 'more'), {
+      pullBatchSize: 10,
+      pullMaxRecords: 25,
+      subBatchPauseMs: 0,
+    });
+
+    const { records } = await client.historyList('99');
+
+    // Two full sub-batches of 10, then a final request for the
+    // remaining 5 — the ceiling is never exceeded.
+    expect(calls.map((c) => c.url.searchParams.get('maxResults'))).toEqual(['10', '10', '5']);
+    expect(records).toHaveLength(25);
+  });
+});
+
 describe('RestGmailClient.getMessages', () => {
   it('maps internalDate to a number and defaults labelIds to []', async () => {
     const full1 = {

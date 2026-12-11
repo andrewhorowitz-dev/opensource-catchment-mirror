@@ -22,7 +22,11 @@
 import type { TenantId } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
-import { DEFAULT_MAX_HISTORY_PAGES, DEFAULT_MAX_LISTED_MESSAGES } from '../google/gmail-rest.js';
+import {
+  DEFAULT_PULL_BATCH_SIZE,
+  DEFAULT_PULL_MAX_RECORDS,
+  DEFAULT_PULL_SUBBATCH_PAUSE_MS,
+} from '../google/gmail-rest.js';
 
 /**
  * Fallback placeholder for the Worker hostname (the hostname itself
@@ -80,10 +84,16 @@ export interface CollectorConfig {
    * CM_CURSOR_MAX_AGE_SECONDS.
    */
   cursorMaxAgeMs: number;
-  /** history.list page cap per pull. From CM_MAX_HISTORY_PAGES. */
-  maxHistoryPages: number;
-  /** messages.list result cap (the listing brake). From CM_MAX_LISTED_MESSAGES. */
-  maxListedMessages: number;
+  /**
+   * The pull shape (Dec 11, 2026): every pull — history.list and
+   * the re-anchor messages.list alike — pages in sub-batches of
+   * pullBatchSize records per request, pauses pullSubBatchPauseMs
+   * between sub-batches, and returns at most pullMaxRecords total
+   * (a ceiling, not a target). From the CM_PULL_* vars.
+   */
+  pullBatchSize: number;
+  pullMaxRecords: number;
+  pullSubBatchPauseMs: number;
 }
 
 /** Secret slots (names only — values are deposited at deploy time). */
@@ -123,9 +133,8 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_INGESTION_ENABLED?: string;
   /**
    * Collation scheduler knobs (spec §10.5) — plain vars, never
-   * secrets. Integer seconds (counts for the last three). Each
-   * falls back to its designed default when absent or
-   * unparseable; parsing never throws.
+   * secrets. Integer seconds. Each falls back to its designed
+   * default when absent or unparseable; parsing never throws.
    */
   CM_COLLATE_FLOOR_SECONDS?: string;
   CM_COLLATE_ERROR_STEP_SECONDS?: string;
@@ -135,10 +144,14 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_COLLATE_JITTER_MAX_SECONDS?: string;
   /** The one-hour pull cap (spec §3.1), in seconds. */
   CM_CURSOR_MAX_AGE_SECONDS?: string;
-  /** history.list page cap per pull (a count, not seconds). */
-  CM_MAX_HISTORY_PAGES?: string;
-  /** messages.list result cap (a count, not seconds). */
-  CM_MAX_LISTED_MESSAGES?: string;
+  /**
+   * Pull-shape knobs (Dec 11, 2026) — plain vars, never secrets.
+   * Counts and milliseconds (NOT seconds). Same fallback rule:
+   * absent or unparseable → the designed default, never a throw.
+   */
+  CM_PULL_BATCH_SIZE?: string;
+  CM_PULL_MAX_RECORDS?: string;
+  CM_PULL_SUBBATCH_PAUSE_MS?: string;
   CM_OAUTH_CLIENT_SECRET?: string;
   CM_TOKEN_KEK?: string;
   CM_INGEST_SA_KEY?: string;
@@ -211,8 +224,9 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     ingestionEnabled: env.CM_INGESTION_ENABLED !== 'false',
     collation: collationFromEnv(env),
     cursorMaxAgeMs: secondsVar(env.CM_CURSOR_MAX_AGE_SECONDS, MAX_PULL_WINDOW_MS, 1),
-    maxHistoryPages: parseBoundedInt(env.CM_MAX_HISTORY_PAGES, DEFAULT_MAX_HISTORY_PAGES, 1),
-    maxListedMessages: parseBoundedInt(env.CM_MAX_LISTED_MESSAGES, DEFAULT_MAX_LISTED_MESSAGES, 1),
+    pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),
+    pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),
+    pullSubBatchPauseMs: parseBoundedInt(env.CM_PULL_SUBBATCH_PAUSE_MS, DEFAULT_PULL_SUBBATCH_PAUSE_MS, 0),
   };
 }
 

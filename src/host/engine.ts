@@ -86,8 +86,9 @@ export function buildAccountEngine(deps: {
   validateHostPolicy({ mail: effectiveLimitMs(retentionPolicy, 'mail'), ...retentionPolicy });
   const gmail = new RestGmailClient({
     accessToken: () => vault.getAccessToken(tenantId, accountId),
-    maxHistoryPages: cfg.maxHistoryPages,
-    maxListedMessages: cfg.maxListedMessages,
+    pullBatchSize: cfg.pullBatchSize,
+    pullMaxRecords: cfg.pullMaxRecords,
+    subBatchPauseMs: cfg.pullSubBatchPauseMs,
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
   });
   const mail = new MailModule({
