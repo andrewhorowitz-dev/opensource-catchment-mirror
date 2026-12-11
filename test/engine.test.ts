@@ -56,3 +56,86 @@ describe('buildAccountEngine retention wiring (§13.1, Compliance C-F3)', () => 
     expect(() => buildEngine({ tasks: 400 * 24 * 60 * 60 * 1000 })).toThrow(RetentionPolicyError);
   });
 });
+
+describe('one-hour pull cap — the skip is audit-recorded (§8.3)', () => {
+  it('a stale-cursor sync appends a rebaseline audit event carrying the old cursor, the anchor, and the skipped window', async () => {
+    const cfg = configFromEnv({
+      CM_TENANT_ID: 'andrew',
+      CM_PROJECT_ID: 'catchment-mirror-test',
+      CM_OAUTH_CLIENT_ID: 'client-1',
+      CM_HOSTNAME: 'collector.example.com',
+    });
+    const vault = new TokenVault({
+      store: new MemoryTokenRecordStore(),
+      kekBase64: KEK,
+      exchanger: { async refresh() { return { accessToken: 'x', expiresAt: Date.now() + 3600_000 }; } },
+    });
+    await vault.putRefreshToken('andrew', 'sub-1', 'rt-seed');
+    const oauth = new GoogleOAuthClient({
+      clientId: 'client-1',
+      clientSecret: 's',
+      redirectUri: 'https://collector.example.com/oauth/callback',
+      http: {
+        async tokenRequest() { return { access_token: 'a', expires_in: 3600 }; },
+        async userinfo() { return { sub: 'sub-1', email: 'fourpshot@gmail.com', email_verified: true }; },
+      },
+    });
+    // A cursor at position 1000 whose stamp is two hours old:
+    // the next sync must re-anchor, not pull from it.
+    const storage = new MemoryStorage();
+    await storage.put('cursors', { historyId: '1000' });
+    await storage.put('cursor-stamps', { historyIdAt: Date.now() - 2 * 60 * 60 * 1000 });
+    const coordinator = new AccountCoordinator('andrew', 'sub-1', storage);
+    const audit = new MemoryAuditLog();
+    // Gmail transport stub: the window's one message sits at
+    // history position 1004, so the anchor is 1003; the history
+    // window from there is empty.
+    const fetchFn = (async (input: unknown) => {
+      const url = String(input);
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (url.includes('/users/me/messages?')) return json({ messages: [{ id: 'm-recent' }] });
+      if (url.includes('/users/me/messages/')) {
+        return json({
+          id: 'm-recent',
+          historyId: '1004',
+          internalDate: String(Date.now() - 30 * 60 * 1000),
+          labelIds: ['INBOX'],
+        });
+      }
+      if (url.includes('/users/me/history?')) return json({ history: [] });
+      if (url.includes('/users/me/profile')) return json({ historyId: '1005', messagesTotal: 1 });
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+    const engine = buildAccountEngine({
+      cfg,
+      tenantId: 'andrew',
+      accountId: 'sub-1',
+      coordinator,
+      stores: {
+        tenantStore: new InMemoryTenantStore(),
+        audit,
+        registry: new MemoryAccountRegistry(),
+      },
+      vault,
+      oauth,
+      retentionPolicy: {},
+      fetchFn,
+    });
+    const result = await engine.syncMail();
+    expect(result.rebaselined).toBe(true);
+    const events = await audit.list('andrew');
+    const ev = events.find((e) => e.type === 'rebaseline');
+    expect(ev).toBeDefined();
+    expect(ev!.detail).toMatchObject({
+      feed: 'mail',
+      reason: 'stale-cursor',
+      oldHistoryId: '1000',
+      newHistoryId: '1003',
+    });
+    const start = ev!.detail!.skippedWindowStart as number;
+    const end = ev!.detail!.skippedWindowEnd as number;
+    expect(end - start).toBe(60 * 60 * 1000);
+    expect((await coordinator.getCursors()).historyId).toBe('1003');
+  });
+});

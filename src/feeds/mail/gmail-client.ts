@@ -59,7 +59,7 @@ export interface GmailClient {
   stopWatch(): Promise<void>;
   /** Incremental history since `startHistoryId`. Throws HistoryNotFoundError on 404. */
   historyList(startHistoryId: string): Promise<{ records: HistoryRecord[]; historyId: string }>;
-  /** Bounded window listing used by re-baseline, e.g. query "newer_than:30d". */
+  /** Bounded window listing used to derive the one-hour re-anchor, e.g. query "after:<unix seconds>". */
   messagesList(query: string): Promise<{ messages: { id: string }[]; historyId: string }>;
   /**
    * The mailbox's CURRENT profile historyId — metadata only. Reads

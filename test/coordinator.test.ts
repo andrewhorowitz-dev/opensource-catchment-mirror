@@ -55,6 +55,23 @@ describe('cursor integrity', () => {
     expect((await c.getCursors()).historyId).toBe('100');
   });
 
+  it('stamps the mail cursor write time on every historyId advance', async () => {
+    let t = NOW;
+    const c = coordinator(() => t);
+    expect(await c.getHistoryIdAt()).toBeUndefined();
+    await c.advanceCursors('mail', { historyId: '100' });
+    expect(await c.getHistoryIdAt()).toBe(NOW);
+    t = NOW + 5000;
+    await c.advanceCursors('mail', { historyId: '150' });
+    expect(await c.getHistoryIdAt()).toBe(NOW + 5000);
+    // A non-mail cursor write does not touch the mail stamp, and
+    // the stamp lives outside the cursors record (its shape is
+    // unchanged).
+    await c.advanceCursors('calendar', { syncToken: 'tok' });
+    expect(await c.getHistoryIdAt()).toBe(NOW + 5000);
+    expect(await c.getCursors()).toEqual({ historyId: '150', syncToken: 'tok' });
+  });
+
   it('rejects backward historyId movement outside the re-baseline path', async () => {
     const c = coordinator();
     await c.advanceCursors('mail', { historyId: '200' });

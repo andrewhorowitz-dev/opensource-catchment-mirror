@@ -19,7 +19,7 @@ export { AccountSyncDO } from './core/durable-object.js';
 export type { CoordinatorEnv } from './core/durable-object.js';
 export * from './store/firestore.js';
 export * from './feeds/types.js';
-export { MailModule, MAIL_SCOPES, REBASELINE_QUERY } from './feeds/mail/mail.js';
+export { MailModule, MAIL_SCOPES, MAX_PULL_WINDOW_MS, anchorQueryFor } from './feeds/mail/mail.js';
 export * from './feeds/mail/gmail-client.js';
 export * from './feeds/mail/throttle.js';
 export { CalendarModule, CALENDAR_SCOPES } from './feeds/calendar/calendar.js';

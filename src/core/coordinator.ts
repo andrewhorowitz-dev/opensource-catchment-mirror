@@ -78,6 +78,7 @@ export class FrozenAccountError extends Error {
 }
 
 const CURSORS_KEY = 'cursors';
+const CURSOR_STAMPS_KEY = 'cursor-stamps';
 const SIGNALS_KEY = 'signals';
 const REVOKED_KEY = 'revoked';
 const WINDOW_KEY = 'window';
@@ -167,6 +168,27 @@ export class AccountCoordinator {
       }
     }
     await this.storage.put(CURSORS_KEY, { ...current, ...next });
+    if (next.historyId !== undefined) {
+      // Stamp the write time of the mail cursor under a SEPARATE
+      // key, so the cursors record itself keeps its established
+      // shape. The stamp is what lets a later sync measure the
+      // cursor's age — the one-hour pull cap (mail module) is
+      // enforced against it. The cursor value a sync writes
+      // reflects the mailbox position at that moment, so the
+      // write time is the position's as-of time.
+      const stamps = (await this.storage.get<{ historyIdAt?: number }>(CURSOR_STAMPS_KEY)) ?? {};
+      await this.storage.put(CURSOR_STAMPS_KEY, { ...stamps, historyIdAt: this.now() });
+    }
+  }
+
+  /**
+   * Epoch ms at which the stored mail historyId was written, or
+   * undefined when no stamp exists (a cursor stored before cursor
+   * stamps shipped, or no cursor at all).
+   */
+  async getHistoryIdAt(): Promise<number | undefined> {
+    const stamps = await this.storage.get<{ historyIdAt?: number }>(CURSOR_STAMPS_KEY);
+    return stamps?.historyIdAt;
   }
 
   async getSignals(): Promise<HealthSignals> {
@@ -345,6 +367,7 @@ export class AccountCoordinator {
     await this.serialize(async () => {
       await this.storage.delete(WINDOW_KEY);
       await this.storage.delete(CURSORS_KEY);
+      await this.storage.delete(CURSOR_STAMPS_KEY);
       await this.storage.delete(SIGNALS_KEY);
       await this.storage.delete(TOMBSTONES_KEY);
       await this.storage.delete(BREAKER_KEY);

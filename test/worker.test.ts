@@ -23,9 +23,10 @@ const oauthHttp: GoogleOAuthHttp = {
   },
 };
 
-function gmailMessage(id: string, subject: string, at: number) {
+function gmailMessage(id: string, subject: string, at: number, historyId: string) {
   return {
     id,
+    historyId,
     internalDate: String(at),
     labelIds: ['INBOX', 'UNREAD'],
     payload: {
@@ -48,6 +49,14 @@ function makeGmailFetch() {
     if (url.endsWith('/users/me/watch')) return json({ historyId: '100', expiration: String(NOW + 7 * 86400_000) });
     if (url.endsWith('/users/me/stop')) return json({});
     if (url.includes('/users/me/history')) {
+      // Position-aware, like real Gmail: the window from the
+      // one-hour anchor (99 = msg-1's position 100 minus one)
+      // contains msg-1's arrival; the window from 100 contains
+      // the pushed msg-2, once.
+      const start = new URL(url).searchParams.get('startHistoryId');
+      if (start === '99') {
+        return json({ history: [{ id: '100', messagesAdded: [{ message: { id: 'msg-1' } }] }], historyId: '100' });
+      }
       if (!historyServed) {
         historyServed = true;
         return json({ history: [{ id: '101', messagesAdded: [{ message: { id: 'msg-2' } }] }], historyId: '101' });
@@ -56,8 +65,8 @@ function makeGmailFetch() {
     }
     if (url.includes('/users/me/messages?')) return json({ messages: [{ id: 'msg-1' }] });
     if (url.endsWith('/users/me/profile')) return json({ historyId: '100', messagesTotal: 1 });
-    if (url.includes('/users/me/messages/msg-1')) return json(gmailMessage('msg-1', 'Baseline', NOW - 1000));
-    if (url.includes('/users/me/messages/msg-2')) return json(gmailMessage('msg-2', 'Pushed', NOW));
+    if (url.includes('/users/me/messages/msg-1')) return json(gmailMessage('msg-1', 'Baseline', NOW - 1000, '100'));
+    if (url.includes('/users/me/messages/msg-2')) return json(gmailMessage('msg-2', 'Pushed', NOW, '101'));
     void init;
     return json({ error: 'not found' }, 404);
   }) as typeof fetch;
