@@ -26,19 +26,19 @@ const WRITER_KEY = JSON.stringify({
   type: 'service_account',
   project_id: 'catchment-mirror',
   client_email: INGEST_WRITER_CLIENT_EMAIL,
-  private_key: '-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n',
+  private_key: 'fake-private-key-material-test-fixture-only',
 });
 const READER_SA_KEY = JSON.stringify({
   type: 'service_account',
   project_id: 'catchment-mirror',
   client_email: 'cm-reader@catchment-mirror.iam.gserviceaccount.com',
-  private_key: '-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n',
+  private_key: 'fake-private-key-material-test-fixture-only',
 });
 const OTHER_PROJECT_WRITER_KEY = JSON.stringify({
   type: 'service_account',
   project_id: 'family-routines-app',
   client_email: 'cm-ingest-writer@family-routines-app.iam.gserviceaccount.com',
-  private_key: '-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n',
+  private_key: 'fake-private-key-material-test-fixture-only',
 });
 const OAUTH_CLIENT_JSON = JSON.stringify({
   web: { client_id: '433340300416-x.apps.googleusercontent.com', client_secret: 'nope' },
