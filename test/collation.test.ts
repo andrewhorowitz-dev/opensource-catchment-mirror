@@ -334,6 +334,25 @@ describe('collation configuration fallback', () => {
   });
 });
 
+describe('mail retention configuration (CM_MAIL_RETENTION_DAYS)', () => {
+  const DAY = 24 * HOUR;
+
+  it('defaults to 30 days when the variable is absent', () => {
+    expect(configFromEnv({}).mailRetentionMs).toBe(30 * DAY);
+  });
+
+  it('a present variable overrides the default, in days', () => {
+    expect(configFromEnv({ CM_MAIL_RETENTION_DAYS: '7' }).mailRetentionMs).toBe(7 * DAY);
+    expect(configFromEnv({ CM_MAIL_RETENTION_DAYS: '45' }).mailRetentionMs).toBe(45 * DAY);
+  });
+
+  it('an unparseable or zero variable falls back to 30 days and never throws', () => {
+    expect(configFromEnv({ CM_MAIL_RETENTION_DAYS: 'abc' }).mailRetentionMs).toBe(30 * DAY);
+    expect(configFromEnv({ CM_MAIL_RETENTION_DAYS: '0' }).mailRetentionMs).toBe(30 * DAY);
+    expect(configFromEnv({ CM_MAIL_RETENTION_DAYS: '1.5' }).mailRetentionMs).toBe(30 * DAY);
+  });
+});
+
 class FakeGmail implements GmailClient {
   listQueries: string[] = [];
   historyStarts: string[] = [];

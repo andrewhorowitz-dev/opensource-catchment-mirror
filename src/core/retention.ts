@@ -7,22 +7,23 @@
  * (§13.1) — validateHostPolicy enforces both rules mechanically.
  *
  * Settled ceilings:
- *  - mail:              trimmed once 3 days old (ruled Nov 30, 2026)
+ *  - mail:              trimmed once 30 days old (ruled Dec 11, 2026)
  *  - completed tasks:   trimmed once 3 days old
  *  - calendar events:   trimmed once more than a week past their end
  *  - notes:             trimmed after 30 days unmodified
  *
- * MAIL — RULED by Andrew, Nov 30, 2026: cached mail is kept up to
- * 3 days old. That ruling resolves the open question at spec
- * §13.2/§20.1 for mail: the mail ceiling is 3 days. History: §13.2
- * originally left the mail ceiling open ("No ceiling set; see §20. Do
- * not invent one") while the Phase 0 skeleton had hard-coded 3 days
- * as a system-max ceiling, which the spec did not authorize; Phase 1
- * therefore shipped mail with NO system-max entry (Infinity below)
- * and the 3-day value as the module-config DEFAULT
- * (RETENTION_DEFAULTS_MS). Andrew's ruling adopts that 3-day value as
- * the mail ceiling — the default now stands as his ruling, not as an
- * open disagreement or a repo fallback.
+ * MAIL — RULED by Andrew, Dec 11, 2026 (superseding his Nov 30, 2026
+ * 3-day ruling): cached mail is kept up to 30 days old. The value is
+ * configuration, not a constant: the host sets it with the
+ * CM_MAIL_RETENTION_DAYS Worker variable and the module default below
+ * (RETENTION_DEFAULTS_MS) carries the ruled 30 days when no variable
+ * is set. History: §13.2 originally left the mail ceiling open ("No
+ * ceiling set; see §20. Do not invent one") while the Phase 0 skeleton
+ * had hard-coded 3 days as a system-max ceiling, which the spec did
+ * not authorize; Phase 1 therefore shipped mail with NO system-max
+ * entry (Infinity below) and the 3-day value as the module-config
+ * default, which Andrew's Nov 30, 2026 ruling adopted as the ceiling
+ * before the Dec 11, 2026 ruling replaced it with 30 days.
  */
 
 import type { CachedItem, FeedId } from './types.js';
@@ -31,8 +32,8 @@ export const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * System-max retention per feed, in milliseconds. Mail is Infinity:
- * no system-max entry — the ruled 3-day mail ceiling (Andrew,
- * Nov 30, 2026) is carried by the module default below (see header).
+ * no system-max entry — the ruled 30-day mail retention (Andrew,
+ * Dec 11, 2026) is carried by the module default below (see header).
  */
 export const RETENTION_CEILINGS_MS: Readonly<Record<FeedId, number>> = {
   mail: Number.POSITIVE_INFINITY,
@@ -44,17 +45,18 @@ export const RETENTION_CEILINGS_MS: Readonly<Record<FeedId, number>> = {
 /**
  * Default retention per feed, applied when a host declares no limit
  * for that feed. For tasks/calendar/notes the default equals the
- * ceiling. For mail the default is 3 days — the ceiling Andrew ruled
- * on Nov 30, 2026 (see header note).
+ * ceiling. For mail the default is 30 days — the retention Andrew
+ * ruled on Dec 11, 2026 (see header note); a host overrides it with
+ * the CM_MAIL_RETENTION_DAYS variable.
  */
 export const RETENTION_DEFAULTS_MS: Readonly<Record<FeedId, number>> = {
-  mail: 3 * DAY_MS,
+  mail: 30 * DAY_MS,
   tasks: 3 * DAY_MS,
   calendar: 7 * DAY_MS,
   notes: 30 * DAY_MS,
 };
 
-/** The mail module-config default (3 days) — Andrew's ruled mail ceiling, Nov 30, 2026. */
+/** The mail module-config default (30 days) — Andrew's ruled mail retention, Dec 11, 2026. */
 export const MAIL_RETENTION_DEFAULT_MS = RETENTION_DEFAULTS_MS.mail;
 
 /** A host's declared retention policy: per-feed limits in milliseconds. */
@@ -97,7 +99,7 @@ export function validateHostPolicy(policy: RetentionPolicy): void {
 
 /** The effective limit for a feed under a host policy: the host's limit,
  *  or the feed's default where the host declared none. (For mail the
- *  fallback is the 3-day module default — Andrew's ruled ceiling;
+ *  fallback is the 30-day module default — Andrew's ruled retention;
  *  see header.) */
 export function effectiveLimitMs(policy: RetentionPolicy, feed: FeedId): number {
   return policy[feed] ?? RETENTION_DEFAULTS_MS[feed];
