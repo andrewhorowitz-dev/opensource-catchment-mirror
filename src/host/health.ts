@@ -18,7 +18,7 @@
  */
 
 import { computeFreshness, type FreshnessVerdict } from '../core/freshness.js';
-import type { TombstoneRecord } from '../core/coordinator.js';
+import type { CollationLogEntry, TombstoneRecord } from '../core/coordinator.js';
 import { CIRCUIT_OPEN_CODE, type BreakerState } from '../core/breaker.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
@@ -39,6 +39,22 @@ export interface AccountBreakerHealth {
   nextAttemptAt: number;
   lastSkippedAt: number | null;
   lastSkipReason: BreakerState['lastSkipReason'];
+}
+
+/**
+ * The collation scheduler state as carried on the health surface
+ * (§10.5): the account's current pull window, when the next pull
+ * is due, its auto-pause deadline and manual-hold flag, and the
+ * most recent window transitions. Codes, counts, and timestamps
+ * only — a window that keeps climbing is visible here, which is
+ * the point of logging every change.
+ */
+export interface AccountCollationHealth {
+  windowMs: number;
+  nextPullAt: number;
+  pausedUntil: number | null;
+  manualHold: boolean;
+  log: CollationLogEntry[];
 }
 
 /**
@@ -77,6 +93,13 @@ export interface AccountHealth {
    * `escalations` marker list.
    */
   breaker?: AccountBreakerHealth;
+  /**
+   * The account's collation scheduler state (§10.5) — present
+   * when the probe reports it: the current pull window, the
+   * auto-pause and manual-hold state, and the recent window
+   * transition log.
+   */
+  collation?: AccountCollationHealth;
   /**
    * The account's most recent tombstones — source message IDs a
    * sync found permanently gone at fetch (404) and treated as
@@ -131,6 +154,7 @@ export interface HealthDeps {
     lastFailedSyncAt: number | null;
     consecutiveFailures: number;
     breaker?: AccountBreakerHealth;
+    collation?: AccountCollationHealth;
     recentTombstones?: TombstoneRecord[];
     debug?: string;
   }>;
@@ -166,6 +190,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         lastFailedSyncAt: probeResult.lastFailedSyncAt,
         consecutiveFailures: probeResult.consecutiveFailures,
         ...(probeResult.breaker !== undefined ? { breaker: probeResult.breaker } : {}),
+        ...(probeResult.collation !== undefined ? { collation: probeResult.collation } : {}),
         ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0
           ? { recentTombstones: probeResult.recentTombstones }
           : {}),
