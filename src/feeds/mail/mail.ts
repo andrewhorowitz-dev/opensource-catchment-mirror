@@ -11,10 +11,22 @@
  *    the history event and the fetch) is tombstoned — applied as a
  *    deletion and recorded on the coordinator — never an abort:
  *    one poisoned ID must not block the account's cursor.
- *  - A stale historyId (404) triggers a BOUNDED re-baseline:
- *    messages.list with newer_than:30d reconciled against the cache
- *    in both directions (§9.3), then adoption of the newest
- *    historyId. Never a literal full-history re-sync.
+ *  - A stale historyId (404) triggers a bounded re-anchor
+ *    (§9.3 as amended by the one-hour pull cap): the cursor is
+ *    re-anchored one hour back and the pull covers only that
+ *    hour. Never a literal full-history re-sync.
+ *  - THE ONE-HOUR PULL CAP: no pull, on any path (push-triggered,
+ *    hourly reconciliation, read fill, reset/recovery), ever
+ *    reaches back more than one hour. When the stored cursor's
+ *    position is more than an hour old, the sync re-anchors to
+ *    one hour back instead of pulling the accumulated span; the
+ *    skipped span is recorded on the result (SyncResult.skip)
+ *    and the host audit-logs it (§8.3) — a miss is visible after
+ *    the fact, never silent. The reset paths (no stored cursor,
+ *    history 404) anchor the same way: a reset never lands the
+ *    cursor older than one hour, by construction — the anchor is
+ *    derived from the last hour's mail, or is the current
+ *    profile historyId when the hour is empty.
  *  - Fetches are concurrency-capped (§3.1, throttle.ts).
  */
 
@@ -22,13 +34,32 @@ import type { CachedItem } from '../../core/types.js';
 import type { AccountCoordinator } from '../../core/coordinator.js';
 import type { TenantStore } from '../../store/firestore.js';
 import type { FeedContext, FeedModule, SyncResult } from '../types.js';
-import { HistoryNotFoundError, type GmailClient, type GmailMessage, type WatchState } from './gmail-client.js';
+import { HistoryNotFoundError, type GmailClient, type GmailMessage, type HistoryRecord, type WatchState } from './gmail-client.js';
 import { MAX_FETCH_CONCURRENCY, mapWithConcurrency } from './throttle.js';
 
 export const MAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.readonly'] as const;
 
-/** The bounded re-baseline window query (§3.1, §9.3). */
-export const REBASELINE_QUERY = 'newer_than:30d';
+/**
+ * The one-hour pull cap: the widest window any single pull may
+ * cover, on any path. A cursor whose position is older than this
+ * is never pulled from — the sync re-anchors to one hour back
+ * and pulls only that hour.
+ */
+export const MAX_PULL_WINDOW_MS = 60 * 60 * 1000;
+
+/** The listing query that bounds the anchor search to the pull window. */
+export function anchorQueryFor(windowStartMs: number): string {
+  return `after:${Math.floor(windowStartMs / 1000)}`;
+}
+
+/**
+ * How many of the window's oldest listed messages to try when
+ * deriving the anchor, walking from the oldest toward newer, in
+ * case the oldest has already been expunged by the time it is
+ * fetched. The walk is sequential single fetches — bounded and
+ * cheap — and any anchor it lands on is inside the window.
+ */
+const ANCHOR_CANDIDATE_LIMIT = 10;
 
 /** Renew a watch when it has less than this long left to live. */
 export const WATCH_RENEWAL_MARGIN_MS = 24 * 60 * 60 * 1000;
@@ -94,128 +125,85 @@ export class MailModule implements FeedModule {
 
   /**
    * Sync one account from its stored historyId. Applies adds, updates,
-   * and deletions; falls back to a bounded re-baseline on 404.
+   * and deletions. Falls back to the one-hour re-anchor when the
+   * stored cursor is gone, when Gmail 404s it, or when its position
+   * is more than an hour old (the one-hour pull cap).
    */
   async sync(ctx: FeedContext): Promise<SyncResult> {
-    const { coordinator, store, client } = this.deps;
+    const { coordinator, client } = this.deps;
     const cursors = await coordinator.getCursors();
     if (cursors.historyId === undefined) {
       return this.rebaseline(ctx);
+    }
+    // The one-hour pull cap is enforced against the cursor's
+    // as-of stamp (the coordinator stamps every cursor write).
+    // A cursor stored before stamps shipped carries none: adopt
+    // it as current on first sight — this same call stamps it —
+    // and pull normally. Every cursor written from then on
+    // carries its stamp, so the adoption can only ever apply to
+    // a pre-stamp cursor, never to a measurably stale one.
+    let cursorAt = await coordinator.getHistoryIdAt();
+    if (cursorAt === undefined) {
+      await coordinator.advanceCursors('mail', { historyId: cursors.historyId });
+      cursorAt = this.now();
+    }
+    if (this.now() - cursorAt > MAX_PULL_WINDOW_MS) {
+      return this.reanchor(ctx, 'stale-cursor', cursors.historyId);
     }
     let history;
     try {
       history = await client.historyList(cursors.historyId);
     } catch (err) {
       if (err instanceof HistoryNotFoundError) {
-        return this.rebaseline(ctx);
+        return this.rebaseline(ctx, cursors.historyId);
       }
       throw err;
     }
 
-    return coordinator.serialize(async () => {
-      let upserted = 0;
-      let deleted = 0;
-      const upsertIds = new Set<string>();
-      const deleteIds = new Set<string>();
-      for (const record of history.records) {
-        for (const m of record.messagesAdded) upsertIds.add(m.id);
-        for (const m of record.labelsChanged) upsertIds.add(m.id);
-        for (const m of record.messagesDeleted) deleteIds.add(m.id);
-      }
-
-      const tombstonedIds: string[] = [];
-      if (upsertIds.size > 0) {
-        const ids = [...upsertIds];
-        // Fetch under the concurrency cap (§3.1): the cap counts
-        // in-flight HTTP requests, so it is applied per message —
-        // chunking ids into batches of the cap and running the
-        // batches concurrently under the same cap would multiply
-        // out to cap² (100) requests in flight and trip Gmail's
-        // per-user burst quota (403 rateLimitExceeded on the first
-        // fetch wave — the second half of the Nov 30, 2026 fault).
-        const fetched = await mapWithConcurrency(ids, MAX_FETCH_CONCURRENCY, (id) =>
-          client.getMessages([id]),
-        );
-        for (const result of fetched) {
-          for (const msg of result.messages) {
-            const item = this.toCachedItem(ctx, msg);
-            await store.putItem(ctx.tenantId, item);
-            await coordinator.applyChangeLocked({ kind: 'update', item });
-            upserted++;
-          }
-          tombstonedIds.push(...result.notFoundIds);
-        }
-      }
-      // Tombstones: an ID the history window names but the source
-      // now 404s was deleted or expunged between the history event
-      // and the fetch. It is gone, so it takes the deletion path
-      // below like any messagesDeleted ID — never an abort. Before
-      // this, the fetch threw and the cursor never advanced, so
-      // every later sync replayed the same window and died on the
-      // same ID (the Dec 3, 2026 poison-message block).
-      for (const id of tombstonedIds) deleteIds.add(id);
-      for (const id of deleteIds) {
-        if (await store.deleteItem(ctx.tenantId, 'mail', id)) deleted++;
-        const existing = (await coordinator.getWindow('mail')).find((i) => i.id === id);
-        if (existing) {
-          await coordinator.applyChangeLocked({ kind: 'delete', item: existing });
-        }
-      }
-
-      await coordinator.recordTombstonesLocked(tombstonedIds);
-      await coordinator.advanceCursorsLocked('mail', { historyId: history.historyId });
-      await coordinator.recordSyncSuccess();
-      return {
-        feed: 'mail' as const,
-        upserted,
-        deleted,
-        rebaselined: false,
-        ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
-      };
-    });
+    return this.applyHistory(ctx, history, { rebaselined: false });
   }
 
   /**
-   * Bounded re-baseline (§9.3): list the last 30 days, upsert what the
-   * window contains, delete cached in-window items the source no
-   * longer returns, and adopt the newest historyId. Items outside the
-   * window are governed by the retention ceilings (§13.2).
+   * Apply one history window: fetch the named messages, upsert
+   * them, apply deletions (including fetch-time tombstones), and
+   * advance the cursor to the window's end.
    */
-  async rebaseline(ctx: FeedContext): Promise<SyncResult> {
-    const { coordinator, store, client } = this.deps;
-    return coordinator.serialize(() => this.rebaselineLocked(ctx));
+  private async applyHistory(
+    ctx: FeedContext,
+    history: { records: HistoryRecord[]; historyId: string },
+    opts: { rebaselined: boolean; skip?: SyncResult['skip'] },
+  ): Promise<SyncResult> {
+    const { coordinator } = this.deps;
+    return coordinator.serialize(() => this.applyHistoryLocked(ctx, history, opts));
   }
 
-  /**
-   * Operator cursor re-baseline to NOW: adopt the mailbox's current
-   * profile historyId as the sync cursor through the §8.3
-   * re-baseline path, WITHOUT listing or fetching any messages and
-   * without touching the cache. This is the fresh-start resume
-   * primitive: after a long ingestion pause, the stored cursor
-   * points at the start of the pause window, so the next ordinary
-   * sync (or the §9.3 window re-baseline) would backfill it.
-   * Adopting the current historyId first makes the next sync start
-   * from this moment — it requests only what arrives afterwards.
-   * Deliberately records no sync success/failure: no sync ran.
-   */
-  async rebaselineCursorToNow(): Promise<{ historyId: string }> {
-    const { coordinator, client } = this.deps;
-    const historyId = await client.profileHistoryId();
-    await coordinator.advanceCursors('mail', { historyId }, { rebaseline: true });
-    return { historyId };
-  }
-
-  private async rebaselineLocked(ctx: FeedContext): Promise<SyncResult> {
+  /** applyHistory without the lock — call ONLY inside serialize(). */
+  private async applyHistoryLocked(
+    ctx: FeedContext,
+    history: { records: HistoryRecord[]; historyId: string },
+    opts: { rebaselined: boolean; skip?: SyncResult['skip'] },
+  ): Promise<SyncResult> {
     const { coordinator, store, client } = this.deps;
-    const listing = await client.messagesList(REBASELINE_QUERY);
-    const liveIds = new Set(listing.messages.map((m) => m.id));
-
     let upserted = 0;
+    let deleted = 0;
+    const upsertIds = new Set<string>();
+    const deleteIds = new Set<string>();
+    for (const record of history.records) {
+      for (const m of record.messagesAdded) upsertIds.add(m.id);
+      for (const m of record.labelsChanged) upsertIds.add(m.id);
+      for (const m of record.messagesDeleted) deleteIds.add(m.id);
+    }
+
     const tombstonedIds: string[] = [];
-    if (listing.messages.length > 0) {
-      const ids = listing.messages.map((m) => m.id);
-      // Per-message fetch under the cap, as in sync() — the cap
-      // counts in-flight HTTP requests (see the note there).
+    if (upsertIds.size > 0) {
+      const ids = [...upsertIds];
+      // Fetch under the concurrency cap (§3.1): the cap counts
+      // in-flight HTTP requests, so it is applied per message —
+      // chunking ids into batches of the cap and running the
+      // batches concurrently under the same cap would multiply
+      // out to cap² (100) requests in flight and trip Gmail's
+      // per-user burst quota (403 rateLimitExceeded on the first
+      // fetch wave — the second half of the Nov 30, 2026 fault).
       const fetched = await mapWithConcurrency(ids, MAX_FETCH_CONCURRENCY, (id) =>
         client.getMessages([id]),
       );
@@ -229,31 +217,150 @@ export class MailModule implements FeedModule {
         tombstonedIds.push(...result.notFoundIds);
       }
     }
-    // Tombstones: listed a moment ago but already 404 at fetch —
-    // the message is gone, so it is NOT live: removing it from
-    // liveIds lets the reconcile below delete any cached in-window
-    // copy, exactly as for a ghost the listing no longer returns.
-    for (const id of tombstonedIds) liveIds.delete(id);
-
-    const windowStart = this.now() - 30 * 24 * 60 * 60 * 1000;
-    let deleted = 0;
-    const cached = await store.listByAccount(ctx.tenantId, ctx.accountId, 'mail');
-    for (const item of cached) {
-      if (item.sourceCreatedAt >= windowStart && !liveIds.has(item.id)) {
-        if (await store.deleteItem(ctx.tenantId, 'mail', item.id)) deleted++;
-        await coordinator.applyChangeLocked({ kind: 'delete', item });
+    // Tombstones: an ID the history window names but the source
+    // now 404s was deleted or expunged between the history event
+    // and the fetch. It is gone, so it takes the deletion path
+    // below like any messagesDeleted ID — never an abort. Before
+    // this, the fetch threw and the cursor never advanced, so
+    // every later sync replayed the same window and died on the
+    // same ID (the Dec 3, 2026 poison-message block).
+    for (const id of tombstonedIds) deleteIds.add(id);
+    for (const id of deleteIds) {
+      if (await store.deleteItem(ctx.tenantId, 'mail', id)) deleted++;
+      const existing = (await coordinator.getWindow('mail')).find((i) => i.id === id);
+      if (existing) {
+        await coordinator.applyChangeLocked({ kind: 'delete', item: existing });
       }
     }
 
     await coordinator.recordTombstonesLocked(tombstonedIds);
-    await coordinator.advanceCursorsLocked('mail', { historyId: listing.historyId }, { rebaseline: true });
+    await coordinator.advanceCursorsLocked('mail', { historyId: history.historyId });
     await coordinator.recordSyncSuccess();
     return {
       feed: 'mail' as const,
       upserted,
       deleted,
-      rebaselined: true,
+      rebaselined: opts.rebaselined,
       ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+      ...(opts.skip ? { skip: opts.skip } : {}),
     };
   }
+
+  /**
+   * The reset path (§9.3 as amended by the one-hour pull cap):
+   * entered when there is no stored cursor or Gmail 404s it.
+   * A reset is a re-anchor — it lands at most one hour back, by
+   * construction, exactly like a stale-cursor skip.
+   */
+  async rebaseline(ctx: FeedContext, oldHistoryId?: string): Promise<SyncResult> {
+    return this.reanchor(ctx, 'reset', oldHistoryId);
+  }
+
+  /**
+   * Re-anchor the cursor to one hour back and pull only that
+   * hour. The span between the old cursor's position and the
+   * window start is skipped — and recorded on the result's skip
+   * field, which the host audit-logs (§8.3).
+   */
+  private async reanchor(
+    ctx: FeedContext,
+    reason: NonNullable<SyncResult['skip']>['reason'],
+    oldHistoryId?: string,
+  ): Promise<SyncResult> {
+    const { coordinator } = this.deps;
+    return coordinator.serialize(() => this.reanchorLocked(ctx, reason, oldHistoryId));
+  }
+
+  /** reanchor without the lock — call ONLY inside serialize(). */
+  private async reanchorLocked(
+    ctx: FeedContext,
+    reason: NonNullable<SyncResult['skip']>['reason'],
+    oldHistoryId?: string,
+  ): Promise<SyncResult> {
+    const { coordinator, client } = this.deps;
+    const windowEnd = this.now();
+    const windowStart = windowEnd - MAX_PULL_WINDOW_MS;
+    const anchor = await this.resolveHourAnchor(windowStart);
+    const skip: SyncResult['skip'] = {
+      reason,
+      ...(oldHistoryId !== undefined ? { oldHistoryId } : {}),
+      newHistoryId: anchor,
+      windowStart,
+      windowEnd,
+    };
+    await coordinator.advanceCursorsLocked('mail', { historyId: anchor }, { rebaseline: true });
+    let history;
+    try {
+      history = await client.historyList(anchor);
+    } catch (err) {
+      if (err instanceof HistoryNotFoundError) {
+        // The anchor was derived from live data a moment ago; if
+        // Gmail still 404s it, fall back to the current profile
+        // position — an empty pull, still recorded as a skip.
+        const profile = await client.profileHistoryId();
+        await coordinator.advanceCursorsLocked('mail', { historyId: profile }, { rebaseline: true });
+        await coordinator.recordSyncSuccess();
+        return {
+          feed: 'mail' as const,
+          upserted: 0,
+          deleted: 0,
+          rebaselined: true,
+          skip: { ...skip, newHistoryId: profile },
+        };
+      }
+      throw err;
+    }
+    return this.applyHistoryLocked(ctx, history, { rebaselined: true, skip });
+  }
+
+  /**
+   * Derive the anchor for one hour back from Gmail data: list the
+   * window's messages (bounded by the client's listing cap), walk
+   * from the oldest toward newer until one resolves, and take the
+   * position just before its historyId — so the pull that follows
+   * covers that message's arrival and everything after it, and
+   * nothing older than the window. When the hour is empty (or no
+   * candidate resolves), the anchor is the current profile
+   * historyId: the pull covers nothing, and the cursor is at now.
+   */
+  private async resolveHourAnchor(windowStart: number): Promise<string> {
+    const { client } = this.deps;
+    const listing = await client.messagesList(anchorQueryFor(windowStart));
+    // messages.list returns newest first, so the window's oldest
+    // messages are at the tail.
+    const candidates = listing.messages.slice(-ANCHOR_CANDIDATE_LIMIT).reverse();
+    for (const { id } of candidates) {
+      const { messages } = await client.getMessages([id]);
+      const found = messages[0];
+      if (!found) continue;
+      let h: bigint;
+      try {
+        h = BigInt(found.historyId);
+      } catch {
+        continue; // an unusable historyId on one candidate is not fatal
+      }
+      return (h > 0n ? h - 1n : h).toString();
+    }
+    return client.profileHistoryId();
+  }
+
+  /**
+   * Operator cursor re-baseline to NOW: adopt the mailbox's current
+   * profile historyId as the sync cursor through the §8.3
+   * re-baseline path, WITHOUT listing or fetching any messages and
+   * without touching the cache. This is the fresh-start resume
+   * primitive: after a long ingestion pause, the stored cursor
+   * points at the start of the pause window, so the next ordinary
+   * sync (or the §9.3 re-anchor) would backfill it.
+   * Adopting the current historyId first makes the next sync start
+   * from this moment — it requests only what arrives afterwards.
+   * Deliberately records no sync success/failure: no sync ran.
+   */
+  async rebaselineCursorToNow(): Promise<{ historyId: string }> {
+    const { coordinator, client } = this.deps;
+    const historyId = await client.profileHistoryId();
+    await coordinator.advanceCursors('mail', { historyId }, { rebaseline: true });
+    return { historyId };
+  }
+
 }

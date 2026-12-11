@@ -18,6 +18,7 @@ import type { AuditLog } from '../auth/audit.js';
 import type { AccountRegistry } from '../auth/oauth.js';
 import { TokenVault } from '../auth/token-vault.js';
 import type { TenantStore } from '../store/firestore.js';
+import type { SyncResult } from '../feeds/types.js';
 import { MailModule } from '../feeds/mail/mail.js';
 import { RestGmailClient } from '../google/gmail-rest.js';
 import type { GoogleOAuthClient } from '../auth/oauth.js';
@@ -95,6 +96,24 @@ export function buildAccountEngine(deps: {
   });
   const ctx = { tenantId, accountId };
 
+  /**
+   * The §8.3 audit detail for a re-baseline. When the sync
+   * re-anchored under the one-hour pull cap, the skip rides
+   * along — old cursor, anchor cursor, and the skipped window —
+   * so the miss is visible after the fact, never silent.
+   */
+  function rebaselineAuditDetail(result: { skip?: SyncResult['skip'] }, extra: Record<string, string> = {}) {
+    const detail: Record<string, string | number | boolean> = { feed: 'mail', ...extra };
+    if (result.skip) {
+      detail.reason = result.skip.reason;
+      if (result.skip.oldHistoryId !== undefined) detail.oldHistoryId = result.skip.oldHistoryId;
+      detail.newHistoryId = result.skip.newHistoryId;
+      detail.skippedWindowStart = result.skip.windowStart;
+      detail.skippedWindowEnd = result.skip.windowEnd;
+    }
+    return detail;
+  }
+
   async function trimRetention(): Promise<number> {
     const items = await stores.tenantStore.listByAccount(tenantId, accountId, 'mail');
     const now = Date.now();
@@ -124,7 +143,7 @@ export function buildAccountEngine(deps: {
           tenantId,
           accountId,
           at: Date.now(),
-          detail: { feed: 'mail' },
+          detail: rebaselineAuditDetail(result),
         });
       }
       return result;
@@ -158,7 +177,7 @@ export function buildAccountEngine(deps: {
           tenantId,
           accountId,
           at: Date.now(),
-          detail: { feed: 'mail', via: 'reconciliation' },
+          detail: rebaselineAuditDetail(result, { via: 'reconciliation' }),
         });
       }
       const trimmed = await coordinator.serialize(() => trimRetention());

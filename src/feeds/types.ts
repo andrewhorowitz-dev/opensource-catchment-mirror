@@ -31,6 +31,26 @@ export interface SyncResult {
    * field existed, the failing ID was visible on no surface).
    */
   tombstonedIds?: string[];
+  /**
+   * The recorded skip when this sync re-anchored instead of
+   * pulling from the stored cursor: the span between the old
+   * cursor's position and the pull window's start was NOT pulled,
+   * by rule (the one-hour pull cap). Present only when a skip
+   * occurred. The host records it in the audit log (§8.3) — a
+   * miss must be visible after the fact, never silent.
+   */
+  skip?: {
+    /** Why the re-anchor happened: a stale cursor, or a reset. */
+    reason: 'stale-cursor' | 'reset';
+    /** The cursor that was replaced, when one existed. */
+    oldHistoryId?: string;
+    /** The anchor cursor the pull actually started from. */
+    newHistoryId: string;
+    /** Epoch ms: the start of the window that WAS pulled. */
+    windowStart: number;
+    /** Epoch ms: when the re-anchor happened. */
+    windowEnd: number;
+  };
 }
 
 export interface FeedModule {
