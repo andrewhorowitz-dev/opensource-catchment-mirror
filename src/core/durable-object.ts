@@ -17,6 +17,7 @@
  *   POST /read {feed}             the §11 read contract for one feed
  *   POST /revoke                  freeze the account (§9.4)
  *   POST /breaker-reset           operator reset of the circuit breaker
+ *   POST /cursor-rebaseline       operator cursor re-baseline to now
  *   POST /schedule-reconciliation arm the next jittered alarm
  *
  * Circuit breaker (Dec 8, 2026): every AUTOMATIC sync attempt —
@@ -281,6 +282,19 @@ export class AccountSyncDO implements DurableObject {
           // this is operator-key gated, like /revoke (Security S2).
           const breaker = await this.coordinator.resetBreaker();
           return Response.json({ kind: 'breaker-reset', breaker });
+        }
+        case '/cursor-rebaseline': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action only — the Worker route that reaches
+          // this is operator-key gated, like /revoke (Security S2).
+          // NOT an automatic attempt, so the sync gate does not
+          // apply: the operator must be able to re-baseline a paused
+          // or self-paused account — that is the resume path. The
+          // engine reads only the mailbox profile (no listing, no
+          // message fetch) and adopts its historyId as the cursor.
+          const { engine } = this.wiring();
+          const result = await engine.rebaselineCursorToNow();
+          return Response.json({ kind: 'cursor-rebaseline', historyId: result.historyId });
         }
         case '/sync': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });

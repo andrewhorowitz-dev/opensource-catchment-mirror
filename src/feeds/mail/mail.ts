@@ -186,6 +186,25 @@ export class MailModule implements FeedModule {
     return coordinator.serialize(() => this.rebaselineLocked(ctx));
   }
 
+  /**
+   * Operator cursor re-baseline to NOW: adopt the mailbox's current
+   * profile historyId as the sync cursor through the §8.3
+   * re-baseline path, WITHOUT listing or fetching any messages and
+   * without touching the cache. This is the fresh-start resume
+   * primitive: after a long ingestion pause, the stored cursor
+   * points at the start of the pause window, so the next ordinary
+   * sync (or the §9.3 window re-baseline) would backfill it.
+   * Adopting the current historyId first makes the next sync start
+   * from this moment — it requests only what arrives afterwards.
+   * Deliberately records no sync success/failure: no sync ran.
+   */
+  async rebaselineCursorToNow(): Promise<{ historyId: string }> {
+    const { coordinator, client } = this.deps;
+    const historyId = await client.profileHistoryId();
+    await coordinator.advanceCursors('mail', { historyId }, { rebaseline: true });
+    return { historyId };
+  }
+
   private async rebaselineLocked(ctx: FeedContext): Promise<SyncResult> {
     const { coordinator, store, client } = this.deps;
     const listing = await client.messagesList(REBASELINE_QUERY);

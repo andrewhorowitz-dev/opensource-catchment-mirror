@@ -220,6 +220,11 @@ export class RestGmailClient implements GmailClient {
     return { messages, historyId: profile.historyId };
   }
 
+  async profileHistoryId(): Promise<string> {
+    const profile = (await this.request('getProfile', '/gmail/v1/users/me/profile')) as { historyId: string };
+    return profile.historyId;
+  }
+
   async getMessages(ids: string[]): Promise<GetMessagesResult> {
     // A 404 for an individual message means it was deleted or
     // expunged between the listing/history event and this fetch:
