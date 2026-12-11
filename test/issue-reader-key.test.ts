@@ -13,6 +13,8 @@ import {
   findIngestWriterSaKey,
   isIngestWriterKey,
   issueFirstReaderKey,
+  issueLabeledReaderKey,
+  parseIssueArgs,
   parseServiceAccountIdentity,
   requireInteractiveTerminal,
   selectIngestWriterKey,
@@ -24,19 +26,19 @@ const WRITER_KEY = JSON.stringify({
   type: 'service_account',
   project_id: 'catchment-mirror',
   client_email: INGEST_WRITER_CLIENT_EMAIL,
-  private_key: '-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n',
+  private_key: 'fake-private-key-material-test-fixture-only',
 });
 const READER_SA_KEY = JSON.stringify({
   type: 'service_account',
   project_id: 'catchment-mirror',
   client_email: 'cm-reader@catchment-mirror.iam.gserviceaccount.com',
-  private_key: '-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n',
+  private_key: 'fake-private-key-material-test-fixture-only',
 });
 const OTHER_PROJECT_WRITER_KEY = JSON.stringify({
   type: 'service_account',
   project_id: 'family-routines-app',
   client_email: 'cm-ingest-writer@family-routines-app.iam.gserviceaccount.com',
-  private_key: '-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n',
+  private_key: 'fake-private-key-material-test-fixture-only',
 });
 const OAUTH_CLIENT_JSON = JSON.stringify({
   web: { client_id: '433340300416-x.apps.googleusercontent.com', client_secret: 'nope' },
@@ -236,6 +238,118 @@ describe('issueFirstReaderKey (issuance through the repo’s own path)', () => {
     const second = await issueFirstReaderKey(store);
     expect(second.record.keyId).not.toBe(first.record.keyId);
     expect(await store.listReaderKeys(READER_KEY_TENANT_ID)).toHaveLength(2);
+  });
+});
+
+describe('issueLabeledReaderKey (additional labels)', () => {
+  it('issues a second key under claude-reader-2 while claude-reader-1 stays live and untouched', async () => {
+    const store = new MemoryReaderKeyStore();
+    const first = await issueFirstReaderKey(store, 1_700_000_000_000);
+    const second = await issueLabeledReaderKey(store, 'claude-reader-2', 1_700_000_100_000);
+    expect(second.key.startsWith('cmr_')).toBe(true);
+    expect(second.record.label).toBe('claude-reader-2');
+    expect(second.record.createdAt).toBe(1_700_000_100_000);
+    expect(second.record.keyHash).toBe(await sha256Hex(second.key));
+    // Both records are stored; the first key's record is byte-identical
+    // to what the first issuance wrote — untouched by the second.
+    const listed = await store.listReaderKeys(READER_KEY_TENANT_ID);
+    expect(listed).toHaveLength(2);
+    expect(listed).toContainEqual(first.record);
+    expect(listed).toContainEqual(second.record);
+    expect(JSON.stringify(listed)).not.toContain(second.key);
+    // Each key resolves under its own record.
+    const resolvedFirst = await resolveReaderKey(
+      store,
+      [READER_KEY_TENANT_ID],
+      `Bearer ${first.key}`,
+    );
+    expect(resolvedFirst?.record.keyId).toBe(first.record.keyId);
+    const resolvedSecond = await resolveReaderKey(
+      store,
+      [READER_KEY_TENANT_ID],
+      `Bearer ${second.key}`,
+    );
+    expect(resolvedSecond?.record.keyId).toBe(second.record.keyId);
+    expect(resolvedSecond?.record.label).toBe('claude-reader-2');
+  });
+
+  it('refuses a second live key under the same non-default label, naming the existing keyId', async () => {
+    const store = new MemoryReaderKeyStore();
+    const first = await issueLabeledReaderKey(store, 'claude-reader-2');
+    await expect(issueLabeledReaderKey(store, 'claude-reader-2')).rejects.toBeInstanceOf(
+      ReaderKeyIssueError,
+    );
+    await expect(issueLabeledReaderKey(store, 'claude-reader-2')).rejects.toThrow(/already exists/);
+    await expect(issueLabeledReaderKey(store, 'claude-reader-2')).rejects.toThrow(
+      first.record.keyId,
+    );
+    // Nothing extra was minted, and the default label is still free.
+    expect(await store.listReaderKeys(READER_KEY_TENANT_ID)).toHaveLength(1);
+    const other = await issueLabeledReaderKey(store, 'claude-reader-1');
+    expect(other.record.label).toBe('claude-reader-1');
+  });
+
+  it('after the claude-reader-2 key is revoked, a replacement can be issued under that label', async () => {
+    const store = new MemoryReaderKeyStore();
+    const first = await issueLabeledReaderKey(store, 'claude-reader-2');
+    await store.putReaderKey(READER_KEY_TENANT_ID, { ...first.record, revoked: true });
+    const second = await issueLabeledReaderKey(store, 'claude-reader-2');
+    expect(second.record.keyId).not.toBe(first.record.keyId);
+    expect(second.record.label).toBe('claude-reader-2');
+    expect(await store.listReaderKeys(READER_KEY_TENANT_ID)).toHaveLength(2);
+  });
+
+  it('never hands out an unverified key under a non-default label either', async () => {
+    const droppingStore = {
+      putReaderKey: async () => {},
+      findReaderKeyByHash: async () => undefined,
+      listReaderKeys: async () => [],
+    };
+    await expect(
+      issueLabeledReaderKey(droppingStore, 'claude-reader-2'),
+    ).rejects.toBeInstanceOf(ReaderKeyIssueError);
+    await expect(issueLabeledReaderKey(droppingStore, 'claude-reader-2')).rejects.toThrow(
+      /could not be verified/,
+    );
+  });
+});
+
+describe('parseIssueArgs (tool command line)', () => {
+  it('defaults to the first key’s label with no arguments', () => {
+    expect(parseIssueArgs([])).toEqual({ label: 'claude-reader-1' });
+    expect(parseIssueArgs([]).label).toBe(FIRST_READER_KEY_LABEL);
+  });
+
+  it('a lone .json positional stays the SA path and the label stays default', () => {
+    expect(parseIssueArgs(['keys/writer.json'])).toEqual({
+      label: 'claude-reader-1',
+      explicitPath: 'keys/writer.json',
+    });
+  });
+
+  it('--label names the key being issued, with or without the SA path', () => {
+    expect(parseIssueArgs(['--label', 'claude-reader-2'])).toEqual({
+      label: 'claude-reader-2',
+    });
+    expect(parseIssueArgs(['--label', 'claude-reader-2', 'keys/writer.json'])).toEqual({
+      label: 'claude-reader-2',
+      explicitPath: 'keys/writer.json',
+    });
+    expect(parseIssueArgs(['keys/writer.json', '--label', 'claude-reader-2'])).toEqual({
+      label: 'claude-reader-2',
+      explicitPath: 'keys/writer.json',
+    });
+  });
+
+  it('rejects a missing label value, unknown flags, and extra positionals', () => {
+    expect(() => parseIssueArgs(['--label'])).toThrow(ReaderKeyIssueError);
+    expect(() => parseIssueArgs(['--label', '--label', 'claude-reader-2'])).toThrow(/Usage/);
+    expect(() => parseIssueArgs(['--bogus'])).toThrow(ReaderKeyIssueError);
+    expect(() => parseIssueArgs(['a.json', 'b.json'])).toThrow(/Usage/);
+    expect(() => parseIssueArgs(['not-a-key.txt'])).toThrow(ReaderKeyIssueError);
+    expect(() => parseIssueArgs(['--label', 'claude-reader-2', '--label', 'x'])).toThrow(
+      /Usage/,
+    );
   });
 });
 
