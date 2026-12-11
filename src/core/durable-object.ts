@@ -44,7 +44,10 @@
  * adapts per pull outcome through the coordinator's success /
  * failure recordings; at the pause threshold the account
  * auto-pauses and later resumes itself, unless the operator's
- * manual hold is set.
+ * manual hold is set. The arm is self-healing: any fetch
+ * re-arms a missing or legacy-scheduled alarm, so the cadence
+ * never depends on a notification, a queue delivery, or an
+ * operator action to (re)start.
  */
 
 import { AccountCoordinator, type KeyValueStorage } from './coordinator.js';
@@ -262,15 +265,15 @@ export class AccountSyncDO implements DurableObject {
   }
 
   /**
-   * Arm the Object's alarm as the collation timer: the next fire
-   * is due at the end of the current collation window (the pause
-   * deadline while auto-paused; a slow re-check while manually
-   * held), plus one jitter sample so accounts never fire in
-   * lockstep — and never earlier than the circuit breaker's next
-   * allowed attempt, so a tripped account's timer sleeps at the
-   * breaker's cadence instead of spinning at the floor.
+   * The moment the collation timer should next fire: the end of
+   * the current collation window (the pause deadline while
+   * auto-paused; a slow re-check while manually held), plus one
+   * jitter sample so accounts never fire in lockstep — and never
+   * earlier than the circuit breaker's next allowed attempt, so
+   * a tripped account's timer sleeps at the breaker's cadence
+   * instead of spinning at the floor.
    */
-  private async armCollationAlarm(): Promise<void> {
+  private async collationAlarmTime(): Promise<number> {
     const policy = configFromEnv(this.env).collation;
     const state = await this.coordinator.getCollationState();
     const breaker = await this.coordinator.getBreakerState();
@@ -286,7 +289,48 @@ export class AccountSyncDO implements DurableObject {
     if (breaker.nextAttemptAt > at) {
       at = breaker.nextAttemptAt + collationJitterMs(policy);
     }
-    await this.state.storage.setAlarm(at);
+    return at;
+  }
+
+  /** Arm the Object's alarm as the collation timer. */
+  private async armCollationAlarm(): Promise<void> {
+    await this.state.storage.setAlarm(await this.collationAlarmTime());
+  }
+
+  /**
+   * Self-healing arm (Dec 11, 2026): the collation timer is
+   * otherwise armed only at bind time, after a non-skipped /sync,
+   * and by the alarm's own finally — so an Object with NO alarm
+   * pending (bound before the scheduler shipped, or an alarm
+   * lost to any one-off) sits dormant forever while health and
+   * reads keep answering: nothing in those paths ever re-arms
+   * it, and the queue — its other would-be trigger — may be
+   * paused by design. Every fetch therefore checks the actual
+   * alarm: when none is set, or the one set is later than the
+   * collation schedule allows (a legacy hourly arm from before
+   * the scheduler), the timer is (re)armed at the collation
+   * time, and the alarm's finally perpetuates it from there.
+   * An alarm the scheduler itself set is never moved — the
+   * comparison tolerates one full jitter span, which covers the
+   * fresh jitter sample in the desired time. Revoked accounts
+   * and a disabled ingestion switch are left alone: the former
+   * are frozen (§9.4), and the latter re-arms on the first
+   * fetch after the switch flips back on.
+   */
+  private async ensureCollationAlarm(): Promise<void> {
+    try {
+      const cfg = configFromEnv(this.env);
+      if (!cfg.ingestionEnabled) return;
+      if (await this.coordinator.isRevoked()) return;
+      const desired = await this.collationAlarmTime();
+      const current = await this.state.storage.getAlarm();
+      if (current === null || current > desired + cfg.collation.jitterMaxMs) {
+        await this.state.storage.setAlarm(desired);
+      }
+    } catch {
+      // Healing must never break the request it rides on; the
+      // next fetch or fire retries it.
+    }
   }
 
   /** Re-arm after a pull or an operator action; arming must never break the path it serves. */
@@ -301,6 +345,12 @@ export class AccountSyncDO implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    // First contact re-arms a dormant collation timer (see
+    // ensureCollationAlarm): the heal rides every route, health
+    // included, so a dormant account rejoins the cadence as soon
+    // as anything — an operator probe, a read, a queue hint —
+    // touches its Object.
+    await this.ensureCollationAlarm();
     try {
       switch (url.pathname) {
         case '/health': {
