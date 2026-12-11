@@ -9,6 +9,7 @@
 
 export * from './core/types.js';
 export * from './core/errors.js';
+export * from './core/sync-error.js';
 export * from './core/retention.js';
 export * from './core/jitter.js';
 export * from './core/freshness.js';

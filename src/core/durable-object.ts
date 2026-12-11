@@ -70,6 +70,8 @@ import {
 } from '../host/config.js';
 import { createFirestoreStores } from '../store/firestore-rest.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from '../host/debug-error.js';
+import { classifySyncError } from './sync-error.js';
+import { recordSpanSyncError, setSpanAttributes } from '../host/tracing.js';
 
 type FirestoreStores = StoreBundle;
 
@@ -202,6 +204,7 @@ export class AccountSyncDO implements DurableObject {
         const gate = await this.syncGate();
         if (!gate.allowed) return;
         try {
+          setSpanAttributes({ 'trigger.kind': 'read-fill' });
           await this.engine?.syncMail();
         } catch (err) {
           // A failed fill IS a failed sync: record it in the health
@@ -210,7 +213,10 @@ export class AccountSyncDO implements DurableObject {
           // /health — it surfaced only as the read contract's
           // SOMETHING_WORSE, and the account looked merely stale
           // while every fill threw (Nov 30, 2026 sync fault).
-          await this.coordinator.recordSyncFailure();
+          // The recording also keeps the failure's class marker
+          // (§10.6), which the span records here as well.
+          const errorRecord = await this.coordinator.recordSyncFailure({ error: err });
+          if (errorRecord) recordSpanSyncError(errorRecord);
           if (debugSyncErrorsEnabled(this.env)) {
             this.debugLastSyncError = describeErrorForDebug(err);
           }
@@ -345,6 +351,24 @@ export class AccountSyncDO implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    // Tracing context (§10.6): every route runs under this
+    // account's identity — annotate the invocation's active span
+    // so a trace names the tenant, the account, and the route.
+    // Best-effort only; the helpers never throw.
+    setSpanAttributes({
+      'tenant.id': this.tenantId,
+      'account.id': this.accountId,
+      'cm.route': url.pathname,
+      ...([
+        '/revoke',
+        '/breaker-reset',
+        '/cursor-rebaseline',
+        '/collation-hold',
+        '/collation-release',
+      ].includes(url.pathname)
+        ? { 'trigger.kind': 'operator' }
+        : {}),
+    });
     // First contact re-arms a dormant collation timer (see
     // ensureCollationAlarm): the heal rides every route, health
     // included, so a dormant account rejoins the cadence as soon
@@ -383,6 +407,11 @@ export class AccountSyncDO implements DurableObject {
           // failure counts. Codes, counts, and timestamps only.
           const collationState = await this.coordinator.getCollationState();
           const collationLog = await this.coordinator.getCollationLog();
+          // The last-sync-error record (§10.6): the most recent
+          // failure's class marker, present only when a failure
+          // has recorded one. Class/code/timestamp only — this is
+          // what lets the health surface answer "what's the error?"
+          const lastSyncError = await this.coordinator.getLastSyncError();
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
@@ -391,6 +420,7 @@ export class AccountSyncDO implements DurableObject {
             lastSuccessfulSyncAt: signals.lastSuccessfulSyncAt,
             lastFailedSyncAt: signals.lastFailedSyncAt,
             consecutiveFailures: signals.consecutiveFailures,
+            ...(lastSyncError !== null ? { lastSyncError } : {}),
             breaker: {
               status: breakerState.status,
               consecutiveFailures: breakerState.consecutiveFailures,
@@ -440,6 +470,7 @@ export class AccountSyncDO implements DurableObject {
         case '/sync': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           const body = (await request.json().catch(() => ({}))) as { kind?: string };
+          setSpanAttributes({ 'trigger.kind': 'sync', 'sync.kind': body.kind ?? 'sync' });
           // Automatic work passes the sync gate first (queue path —
           // the path the ingestion switch alone never gated).
           // A skip is a SUCCESS outcome, answered 200: the queue
@@ -496,7 +527,8 @@ export class AccountSyncDO implements DurableObject {
             if (err instanceof TokenDeadError) {
               await this.coordinator.revoke('token-death');
             }
-            await this.coordinator.recordSyncFailure();
+            const errorRecord = await this.coordinator.recordSyncFailure({ error: err });
+            if (errorRecord) recordSpanSyncError(errorRecord);
             await this.rearmQuietly();
             throw err;
           }
@@ -559,6 +591,13 @@ export class AccountSyncDO implements DurableObject {
           return new Response('not found', { status: 404 });
       }
     } catch (err) {
+      // Tracing (§10.6): a failure that escapes a route without its
+      // own recording still lands its class marker on the span.
+      // The /sync route's catch records its own before rethrowing,
+      // so it is excluded here to keep one record per failure.
+      if (url.pathname !== '/sync') {
+        recordSpanSyncError(classifySyncError(err));
+      }
       // TEMPORARY diagnostic: stash for the /health probe (covers
       // the queue-driven /sync path, whose response nobody reads).
       await this.stashDebugError(err);
@@ -587,6 +626,11 @@ export class AccountSyncDO implements DurableObject {
     // finally re-arms from the state the fire leaves behind, so
     // the cadence survives every outcome (the §10.3 rule, carried
     // into the collation schedule).
+    setSpanAttributes({
+      'tenant.id': this.tenantId,
+      'account.id': this.accountId,
+      'trigger.kind': 'alarm',
+    });
     const cfg = configFromEnv(this.env);
     let revoked = false;
     try {
@@ -625,7 +669,8 @@ export class AccountSyncDO implements DurableObject {
         await this.coordinator.revoke('token-death');
         revoked = true;
       }
-      await this.coordinator.recordSyncFailure();
+      const errorRecord = await this.coordinator.recordSyncFailure({ error: err });
+      if (errorRecord) recordSpanSyncError(errorRecord);
       await this.stashDebugError(err);
     } finally {
       try {

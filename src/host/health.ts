@@ -19,6 +19,7 @@
 
 import { computeFreshness, type FreshnessVerdict } from '../core/freshness.js';
 import type { CollationLogEntry, TombstoneRecord } from '../core/coordinator.js';
+import type { LastSyncError } from '../core/sync-error.js';
 import { CIRCUIT_OPEN_CODE, type BreakerState } from '../core/breaker.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
@@ -87,6 +88,15 @@ export interface AccountHealth {
   lastFailedSyncAt: number | null;
   consecutiveFailures: number;
   /**
+   * The account's most recent sync failure as a class marker
+   * (§10.6) — present when a failure has recorded one. Class,
+   * machine code, and timestamp only, never a message: this is
+   * what lets the reader surface answer "what's the error?"
+   * The record is the most recent failure's and survives later
+   * successes, so a recovered failure stays identifiable.
+   */
+  lastSyncError?: LastSyncError;
+  /**
    * The account's circuit-breaker state — present when the probe
    * reports it. An `open` status means the account has paused its
    * own syncing after repeated failures; see also the top-level
@@ -153,6 +163,7 @@ export interface HealthDeps {
     lastSuccessfulSyncAt: number | null;
     lastFailedSyncAt: number | null;
     consecutiveFailures: number;
+    lastSyncError?: LastSyncError | null;
     breaker?: AccountBreakerHealth;
     collation?: AccountCollationHealth;
     recentTombstones?: TombstoneRecord[];
@@ -189,6 +200,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         lastSuccessfulSyncAt: probeResult.lastSuccessfulSyncAt,
         lastFailedSyncAt: probeResult.lastFailedSyncAt,
         consecutiveFailures: probeResult.consecutiveFailures,
+        ...(probeResult.lastSyncError ? { lastSyncError: probeResult.lastSyncError } : {}),
         ...(probeResult.breaker !== undefined ? { breaker: probeResult.breaker } : {}),
         ...(probeResult.collation !== undefined ? { collation: probeResult.collation } : {}),
         ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0
