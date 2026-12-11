@@ -214,7 +214,7 @@ Pulls are **timer-driven per account**. Pub/Sub notifications never stop arrivin
 Window dynamics:
 
 - **Floor.** The window starts at the floor (10 seconds): notifications always collate for at least that long before a pull.
-- **Error step.** Each *failed* pull adds the error step (+30 seconds) to the window.
+- **Error step.** Each *failed* pull adds an error step to the window, and the step grows geometrically over consecutive failures: the n-th consecutive failure adds `errorStep × growthRatio^(n−1)` — at the defaults, +30 seconds, then +60, +120, +240, …. A *successful or empty* pull resets the consecutive-failure count, so the next failure starts again at the base step; a pause-resume resets the count too, for the same reason the window returns to the floor.
 - **Recovery step.** Each *successful or empty* pull subtracts the recovery step (−10 seconds), never below the floor. The step-down is deliberately slow — there is no snap-back to the floor on a single success.
 - **Change log.** Every window change, up and down, is appended to a bounded per-account transition log (kind, from, to, timestamp — codes and counts only, never content), and the current window plus the most recent transitions ride the health surface (§15.2): a window that keeps climbing is visible after the fact, never silent.
 - **Auto-pause.** When the window reaches the pause threshold (7200 seconds — double the one-hour cursor cap, §3.1), the account pauses: no pulls at all. The pause lifts itself after the pause duration (3600 seconds); on resume the window returns to the floor, because the pause was the penalty for the climb.
@@ -231,7 +231,8 @@ Configuration — every knob is a plain (non-secret) Worker variable, read when 
 | Variable | Default | Meaning |
 |---|---|---|
 | `CM_COLLATE_FLOOR_SECONDS` | 10 | Minimum collation window. |
-| `CM_COLLATE_ERROR_STEP_SECONDS` | 30 | Added to the window per failed pull. |
+| `CM_COLLATE_ERROR_STEP_SECONDS` | 30 | Base error step: added to the window on the first consecutive failed pull; each later consecutive failure multiplies it by the growth ratio. |
+| `CM_COLLATE_ERROR_GROWTH_RATIO` | 2 | Per-error multiplier of the error step over consecutive failures: the n-th consecutive failure adds step × ratio^(n−1). 1 keeps the step flat. May be fractional; below 1 falls back to the default. |
 | `CM_COLLATE_RECOVERY_STEP_SECONDS` | 10 | Subtracted from the window per successful or empty pull. |
 | `CM_COLLATE_PAUSE_AT_SECONDS` | 7200 | Window at/above which the account auto-pauses. |
 | `CM_COLLATE_PAUSE_DURATION_SECONDS` | 3600 | How long an auto-pause lasts before self-resume. |

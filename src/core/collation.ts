@@ -10,8 +10,11 @@
  *
  *   - It starts at a floor (10s): notifications always collate
  *     for at least that long before a pull.
- *   - Each FAILED pull adds a penalty step (+30s): errors space
- *     attempts out instead of hammering the upstream API.
+ *   - Each FAILED pull adds a penalty step that grows
+ *     geometrically over consecutive failures (+30s, +60s,
+ *     +120s, … at the defaults): errors space attempts out
+ *     instead of hammering the upstream API, faster the longer
+ *     the failure run lasts. A good pull resets the run.
  *   - Each successful OR empty pull subtracts the recovery step
  *     (−10s), never below the floor: the step-down is slow, there
  *     is no snap-back to the floor on a single success.
@@ -46,8 +49,15 @@
 export interface CollationPolicy {
   /** Minimum collation window: notifications collect at least this long. */
   floorMs: number;
-  /** Added to the window per failed pull. */
+  /** Added to the window on the first consecutive failed pull. */
   errorStepMs: number;
+  /**
+   * Growth ratio of the error step over consecutive failures:
+   * the n-th consecutive failure adds
+   * errorStepMs × errorGrowthRatio^(n−1). A ratio of 1 keeps
+   * the step flat.
+   */
+  errorGrowthRatio: number;
   /** Subtracted from the window per successful or empty pull. */
   recoveryStepMs: number;
   /** Window at/above which the account auto-pauses. */
@@ -59,8 +69,9 @@ export interface CollationPolicy {
 }
 
 /**
- * The designed defaults (Dec 11, 2026): a 10-second floor, +30s
- * per error, −10s per good pull, pause at 2 hours, resume after
+ * The designed defaults (Dec 11, 2026): a 10-second floor, an
+ * error step that doubles per consecutive error (+30s, +60s,
+ * +120s, …), −10s per good pull, pause at 2 hours, resume after
  * 1 hour, up to 5 seconds of jitter. A deployment may override
  * any of them with the CM_COLLATE_* Worker vars (src/host/
  * config.ts); an absent or unparseable var falls back to these.
@@ -68,6 +79,7 @@ export interface CollationPolicy {
 export const DEFAULT_COLLATION_POLICY: CollationPolicy = {
   floorMs: 10_000,
   errorStepMs: 30_000,
+  errorGrowthRatio: 2,
   recoveryStepMs: 10_000,
   pauseAtMs: 7_200_000,
   pauseDurationMs: 3_600_000,
@@ -103,6 +115,15 @@ export interface CollationState {
    * plain sync otherwise (§10.3/§10.5).
    */
   lastReconcileAt: number | null;
+  /**
+   * Consecutive failed pulls since the last successful or
+   * empty pull (or since a pause-resume reset the climb). It
+   * drives the geometric error step: the n-th consecutive
+   * failure adds errorStepMs × errorGrowthRatio^(n−1).
+   * Optional because states persisted before the growth change
+   * carry no count; transitions treat an absent count as 0.
+   */
+  consecutiveErrors?: number;
 }
 
 export function initialCollationState(policy: CollationPolicy = DEFAULT_COLLATION_POLICY): CollationState {
@@ -112,6 +133,7 @@ export function initialCollationState(policy: CollationPolicy = DEFAULT_COLLATIO
     pausedUntil: null,
     manualHold: false,
     lastReconcileAt: null,
+    consecutiveErrors: 0,
   };
 }
 
@@ -134,7 +156,8 @@ export const COLLATION_LOG_LIMIT = 50;
  * the recovery step, never below the floor, and the next pull
  * is due one (new) window from now. Success and empty are the
  * same outcome class here by design — both prove the upstream
- * is answering and the account is caught up.
+ * is answering and the account is caught up. Either also
+ * resets the consecutive-error count to zero.
  */
 export function applyPullSuccess(
   state: CollationState,
@@ -146,32 +169,46 @@ export function applyPullSuccess(
   if (windowMs !== state.windowMs) {
     entries.push({ at: now, kind: 'window-down', fromMs: state.windowMs, toMs: windowMs });
   }
-  return { state: { ...state, windowMs, nextPullAt: now + windowMs }, entries };
+  // A good pull ends the failure run: the next failure starts
+  // again at the base error step.
+  return { state: { ...state, windowMs, consecutiveErrors: 0, nextPullAt: now + windowMs }, entries };
 }
 
 /**
  * Record a failed pull: the window steps UP by the error step
- * and the next pull is due one (new) window from now — unless
- * the step reaches the pause threshold, in which case the
- * account auto-pauses for the pause duration instead.
+ * for this failure's position in the consecutive-failure run —
+ * the n-th consecutive failure adds
+ * errorStepMs × errorGrowthRatio^(n−1), so at the defaults the
+ * steps are +30s, +60s, +120s, +240s, … — and the next pull is
+ * due one (new) window from now — unless the step reaches the
+ * pause threshold, in which case the account auto-pauses for
+ * the pause duration instead.
  */
 export function applyPullFailure(
   state: CollationState,
   now: number,
   policy: CollationPolicy,
 ): { state: CollationState; entries: CollationLogEntry[] } {
-  const windowMs = state.windowMs + policy.errorStepMs;
+  const consecutiveErrors = (state.consecutiveErrors ?? 0) + 1;
+  const stepMs = Math.round(policy.errorStepMs * Math.pow(policy.errorGrowthRatio, consecutiveErrors - 1));
+  const windowMs = state.windowMs + stepMs;
   const entries: CollationLogEntry[] = [
     { at: now, kind: 'window-up', fromMs: state.windowMs, toMs: windowMs },
   ];
   if (windowMs >= policy.pauseAtMs && state.pausedUntil === null) {
     entries.push({ at: now, kind: 'pause-start', fromMs: windowMs, toMs: windowMs });
     return {
-      state: { ...state, windowMs, nextPullAt: now + windowMs, pausedUntil: now + policy.pauseDurationMs },
+      state: {
+        ...state,
+        windowMs,
+        consecutiveErrors,
+        nextPullAt: now + windowMs,
+        pausedUntil: now + policy.pauseDurationMs,
+      },
       entries,
     };
   }
-  return { state: { ...state, windowMs, nextPullAt: now + windowMs }, entries };
+  return { state: { ...state, windowMs, consecutiveErrors, nextPullAt: now + windowMs }, entries };
 }
 
 export type CollationGateDecision =
@@ -209,11 +246,16 @@ export function collationGateDecision(
     // the floor — the pause WAS the penalty for the climb, and
     // keeping a ≥pause-threshold window would re-pause the
     // account in spirit for far longer than the designed pause.
+    // The consecutive-error count resets with it, for the same
+    // reason: keeping the count would hand the first post-pause
+    // failure a full-climb step and re-pause the account at
+    // once.
     const resumed: CollationState = {
       ...state,
       windowMs: policy.floorMs,
       nextPullAt: 0,
       pausedUntil: null,
+      consecutiveErrors: 0,
     };
     return {
       decision: { allowed: true, resumed: true },

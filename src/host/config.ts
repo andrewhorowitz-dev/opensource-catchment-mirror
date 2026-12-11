@@ -138,6 +138,8 @@ export interface CollectorEnv extends Record<string, unknown> {
    */
   CM_COLLATE_FLOOR_SECONDS?: string;
   CM_COLLATE_ERROR_STEP_SECONDS?: string;
+  /** Dimensionless (may be fractional); below 1 → the default. */
+  CM_COLLATE_ERROR_GROWTH_RATIO?: string;
   CM_COLLATE_RECOVERY_STEP_SECONDS?: string;
   CM_COLLATE_PAUSE_AT_SECONDS?: string;
   CM_COLLATE_PAUSE_DURATION_SECONDS?: string;
@@ -189,12 +191,27 @@ function secondsVar(raw: string | undefined, fallbackMs: number, minSeconds = 0)
   return parseBoundedInt(raw, fallbackMs / 1000, minSeconds) * 1000;
 }
 
+/**
+ * Parse a dimensionless ratio var (the collation error growth
+ * ratio). Same never-throws rule as every knob in this file:
+ * absent, unparseable, non-finite, or below 1 yields the
+ * designed default. Fractional values are honored — a ratio
+ * is not a count.
+ */
+function ratioVar(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const value = Number(raw.trim());
+  if (!Number.isFinite(value) || value < 1) return fallback;
+  return value;
+}
+
 /** The collation policy from the CM_COLLATE_* vars (§10.5). */
 function collationFromEnv(env: CollectorEnv): CollationPolicy {
   const d = DEFAULT_COLLATION_POLICY;
   return {
     floorMs: secondsVar(env.CM_COLLATE_FLOOR_SECONDS, d.floorMs),
     errorStepMs: secondsVar(env.CM_COLLATE_ERROR_STEP_SECONDS, d.errorStepMs),
+    errorGrowthRatio: ratioVar(env.CM_COLLATE_ERROR_GROWTH_RATIO, d.errorGrowthRatio),
     recoveryStepMs: secondsVar(env.CM_COLLATE_RECOVERY_STEP_SECONDS, d.recoveryStepMs),
     pauseAtMs: secondsVar(env.CM_COLLATE_PAUSE_AT_SECONDS, d.pauseAtMs, 1),
     pauseDurationMs: secondsVar(env.CM_COLLATE_PAUSE_DURATION_SECONDS, d.pauseDurationMs),
