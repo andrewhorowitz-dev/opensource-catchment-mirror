@@ -133,7 +133,6 @@ describe('DO sync gate — queue path (/sync)', () => {
     await storage.put('collation', {
       windowMs: 10_000,
       nextPullAt: Date.now() + 60_000,
-      pausedUntil: null,
       manualHold: true,
       lastReconcileAt: null,
     } satisfies CollationState);

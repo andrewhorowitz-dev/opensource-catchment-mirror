@@ -16,9 +16,9 @@
  *
  * And it persists the collation scheduler's per-account state
  * (spec §10.5, src/core/collation.ts): the adaptive pull window,
- * the auto-pause, and the operator's manual hold. The sync
- * success/failure recordings below are the scheduler's inputs, so
- * every trigger path paces the account identically.
+ * the notification markers, and the operator's manual hold. The
+ * sync success/failure recordings below are the scheduler's
+ * inputs, so every trigger path paces the account identically.
  */
 
 import type {
@@ -33,6 +33,7 @@ import type {
 import { computeFreshness, type FreshnessVerdict } from './freshness.js';
 import {
   applyManualHold,
+  applyNotification,
   applyPullFailure,
   applyPullSuccess,
   collationGateDecision,
@@ -209,8 +210,8 @@ export class AccountCoordinator {
    * The persisted collation state for this account (the pull
    * scheduler, src/core/collation.ts). An account with no stored
    * record — every account predating the scheduler — starts at
-   * the initial state: window at the floor, a pull due, no pause,
-   * no hold.
+   * the initial state: window at the floor, a pull due, no
+   * notification pending, no hold.
    */
   async getCollationState(): Promise<CollationState> {
     return (await this.storage.get<CollationState>(COLLATION_KEY)) ?? initialCollationState(this.collationPolicy);
@@ -234,11 +235,13 @@ export class AccountCoordinator {
    * The collation gate: may a pull start now? Consulted by the
    * Durable Object on every automatic path — since the circuit
    * breaker's removal (Dec 11, 2026) it is the only pacing gate
-   * beside the operator's ingestion switch. The decision may transition the state (an
-   * elapsed auto-pause resumes here); that transition is
+   * beside the operator's ingestion switch. The decision may
+   * transition the state (an admitted pull consumes the pending
+   * notification and stamps the pull time); that transition is
    * persisted before the decision is returned. A denied pull is
    * not a failure and records none — the notifications simply
-   * keep collecting until the window fires.
+   * keep collecting, or the silence keeps accumulating toward
+   * the probe.
    */
   async collationGate(): Promise<CollationGateDecision> {
     const state = await this.getCollationState();
@@ -250,9 +253,48 @@ export class AccountCoordinator {
   }
 
   /**
+   * Record a change notification's arrival for this account
+   * (src/core/collation.ts): the pending marker keeps the
+   * earliest unconsumed arrival, and the arrival re-anchors the
+   * probe interval's silence measurement. Called by the
+   * Object's /notify route (the push webhook stamps arrivals as
+   * they land) and by the /sync route for push-derived work.
+   */
+  async noteNotification(): Promise<void> {
+    const state = await this.getCollationState();
+    const { state: next } = applyNotification(state, this.now());
+    await this.storage.put(COLLATION_KEY, next);
+  }
+
+  /**
+   * Reset the collation state to fresh (operator restart): the
+   * initial state under the current policy — window at the
+   * floor, no consecutive errors, no notification pending, no
+   * pull or notification history — EXCEPT the operator's manual
+   * hold, which a reset never lifts: a held account stays held
+   * until the operator releases it. The freshness signals'
+   * consecutive-failure count resets with it (the restart is a
+   * fresh start for the failure run too); the last-success /
+   * last-failure timestamps and the last-error record stay —
+   * they are history, not state. The transition log is kept:
+   * it is the audit of how the window moved, not part of the
+   * state being reset. Only the operator routes call this.
+   */
+  async resetCollationState(): Promise<CollationState> {
+    const current = await this.getCollationState();
+    const fresh: CollationState = {
+      ...initialCollationState(this.collationPolicy),
+      manualHold: current.manualHold,
+    };
+    await this.storage.put(COLLATION_KEY, fresh);
+    const signals = await this.getSignals();
+    await this.storage.put(SIGNALS_KEY, { ...signals, consecutiveFailures: 0 });
+    return fresh;
+  }
+
+  /**
    * Set or release the operator's manual hold. While held, no
-   * pulls run and an elapsed auto-pause does not resume the
-   * account; only the operator routes call this.
+   * pulls run at all; only the operator routes call this.
    */
   async setManualHold(hold: boolean): Promise<CollationState> {
     const state = await this.getCollationState();
@@ -326,9 +368,9 @@ export class AccountCoordinator {
     // The same recording drives the collation scheduler (src/
     // core/collation.ts) — since the circuit breaker's removal
     // (Dec 11, 2026) it is the only failure-backoff mechanism:
-    // the window steps up geometrically per failed pull, and at
-    // the pause threshold the account auto-pauses. Same choke
-    // point, same per-account, path-independent recording.
+    // the window steps up geometrically per failed pull, capped
+    // at the max window — the capped window is the pause. Same
+    // choke point, same per-account, path-independent recording.
     const collation = applyPullFailure(await this.getCollationState(), this.now(), this.collationPolicy);
     await this.persistCollation(collation.state, collation.entries);
     return errorRecord ?? (await this.getLastSyncError());

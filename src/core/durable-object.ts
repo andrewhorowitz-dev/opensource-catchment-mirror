@@ -16,43 +16,48 @@
  *   GET  /health                  freshness verdict + signals + collation
  *   POST /sync {kind}             kind: sync | reconcile | renew-watch | purge
  *   POST /read {feed}             the §11 read contract for one feed
+ *   POST /notify                  record a change notification's arrival
  *   POST /revoke                  freeze the account (§9.4)
  *   POST /cursor-rebaseline       operator cursor re-baseline to now
  *   POST /collation-hold          operator manual hold on pulls
  *   POST /collation-release       operator release of the manual hold
+ *   POST /collation-reset         operator reset of the collation state
  *   POST /schedule-reconciliation arm the next collation timer fire
  *
  * Failure discipline (§10.4): every AUTOMATIC sync attempt —
  * queue-driven /sync, the collation alarm, and read fills — passes
  * the sync gate (the operator's ingestion switch, then the
- * collation window) before any engine work runs. The circuit
+ * collation gate) before any engine work runs. The circuit
  * breaker that also gated these paths was removed on Dec 11,
  * 2026 at the operator's direction: the collation window — its
- * geometric error step and its auto-pause — is now the only
+ * geometric error step and its max-window cap — is now the only
  * failure-backoff mechanism. Purge and stop-watch are never
  * gated — deletions and revocation always continue, exactly as
  * under the §9.4 freeze.
  *
  * Collation scheduler (Dec 11, 2026, §10.5): pulls are
- * timer-driven. The Object's alarm IS the collation timer: it
- * fires at the account's current collation window (+ jitter),
- * and each fire makes ONE pull covering everything since the
- * cursor — push hints and read demand collect in between and
- * never pull early, because the same gate denies a pull before
- * the window elapses. The full reconciliation (watch renewal +
- * sync + retention trim) runs when it falls due inside the
- * schedule (hourly); lighter fires run a plain sync. The window
- * adapts per pull outcome through the coordinator's success /
- * failure recordings; at the pause threshold the account
- * auto-pauses and later resumes itself, unless the operator's
- * manual hold is set. The arm is self-healing: any fetch
- * re-arms a missing or legacy-scheduled alarm, so the cadence
- * never depends on a notification, a queue delivery, or an
- * operator action to (re)start.
+ * notification-gated. The Object's alarm is the collation timer,
+ * but a timer fire only ASKS: a pull runs when a change
+ * notification is pending (notifications collect here as they
+ * arrive — the push webhook stamps them through /notify, and a
+ * drained push hint re-stamps its own arrival) or when the
+ * probe interval has elapsed in silence; otherwise the fire
+ * makes no external call at all. The window paces the pulls
+ * that do run and adapts per pull outcome through the
+ * coordinator's success / failure recordings; capped at the max
+ * window, the window IS the pause — there is no separate pause
+ * state — unless the operator's manual hold stops pulls
+ * outright. The hourly reconciliation runs inside the schedule:
+ * its watch-renewal and retention-trim legs are never gated
+ * (watches must not expire), only its sync leg obeys the gate.
+ * The arm is self-healing: any fetch re-arms a missing or
+ * legacy-scheduled alarm, so the cadence never depends on a
+ * notification, a queue delivery, or an operator action to
+ * (re)start.
  */
 
-import { AccountCoordinator, type KeyValueStorage } from './coordinator.js';
-import { collationJitterMs } from './collation.js';
+import { AccountCoordinator, RECONCILE_INTERVAL_MS, type KeyValueStorage } from './coordinator.js';
+import { collationJitterMs, probeDueAt } from './collation.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
 import { isReadContractError } from './errors.js';
@@ -237,21 +242,25 @@ export class AccountSyncDO implements DurableObject {
    * trigger path — queue-driven /sync, the collation alarm, read
    * fills — consults this gate before any engine work. Two checks
    * live here, in order: the operator's ingestion switch, and the
-   * collation window (§10.5) — so no path can hammer the upstream
-   * API around either of them: before the gate, the ingestion
-   * switch alone did NOT gate the queue path, and nothing gated
-   * retries at all (Dec 2–8, 2026: ~150 hours of unbounded
-   * retries per account); before collation, every push hint
-   * pulled immediately, however close together they arrived. The
-   * circuit breaker that also stood here was removed on Dec 11,
-   * 2026 (§10.4): the collation window's geometric error step and
-   * auto-pause are the failure discipline now.
+   * collation gate (§10.5: manual hold, then the window, then the
+   * notification gate — a pending notification or a due probe)
+   * — so no path can hammer the upstream API around either of
+   * them: before the gate, the ingestion switch alone did NOT
+   * gate the queue path, and nothing gated retries at all
+   * (Dec 2–8, 2026: ~150 hours of unbounded retries per
+   * account); before collation, every push hint pulled
+   * immediately, however close together they arrived; before
+   * notification gating, the timer pulled on every fire whether
+   * or not anything had changed. The circuit breaker that also
+   * stood here was removed on Dec 11, 2026 (§10.4): the
+   * collation window's geometric error step and max-window cap
+   * are the failure discipline now.
    */
   private async syncGate(): Promise<
     | { allowed: true }
     | {
         allowed: false;
-        reason: 'ingestion-disabled' | 'collating' | 'auto-pause' | 'manual-hold';
+        reason: 'ingestion-disabled' | 'collating' | 'manual-hold' | 'no-notification';
         retryAt: number | null;
       }
   > {
@@ -267,24 +276,33 @@ export class AccountSyncDO implements DurableObject {
   }
 
   /**
-   * The moment the collation timer should next fire: the end of
-   * the current collation window (the pause deadline while
-   * auto-paused; a slow re-check while manually held), plus one
-   * jitter sample so accounts never fire in lockstep.
+   * The moment the collation timer should next fire: the
+   * earliest moment anything could become due — the end of the
+   * current collation window (a pending notification becomes
+   * pullable there), the probe deadline (a pull becomes
+   * admissible there even in silence), or the hourly
+   * reconciliation's due time (its ungated legs run there) —
+   * plus one jitter sample so accounts never fire in lockstep.
+   * While manually held, nothing can become due: a slow
+   * re-check at the max window (the release route re-arms
+   * anyway). When every candidate is already past, something is
+   * due now and the fire is one window out, as the schedule has
+   * always armed an already-due account.
    */
   private async collationAlarmTime(): Promise<number> {
     const policy = configFromEnv(this.env).collation;
     const state = await this.coordinator.getCollationState();
     const now = Date.now();
-    let at: number;
     if (state.manualHold) {
-      at = now + policy.pauseDurationMs + collationJitterMs(policy);
-    } else if (state.pausedUntil !== null && state.pausedUntil > now) {
-      at = state.pausedUntil + collationJitterMs(policy);
-    } else {
-      at = (state.nextPullAt > now ? state.nextPullAt : now + state.windowMs) + collationJitterMs(policy);
+      return now + policy.maxWindowMs + collationJitterMs(policy);
     }
-    return at;
+    const candidates = [
+      state.nextPullAt,
+      probeDueAt(state, policy),
+      (state.lastReconcileAt ?? 0) + RECONCILE_INTERVAL_MS,
+    ].filter((t) => t > now);
+    const at = candidates.length > 0 ? Math.min(...candidates) : now + state.windowMs;
+    return at + collationJitterMs(policy);
   }
 
   /** Arm the Object's alarm as the collation timer. */
@@ -353,9 +371,11 @@ export class AccountSyncDO implements DurableObject {
         '/cursor-rebaseline',
         '/collation-hold',
         '/collation-release',
+        '/collation-reset',
       ].includes(url.pathname)
         ? { 'trigger.kind': 'operator' }
         : {}),
+      ...(url.pathname === '/notify' ? { 'trigger.kind': 'push' } : {}),
     });
     // First contact re-arms a dormant collation timer (see
     // ensureCollationAlarm): the heal rides every route, health
@@ -383,10 +403,11 @@ export class AccountSyncDO implements DurableObject {
           const tombstones = await this.coordinator.getTombstones();
           const recentTombstones = tombstones.slice(-5);
           // The collation scheduler state (§10.5), always present:
-          // the current window, the pause/hold state, and the most
-          // recent window transitions — a window that keeps
-          // climbing must be visible here, not inferable only from
-          // failure counts. Codes, counts, and timestamps only.
+          // the current window, the hold state, the notification
+          // markers, and the most recent window transitions — a
+          // window that keeps climbing must be visible here, not
+          // inferable only from failure counts. Codes, counts, and
+          // timestamps only.
           const collationState = await this.coordinator.getCollationState();
           const collationLog = await this.coordinator.getCollationLog();
           // The last-sync-error record (§10.6): the most recent
@@ -406,8 +427,10 @@ export class AccountSyncDO implements DurableObject {
             collation: {
               windowMs: collationState.windowMs,
               nextPullAt: collationState.nextPullAt,
-              pausedUntil: collationState.pausedUntil,
               manualHold: collationState.manualHold,
+              pendingNotificationAt: collationState.pendingNotificationAt ?? null,
+              lastNotificationAt: collationState.lastNotificationAt ?? null,
+              lastPullAt: collationState.lastPullAt ?? null,
               log: collationLog.slice(-10),
             },
             ...(recentTombstones.length > 0 ? { recentTombstones } : {}),
@@ -432,10 +455,35 @@ export class AccountSyncDO implements DurableObject {
           const result = await engine.rebaselineCursorToNow();
           return Response.json({ kind: 'cursor-rebaseline', historyId: result.historyId });
         }
+        case '/notify': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // A change notification arrived for this account (the
+          // Worker calls this from the OIDC-verified push webhook,
+          // after registry resolution): stamp the arrival so the
+          // notification gate can see it. Recording is all this
+          // route does — a notification never pulls by itself; it
+          // makes the account pullable at the window, through the
+          // same gate as every other path. The arm is re-checked
+          // by the fetch-level heal, so a pending notification is
+          // picked up at the window's end even if the queue (the
+          // other carrier) is paused.
+          await this.coordinator.noteNotification();
+          return Response.json({ kind: 'notification' });
+        }
         case '/sync': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           const body = (await request.json().catch(() => ({}))) as { kind?: string };
           setSpanAttributes({ 'trigger.kind': 'sync', 'sync.kind': body.kind ?? 'sync' });
+          // A 'sync' work item exists only because a push arrived
+          // (src/host/push.ts is its sole producer): the drained
+          // hint re-stamps its own notification arrival before the
+          // gate, so the queue path carries the same signal the
+          // /notify stamp recorded when the push landed — a notify
+          // lost in transit can never strand the hint at a gate
+          // that denies the very notification it embodies.
+          if (body.kind === undefined || body.kind === 'sync') {
+            await this.coordinator.noteNotification();
+          }
           // Automatic work passes the sync gate first (queue path —
           // the path the ingestion switch alone never gated).
           // A skip is a SUCCESS outcome, answered 200: the queue
@@ -523,8 +571,8 @@ export class AccountSyncDO implements DurableObject {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           // Operator action only — the Worker route that reaches
           // this is operator-key gated, like /revoke (Security S2).
-          // The manual hold stops all pulls and overrides the
-          // auto-pause's self-resume until the operator releases it.
+          // The manual hold stops all pulls outright until the
+          // operator releases it.
           const collation = await this.coordinator.setManualHold(true);
           await this.rearmQuietly();
           return Response.json({ kind: 'collation-hold', collation });
@@ -533,12 +581,24 @@ export class AccountSyncDO implements DurableObject {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           // Operator action only — same gating as /collation-hold.
           // Releasing the hold re-arms the timer from the current
-          // state: an auto-pause still in force keeps the account
-          // paused until its deadline; otherwise the next pull is
-          // due at the end of the current window.
+          // state: the next pull is due at the end of the current
+          // window, gated as always by notification or probe.
           const collation = await this.coordinator.setManualHold(false);
           await this.rearmQuietly();
           return Response.json({ kind: 'collation-release', collation });
+        }
+        case '/collation-reset': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action only — the Worker route that reaches
+          // this is operator-key gated, like /revoke (Security S2).
+          // The restart primitive: the collation state goes back
+          // to fresh (window at the floor, failure run cleared)
+          // and the timer re-arms, so the account rejoins the
+          // cadence from a clean state. A manual hold is NOT
+          // lifted by a reset — only the release route lifts one.
+          const collation = await this.coordinator.resetCollationState();
+          await this.rearmQuietly();
+          return Response.json({ kind: 'collation-reset', collation });
         }
         case '/schedule-reconciliation': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
@@ -604,22 +664,25 @@ export class AccountSyncDO implements DurableObject {
         revoked = true;
         return;
       }
+      const { engine } = this.wiring();
+      // The hourly reconciliation's non-sync legs run when due,
+      // gate or no gate (§10.5): the watch renewal keeps the
+      // Gmail watch from expiring and the retention trim touches
+      // only the cache — neither is a pull, so neither waits for
+      // a notification. Only the sync leg obeys the gate below.
+      if (await this.coordinator.reconcileDue()) {
+        await engine.ensureWatch();
+        await engine.trimRetention();
+        await this.coordinator.markReconciled();
+      }
       // The collation gate (§10.5): before the window elapses the
-      // notifications keep collecting; while auto-paused or
-      // manually held, no pull runs. An elapsed auto-pause
-      // resumes inside the gate (window back to the floor).
+      // notifications keep collecting; while manually held, no
+      // pull runs; and with no notification pending and the probe
+      // not due, the fire does nothing external at all — there
+      // is no reason to make the call.
       const collation = await this.coordinator.collationGate();
       if (!collation.allowed) return;
-      const { engine } = this.wiring();
-      // The full reconciliation (watch renewal + sync + retention
-      // trim) runs when due — hourly, as before; lighter fires
-      // run the plain sync the collation window paces.
-      if (await this.coordinator.reconcileDue()) {
-        await engine.reconcile();
-        await this.coordinator.markReconciled();
-      } else {
-        await engine.syncMail();
-      }
+      await engine.syncMail();
     } catch (err) {
       // Token death on the alarm path is a revocation trigger, not
       // an ordinary failure (Compliance C-F4): freeze locally at

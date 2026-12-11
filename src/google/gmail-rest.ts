@@ -96,7 +96,7 @@ const HISTORY_TYPES = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRem
 export const DEFAULT_PULL_BATCH_SIZE = 50;
 /** Default total records per pull — the ceiling, never a target (CM_PULL_MAX_RECORDS overrides it). */
 export const DEFAULT_PULL_MAX_RECORDS = 150;
-/** Default pause between sub-batches of one pull, in ms (CM_PULL_SUBBATCH_PAUSE_MS overrides it). */
+/** Default pause between sub-batches of one pull, in ms (CM_PULL_SUBBATCH_PAUSE_SECONDS overrides it, in seconds). */
 export const DEFAULT_PULL_SUBBATCH_PAUSE_MS = 1000;
 
 interface HistoryEntryJson {

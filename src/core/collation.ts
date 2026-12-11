@@ -1,29 +1,53 @@
 /**
  * The collation scheduler — a reusable, framework-independent
- * state machine for timer-driven pulls (Dec 11, 2026).
+ * state machine for notification-gated pulls (Dec 11, 2026).
  *
- * Pulls are timer-driven per account: change notifications
- * (Pub/Sub pushes, read demand) COLLECT, and the account's timer
- * fires at the current collation window and makes ONE pull
- * covering everything since the cursor. The window is the
- * account's adaptive cadence:
+ * Pulls are NOT timer-driven anymore; the timer only ever ASKS.
+ * A pull — any Gmail history/list/get call — happens per account
+ * only when one of two things is true:
  *
- *   - It starts at a floor (10s): notifications always collate
- *     for at least that long before a pull.
+ *   1. NOTIFICATION. At least one Pub/Sub change notification for
+ *      the account arrived since the last pull. Notifications
+ *      collate down to one — the earliest unconsumed arrival is
+ *      the pending marker — because one pull covers everything
+ *      since the cursor, however many notifications announced it.
+ *   2. PROBE. The silence since the last activity (the later of
+ *      the last pull and the last notification) reaches the
+ *      probe interval: if Pub/Sub has gone quiet — dead watch,
+ *      dropped pushes — the account still checks in once per
+ *      probe interval instead of never. "If it's been over an
+ *      hour with no notifications, check regardless."
+ *
+ * No notification and no probe due means the timer fire does
+ * nothing external at all: there is no reason to make the call.
+ * (The hourly reconciliation's non-sync legs — watch renewal and
+ * the retention trim — are exempt by design: watches must not
+ * expire, and the trim touches only the cache. Only the
+ * reconciliation's Gmail sync leg obeys this gate.)
+ *
+ * The collation window paces the pulls that DO happen, and it IS
+ * the pause — there is no separate pause state:
+ *
+ *   - It starts at a floor (10s): a pull never runs more often
+ *     than the window allows, so notifications always collate
+ *     for at least that long.
  *   - Each FAILED pull adds a penalty step that grows
- *     geometrically over consecutive failures (+30s, +60s,
- *     +120s, … at the defaults): errors space attempts out
+ *     geometrically over consecutive failures (+30s, +45s,
+ *     +67.5s, … at the defaults): errors space attempts out
  *     instead of hammering the upstream API, faster the longer
  *     the failure run lasts. A good pull resets the run.
  *   - Each successful OR empty pull subtracts the recovery step
  *     (−10s), never below the floor: the step-down is slow, there
  *     is no snap-back to the floor on a single success.
- *   - When the window reaches the pause threshold (7200s —
- *     double the one-hour cursor cap), the account PAUSES: no
- *     pulls at all. The pause lifts itself after the pause
- *     duration (3600s) and the window returns to the floor —
- *     UNLESS an operator has set a manual hold, which overrides
- *     auto-resume until the operator releases it.
+ *   - The window is CAPPED at the max window (7200s). The
+ *     penalty itself has no separate cap — it is bounded only
+ *     because the window it feeds cannot pass the max. A window
+ *     sitting at the max simply means the next callback does
+ *     not happen for that long; that IS the pause, so there is
+ *     no pause state, no pause duration, and no resume
+ *     transition to model.
+ *   - An operator's manual hold stops all pulls outright until
+ *     the operator releases it.
  *   - Each timer fire adds a random jitter (0..jitterMax) so
  *     accounts never align on the upstream API.
  *
@@ -40,7 +64,7 @@
  * passes through. Since the circuit breaker's removal (Dec 11,
  * 2026, §10.4) the collation window is the ONLY failure-backoff
  * mechanism: its geometric error step spaces failed attempts,
- * its auto-pause is the self-pause, and it paces ALL pulls,
+ * its cap is the longest pause, and it paces ALL pulls,
  * successful ones included. The one-hour cursor cap (§3.1) is a
  * separate, independent bound: no pull ever reaches back more
  * than the cap, whatever the window size.
@@ -60,29 +84,41 @@ export interface CollationPolicy {
   errorGrowthRatio: number;
   /** Subtracted from the window per successful or empty pull. */
   recoveryStepMs: number;
-  /** Window at/above which the account auto-pauses. */
-  pauseAtMs: number;
-  /** How long an auto-pause lasts before the account resumes itself. */
-  pauseDurationMs: number;
+  /**
+   * The longest window the account can ever reach: failed pulls
+   * step the window up toward it and never past it. The capped
+   * window IS the pause — no separate pause state exists.
+   */
+  maxWindowMs: number;
+  /**
+   * The probe interval: at or over this much silence since the
+   * last activity (the later of the last pull and the last
+   * notification), a pull runs regardless of notifications.
+   */
+  probeAfterMs: number;
   /** Each timer fire adds a uniform random delay in [0, jitterMaxMs). */
   jitterMaxMs: number;
 }
 
 /**
  * The designed defaults (Dec 11, 2026): a 10-second floor, an
- * error step that doubles per consecutive error (+30s, +60s,
- * +120s, …), −10s per good pull, pause at 2 hours, resume after
- * 1 hour, up to 5 seconds of jitter. A deployment may override
- * any of them with the CM_COLLATE_* Worker vars (src/host/
- * config.ts); an absent or unparseable var falls back to these.
+ * error step that grows by 1.5 per consecutive error (+30s,
+ * +45s, +67.5s, …), −10s per good pull, a 2-hour max window
+ * (the longest pause), a 1-hour probe interval, up to 5 seconds
+ * of jitter. At the configuration surface each value's unit
+ * follows its scale: seconds for the sub-minute knobs, hours
+ * for the max window and the probe interval.
+ * A deployment may override any of them with the CM_COLLATE_*
+ * Worker vars (src/host/config.ts); an absent or unparseable
+ * var falls back to these.
  */
 export const DEFAULT_COLLATION_POLICY: CollationPolicy = {
   floorMs: 10_000,
   errorStepMs: 30_000,
-  errorGrowthRatio: 2,
+  errorGrowthRatio: 1.5,
   recoveryStepMs: 10_000,
-  pauseAtMs: 7_200_000,
-  pauseDurationMs: 3_600_000,
+  maxWindowMs: 7_200_000,
+  probeAfterMs: 3_600_000,
   jitterMaxMs: 5_000,
 };
 
@@ -91,58 +127,76 @@ export interface CollationState {
   windowMs: number;
   /**
    * Epoch ms before which the next pull may not start — the end
-   * of the current collation window. 0 means a pull is due.
+   * of the current collation window. 0 means the window has
+   * elapsed (a pull is due as far as the window is concerned).
    */
   nextPullAt: number;
   /**
-   * Epoch ms at which an auto-pause lifts, or null when the
-   * account is not auto-paused. Set when the window reaches the
-   * pause threshold; the account resumes itself at this time
-   * unless a manual hold is set.
-   */
-  pausedUntil: number | null;
-  /**
-   * The operator's manual hold: while set, no pulls run and an
-   * elapsed auto-pause does NOT resume the account. Set and
-   * released only through the operator routes.
+   * The operator's manual hold: while set, no pulls run at all.
+   * Set and released only through the operator routes.
    */
   manualHold: boolean;
   /**
    * Epoch ms of the last full reconciliation (watch renewal +
    * sync + retention trim), or null when none has run yet. The
-   * collation timer subsumes the hourly reconciliation cadence:
-   * a fire runs the full reconciliation when it is due and a
-   * plain sync otherwise (§10.3/§10.5).
+   * hourly reconciliation cadence rides the same timer: a fire
+   * runs the reconciliation's non-sync legs when they fall due
+   * (§10.3/§10.5).
    */
   lastReconcileAt: number | null;
   /**
    * Consecutive failed pulls since the last successful or
-   * empty pull (or since a pause-resume reset the climb). It
-   * drives the geometric error step: the n-th consecutive
-   * failure adds errorStepMs × errorGrowthRatio^(n−1).
+   * empty pull. It drives the geometric error step: the n-th
+   * consecutive failure adds errorStepMs × errorGrowthRatio^(n−1).
    * Optional because states persisted before the growth change
    * carry no count; transitions treat an absent count as 0.
    */
   consecutiveErrors?: number;
+  /**
+   * Epoch ms of the EARLIEST notification that arrived since
+   * the last pull, or null when no notification is pending.
+   * Notifications collate down to this one marker: later
+   * arrivals while one is pending do not move it, and an
+   * admitted pull clears it (the pull covers everything the
+   * notifications announced). Optional because states persisted
+   * before notification gating carry no marker; readers treat
+   * an absent marker as null.
+   */
+  pendingNotificationAt?: number | null;
+  /**
+   * Epoch ms of the most recent notification arrival, or null
+   * when none has ever been recorded. Together with lastPullAt
+   * it anchors the probe interval's silence measurement.
+   * Optional for the same pre-gating reason as above.
+   */
+  lastNotificationAt?: number | null;
+  /**
+   * Epoch ms of the most recent admitted pull (attempted,
+   * whatever its outcome), or null when no pull has run yet.
+   * Optional for the same pre-gating reason as above.
+   */
+  lastPullAt?: number | null;
 }
 
 export function initialCollationState(policy: CollationPolicy = DEFAULT_COLLATION_POLICY): CollationState {
   return {
     windowMs: policy.floorMs,
     nextPullAt: 0,
-    pausedUntil: null,
     manualHold: false,
     lastReconcileAt: null,
     consecutiveErrors: 0,
+    pendingNotificationAt: null,
+    lastNotificationAt: null,
+    lastPullAt: null,
   };
 }
 
-/** One recorded window/pause/hold transition. Codes and counts only. */
+/** One recorded window/hold transition. Codes and counts only. */
 export interface CollationLogEntry {
   /** Epoch ms of the transition. */
   at: number;
-  kind: 'window-up' | 'window-down' | 'pause-start' | 'pause-resume' | 'hold-on' | 'hold-off';
-  /** Window before the transition (for pause/hold entries: the window at the time). */
+  kind: 'window-up' | 'window-down' | 'hold-on' | 'hold-off';
+  /** Window before the transition (for hold entries: the window at the time). */
   fromMs: number;
   /** Window after the transition. */
   toMs: number;
@@ -150,6 +204,48 @@ export interface CollationLogEntry {
 
 /** Cap on the retained transition log (most recent wins). */
 export const COLLATION_LOG_LIMIT = 50;
+
+/**
+ * Record a notification arrival: the most-recent-arrival stamp
+ * always moves; the pending marker keeps the EARLIEST
+ * unconsumed arrival (notifications collate down to one). No
+ * log entry: an arrival is not a window transition, and arrivals
+ * can be frequent.
+ */
+export function applyNotification(
+  state: CollationState,
+  now: number,
+): { state: CollationState; entries: CollationLogEntry[] } {
+  return {
+    state: {
+      ...state,
+      lastNotificationAt: now,
+      pendingNotificationAt: state.pendingNotificationAt ?? now,
+    },
+    entries: [],
+  };
+}
+
+/**
+ * The anchor of the probe interval's silence measurement: the
+ * later of the last pull and the last notification. Absent
+ * activity (a fresh or pre-gating state) anchors at the epoch,
+ * which makes the probe due — a new account checks in rather
+ * than waiting for a first notification that may never come.
+ */
+export function lastActivityAt(state: CollationState): number {
+  return Math.max(state.lastPullAt ?? 0, state.lastNotificationAt ?? 0);
+}
+
+/** Epoch ms at which the probe next comes due for this state. */
+export function probeDueAt(state: CollationState, policy: CollationPolicy): number {
+  return lastActivityAt(state) + policy.probeAfterMs;
+}
+
+/** True when the silence since the last activity reaches the probe interval. */
+export function probeDue(state: CollationState, now: number, policy: CollationPolicy): boolean {
+  return now - lastActivityAt(state) >= policy.probeAfterMs;
+}
 
 /**
  * Record a successful or empty pull: the window steps DOWN by
@@ -179,10 +275,12 @@ export function applyPullSuccess(
  * for this failure's position in the consecutive-failure run —
  * the n-th consecutive failure adds
  * errorStepMs × errorGrowthRatio^(n−1), so at the defaults the
- * steps are +30s, +60s, +120s, +240s, … — and the next pull is
- * due one (new) window from now — unless the step reaches the
- * pause threshold, in which case the account auto-pauses for
- * the pause duration instead.
+ * steps are +30s, +45s, +67.5s, +101.25s, … — and the next pull
+ * is due one (new) window from now. The step is bounded only by
+ * the max window: the window stops at the cap and never passes
+ * it, and a failure at the cap leaves the window where it is
+ * (the capped window is the pause; there is nothing further to
+ * escalate to).
  */
 export function applyPullFailure(
   state: CollationState,
@@ -191,36 +289,32 @@ export function applyPullFailure(
 ): { state: CollationState; entries: CollationLogEntry[] } {
   const consecutiveErrors = (state.consecutiveErrors ?? 0) + 1;
   const stepMs = Math.round(policy.errorStepMs * Math.pow(policy.errorGrowthRatio, consecutiveErrors - 1));
-  const windowMs = state.windowMs + stepMs;
-  const entries: CollationLogEntry[] = [
-    { at: now, kind: 'window-up', fromMs: state.windowMs, toMs: windowMs },
-  ];
-  if (windowMs >= policy.pauseAtMs && state.pausedUntil === null) {
-    entries.push({ at: now, kind: 'pause-start', fromMs: windowMs, toMs: windowMs });
-    return {
-      state: {
-        ...state,
-        windowMs,
-        consecutiveErrors,
-        nextPullAt: now + windowMs,
-        pausedUntil: now + policy.pauseDurationMs,
-      },
-      entries,
-    };
+  const windowMs = Math.min(state.windowMs + stepMs, policy.maxWindowMs);
+  const entries: CollationLogEntry[] = [];
+  if (windowMs !== state.windowMs) {
+    entries.push({ at: now, kind: 'window-up', fromMs: state.windowMs, toMs: windowMs });
   }
   return { state: { ...state, windowMs, consecutiveErrors, nextPullAt: now + windowMs }, entries };
 }
 
 export type CollationGateDecision =
-  | { allowed: true; resumed: boolean }
-  | { allowed: false; reason: 'collating' | 'auto-pause' | 'manual-hold'; retryAt: number | null };
+  | { allowed: true }
+  | { allowed: false; reason: 'collating' | 'manual-hold' | 'no-notification'; retryAt: number | null };
 
 /**
- * May a pull start now? The decision may itself transition the
- * state: an auto-pause whose duration has elapsed (and which no
- * manual hold overrides) RESUMES here — the window returns to
- * the floor and the pull is due immediately. The caller must
- * persist the returned state whenever `entries` is non-empty.
+ * May a pull start now? Checks, in order: the operator's manual
+ * hold; the collation window; then the notification gate — a
+ * pull needs a pending notification or a due probe, and
+ * anything else is not a reason to make an external call.
+ *
+ * An ADMITTED pull transitions the state: it consumes the
+ * pending notification (the pull covers everything it
+ * announced) and stamps the pull time, which re-anchors the
+ * probe interval. The caller must persist the returned state
+ * whenever it differs. A denied pull transitions nothing and
+ * records no failure — the notifications simply keep
+ * collecting, or the silence keeps accumulating toward the
+ * probe.
  */
 export function collationGateDecision(
   state: CollationState,
@@ -234,35 +328,6 @@ export function collationGateDecision(
       entries: [],
     };
   }
-  if (state.pausedUntil !== null) {
-    if (now < state.pausedUntil) {
-      return {
-        decision: { allowed: false, reason: 'auto-pause', retryAt: state.pausedUntil },
-        state,
-        entries: [],
-      };
-    }
-    // The pause has been served: resume. The window returns to
-    // the floor — the pause WAS the penalty for the climb, and
-    // keeping a ≥pause-threshold window would re-pause the
-    // account in spirit for far longer than the designed pause.
-    // The consecutive-error count resets with it, for the same
-    // reason: keeping the count would hand the first post-pause
-    // failure a full-climb step and re-pause the account at
-    // once.
-    const resumed: CollationState = {
-      ...state,
-      windowMs: policy.floorMs,
-      nextPullAt: 0,
-      pausedUntil: null,
-      consecutiveErrors: 0,
-    };
-    return {
-      decision: { allowed: true, resumed: true },
-      state: resumed,
-      entries: [{ at: now, kind: 'pause-resume', fromMs: state.windowMs, toMs: policy.floorMs }],
-    };
-  }
   if (now < state.nextPullAt) {
     return {
       decision: { allowed: false, reason: 'collating', retryAt: state.nextPullAt },
@@ -270,7 +335,18 @@ export function collationGateDecision(
       entries: [],
     };
   }
-  return { decision: { allowed: true, resumed: false }, state, entries: [] };
+  if ((state.pendingNotificationAt ?? null) === null && !probeDue(state, now, policy)) {
+    return {
+      decision: { allowed: false, reason: 'no-notification', retryAt: probeDueAt(state, policy) },
+      state,
+      entries: [],
+    };
+  }
+  return {
+    decision: { allowed: true },
+    state: { ...state, pendingNotificationAt: null, lastPullAt: now },
+    entries: [],
+  };
 }
 
 /** Set or release the operator's manual hold. */

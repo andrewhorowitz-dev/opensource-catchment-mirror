@@ -74,15 +74,17 @@ export interface CollectorConfig {
   /**
    * The collation scheduler policy (spec §10.5): how long change
    * notifications collect before a pull, how the window adapts to
-   * failures and successes, when the account auto-pauses, and the
-   * per-fire jitter. From the CM_COLLATE_* vars; each var falls
-   * back to the designed default when absent or unparseable.
+   * failures and successes, the max window that caps it (the
+   * capped window is the pause), the probe interval that bounds
+   * notification silence, and the per-fire jitter. From the
+   * CM_COLLATE_* vars; each var falls back to the designed
+   * default when absent or unparseable.
    */
   collation: CollationPolicy;
   /**
    * The one-hour pull cap (spec §3.1) in milliseconds: no pull
    * ever reaches back further than this. From
-   * CM_CURSOR_MAX_AGE_SECONDS.
+   * CM_CURSOR_MAX_AGE_HOURS.
    */
   cursorMaxAgeMs: number;
   /**
@@ -143,27 +145,31 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_INGESTION_ENABLED?: string;
   /**
    * Collation scheduler knobs (spec §10.5) — plain vars, never
-   * secrets. Integer seconds. Each falls back to its designed
-   * default when absent or unparseable; parsing never throws.
+   * secrets. Each knob's unit follows its scale: seconds for the
+   * sub-minute values, hours for the hour-scale ones. Each falls
+   * back to its designed default when absent or unparseable;
+   * parsing never throws.
    */
   CM_COLLATE_FLOOR_SECONDS?: string;
   CM_COLLATE_ERROR_STEP_SECONDS?: string;
   /** Dimensionless (may be fractional); below 1 → the default. */
   CM_COLLATE_ERROR_GROWTH_RATIO?: string;
   CM_COLLATE_RECOVERY_STEP_SECONDS?: string;
-  CM_COLLATE_PAUSE_AT_SECONDS?: string;
-  CM_COLLATE_PAUSE_DURATION_SECONDS?: string;
+  CM_COLLATE_MAX_WINDOW_HOURS?: string;
+  CM_COLLATE_PROBE_AFTER_HOURS?: string;
   CM_COLLATE_JITTER_MAX_SECONDS?: string;
-  /** The one-hour pull cap (spec §3.1), in seconds. */
-  CM_CURSOR_MAX_AGE_SECONDS?: string;
+  /** The one-hour pull cap (spec §3.1), in hours. */
+  CM_CURSOR_MAX_AGE_HOURS?: string;
   /**
    * Pull-shape knobs (Dec 11, 2026) — plain vars, never secrets.
-   * Counts and milliseconds (NOT seconds). Same fallback rule:
-   * absent or unparseable → the designed default, never a throw.
+   * Counts for the batch knobs; the sub-batch pause is in
+   * seconds (each value's unit follows its scale). Same
+   * fallback rule: absent or unparseable → the designed
+   * default, never a throw.
    */
   CM_PULL_BATCH_SIZE?: string;
   CM_PULL_MAX_RECORDS?: string;
-  CM_PULL_SUBBATCH_PAUSE_MS?: string;
+  CM_PULL_SUBBATCH_PAUSE_SECONDS?: string;
   /**
    * Mail retention in whole DAYS (spec §13.2) — a plain var, never
    * a secret. Falls back to the ruled 30-day default when absent
@@ -208,6 +214,17 @@ function secondsVar(raw: string | undefined, fallbackMs: number, minSeconds = 0)
 }
 
 /**
+ * Parse an hours-valued var into milliseconds, with fallback.
+ * Each knob's unit follows its scale (Dec 11, 2026): sub-minute
+ * values are configured in seconds, hour-scale values in
+ * hours — so the number an operator reads is the number they
+ * mean, with no mental conversion at the upload surface.
+ */
+function hoursVar(raw: string | undefined, fallbackMs: number, minHours = 0): number {
+  return parseBoundedInt(raw, fallbackMs / 3_600_000, minHours) * 3_600_000;
+}
+
+/**
  * Parse a dimensionless ratio var (the collation error growth
  * ratio). Same never-throws rule as every knob in this file:
  * absent, unparseable, non-finite, or below 1 yields the
@@ -229,8 +246,8 @@ function collationFromEnv(env: CollectorEnv): CollationPolicy {
     errorStepMs: secondsVar(env.CM_COLLATE_ERROR_STEP_SECONDS, d.errorStepMs),
     errorGrowthRatio: ratioVar(env.CM_COLLATE_ERROR_GROWTH_RATIO, d.errorGrowthRatio),
     recoveryStepMs: secondsVar(env.CM_COLLATE_RECOVERY_STEP_SECONDS, d.recoveryStepMs),
-    pauseAtMs: secondsVar(env.CM_COLLATE_PAUSE_AT_SECONDS, d.pauseAtMs, 1),
-    pauseDurationMs: secondsVar(env.CM_COLLATE_PAUSE_DURATION_SECONDS, d.pauseDurationMs),
+    maxWindowMs: hoursVar(env.CM_COLLATE_MAX_WINDOW_HOURS, d.maxWindowMs, 1),
+    probeAfterMs: hoursVar(env.CM_COLLATE_PROBE_AFTER_HOURS, d.probeAfterMs, 1),
     jitterMaxMs: secondsVar(env.CM_COLLATE_JITTER_MAX_SECONDS, d.jitterMaxMs),
   };
 }
@@ -256,10 +273,10 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     },
     ingestionEnabled: env.CM_INGESTION_ENABLED !== 'false',
     collation: collationFromEnv(env),
-    cursorMaxAgeMs: secondsVar(env.CM_CURSOR_MAX_AGE_SECONDS, MAX_PULL_WINDOW_MS, 1),
+    cursorMaxAgeMs: hoursVar(env.CM_CURSOR_MAX_AGE_HOURS, MAX_PULL_WINDOW_MS, 1),
     pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),
     pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),
-    pullSubBatchPauseMs: parseBoundedInt(env.CM_PULL_SUBBATCH_PAUSE_MS, DEFAULT_PULL_SUBBATCH_PAUSE_MS, 0),
+    pullSubBatchPauseMs: secondsVar(env.CM_PULL_SUBBATCH_PAUSE_SECONDS, DEFAULT_PULL_SUBBATCH_PAUSE_MS),
     mailRetentionMs:
       parseBoundedInt(env.CM_MAIL_RETENTION_DAYS, MAIL_RETENTION_DEFAULT_MS / DAY_MS, 1) * DAY_MS,
   };
