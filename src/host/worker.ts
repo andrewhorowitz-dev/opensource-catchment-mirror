@@ -13,6 +13,8 @@
  *   POST /revoke            revoke an account (operator-key auth)
  *   POST /breaker/reset     reset an account's circuit breaker (operator-key auth)
  *   POST /cursors/rebaseline  re-baseline an account's sync cursor to now (operator-key auth)
+ *   POST /collation/hold    set an account's manual pull hold (operator-key auth)
+ *   POST /collation/release release an account's manual pull hold (operator-key auth)
  *
  * Plus the queue consumer (work drain, §12) and the daily scheduled
  * watch-renewal sweep (§3.1). Sync execution itself lives in the
@@ -47,7 +49,7 @@ import {
 } from './config.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
-import { buildHealth, type AccountBreakerHealth } from './health.js';
+import { buildHealth, type AccountBreakerHealth, type AccountCollationHealth } from './health.js';
 import { handlePubSubPush } from './push.js';
 import { handleRead } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
@@ -259,6 +261,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 lastFailedSyncAt: number | null;
                 consecutiveFailures: number;
                 breaker?: AccountBreakerHealth;
+                collation?: AccountCollationHealth;
                 recentTombstones?: { id: string; at: number }[];
                 debug?: string;
               };
@@ -354,6 +357,73 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           // inside the account's single-writer Object — this route
           // adds none of its own.
           return Response.json({ kind: 'cursor-rebaseline', accountId: body.accountId, historyId: payload.historyId });
+        }
+        case '/collation/hold': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action: the OPERATOR key only, under exactly
+          // the /revoke discipline (Security S2) — holding an
+          // account stops its pulls and overrides the collation
+          // auto-pause's self-resume, so a read-only reader key
+          // must never authorize it. Fail closed when the operator
+          // slot is not deposited.
+          if (!w.secrets.operatorKey) {
+            return Response.json({ kind: 'error', code: 'OPERATOR_KEY_NOT_SET' }, { status: 503 });
+          }
+          const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer /, '');
+          const presentedHash = await sha256Hex(presented);
+          const expectedHash = await sha256Hex(w.secrets.operatorKey);
+          if (
+            !presented ||
+            !timingSafeEqual(new TextEncoder().encode(presentedHash), new TextEncoder().encode(expectedHash))
+          ) {
+            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          }
+          const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
+          if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const res = await stub.fetch('https://do/collation-hold', { method: 'POST' });
+          if (!res.ok) return Response.json({ kind: 'error', code: 'HOLD_FAILED' }, { status: 502 });
+          const payload = (await res.json()) as { collation?: unknown };
+          await w.stores.writer.auditLog.append({
+            type: 'collation-hold',
+            tenantId: w.cfg.tenantId,
+            accountId: body.accountId,
+            at: Date.now(),
+            detail: { via: 'operator' },
+          });
+          return Response.json({ kind: 'collation-hold', accountId: body.accountId, collation: payload.collation });
+        }
+        case '/collation/release': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action: the OPERATOR key only, under exactly
+          // the /collation/hold discipline (Security S2). Fail
+          // closed when the operator slot is not deposited.
+          if (!w.secrets.operatorKey) {
+            return Response.json({ kind: 'error', code: 'OPERATOR_KEY_NOT_SET' }, { status: 503 });
+          }
+          const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer /, '');
+          const presentedHash = await sha256Hex(presented);
+          const expectedHash = await sha256Hex(w.secrets.operatorKey);
+          if (
+            !presented ||
+            !timingSafeEqual(new TextEncoder().encode(presentedHash), new TextEncoder().encode(expectedHash))
+          ) {
+            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          }
+          const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
+          if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const res = await stub.fetch('https://do/collation-release', { method: 'POST' });
+          if (!res.ok) return Response.json({ kind: 'error', code: 'RELEASE_FAILED' }, { status: 502 });
+          const payload = (await res.json()) as { collation?: unknown };
+          await w.stores.writer.auditLog.append({
+            type: 'collation-release',
+            tenantId: w.cfg.tenantId,
+            accountId: body.accountId,
+            at: Date.now(),
+            detail: { via: 'operator' },
+          });
+          return Response.json({ kind: 'collation-release', accountId: body.accountId, collation: payload.collation });
         }
         default:
           return new Response('not found', { status: 404 });

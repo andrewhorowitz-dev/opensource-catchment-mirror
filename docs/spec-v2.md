@@ -194,6 +194,8 @@ Any reader whose output drives real-world action (alerts, alarms, leave-times, p
 
 At least hourly, each instance wakes into Pub/Sub and verifies nothing was missed, re-syncing any gap — so a dropped push is caught within the hour. "Hourly" is jittered: each instance schedules its next refresh at **60 minutes ± a random 5 minutes**, so instances never wake in lockstep and never burst Google or Pub/Sub on the hour.
 
+*Dec 11, 2026:* the collation scheduler (§10.5) subsumes this cadence. The per-account timer fires at the collation window, and each fire runs this full reconciliation when it is due (hourly) and a plain sync otherwise; the hourly guarantee and the no-lockstep rule are unchanged.
+
 ### 10.4 Failure discipline: backoff, circuit breaker, self-pause (Dec 8, 2026)
 
 Automatic work never retries unboundedly — the fleet principle for anything not literally manually triggered. Every sync attempt, from every trigger path (queue drain, hourly alarm, read fill), passes a single per-account gate in the Durable Object before any engine work runs:
@@ -204,6 +206,40 @@ Automatic work never retries unboundedly — the fleet principle for anything no
 - **Exemptions.** Revocation work — purge and watch-stop — is never gated: deletions always continue, exactly as under the §9.4 freeze. The operator's ingestion switch (§13.4) is enforced at the same gate, on every path.
 
 Motivating incident (Dec 2–8, 2026): with no backoff anywhere, three independent retry paths sustained ~63–87 failed attempts per hour per account for ~150 hours, and the upstream penalty they kept re-triggering could only clear inside a genuine zero-attempt window the retries themselves prevented.
+
+### 10.5 Collation scheduler: timer-driven pulls with an adaptive window (Dec 11, 2026)
+
+Pulls are **timer-driven per account**. Pub/Sub notifications never stop arriving, and read demand never stops either — but neither pulls on arrival. Notifications and demand *collect*: each account's Durable Object alarm is the collation timer, it fires at the account's current collation window, and each fire makes **one** pull covering everything since the stored cursor. The same collation gate sits beside the ingestion switch and the circuit breaker (§10.4) at the single choke point every automatic path passes through (queue hints, the timer itself, read fills), so no path can pull before the window elapses. The window is per-account state in the Durable Object; accounts never share a window, a pause, or a hold.
+
+Window dynamics:
+
+- **Floor.** The window starts at the floor (10 seconds): notifications always collate for at least that long before a pull.
+- **Error step.** Each *failed* pull adds the error step (+30 seconds) to the window.
+- **Recovery step.** Each *successful or empty* pull subtracts the recovery step (−10 seconds), never below the floor. The step-down is deliberately slow — there is no snap-back to the floor on a single success.
+- **Change log.** Every window change, up and down, is appended to a bounded per-account transition log (kind, from, to, timestamp — codes and counts only, never content), and the current window plus the most recent transitions ride the health surface (§15.2): a window that keeps climbing is visible after the fact, never silent.
+- **Auto-pause.** When the window reaches the pause threshold (7200 seconds — double the one-hour cursor cap, §3.1), the account pauses: no pulls at all. The pause lifts itself after the pause duration (3600 seconds); on resume the window returns to the floor, because the pause was the penalty for the climb.
+- **Manual hold.** An operator can hold an account (`POST /collation/hold`, operator key only, audit-logged) and release it (`POST /collation/release`, likewise). A manual hold stops all pulls and **overrides auto-resume**: an auto-pause that elapses while a hold is set does not resume the account. Only the operator's release lifts a hold.
+- **Jitter.** Each timer fire adds a uniform random delay in [0, jitterMax) (default 5 seconds) to the window, so accounts never fire in lockstep on the upstream API. A fire is also never armed earlier than the circuit breaker's next allowed attempt, so a tripped account's timer sleeps at the breaker's cadence instead of spinning at the floor.
+
+The hourly reconciliation (§10.3) runs **inside** this schedule: a timer fire runs the full reconciliation (watch renewal + sync + retention trim) when it falls due — hourly, as before — and a plain sync otherwise. Watch renewal therefore keeps its cadence without a second timer.
+
+The three pacing mechanisms are independent and compose at the gate, in this order: the operator's ingestion switch (§13.4), the circuit breaker (§10.4), then the collation window. The breaker spaces *failed* attempts and self-pauses at its own threshold; the collation window paces *all* pulls, successful ones included. The one-hour cursor cap (§3.1) is a separate bound again: no pull ever reaches back more than the cap, whatever the window size — a long window delays pulls, it never widens them.
+
+Configuration — every knob is a plain (non-secret) Worker variable, read when present and defaulted when absent **or unparseable** (parsing never throws; a typo'd variable degrades to the designed behavior instead of taking the collector down):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CM_COLLATE_FLOOR_SECONDS` | 10 | Minimum collation window. |
+| `CM_COLLATE_ERROR_STEP_SECONDS` | 30 | Added to the window per failed pull. |
+| `CM_COLLATE_RECOVERY_STEP_SECONDS` | 10 | Subtracted from the window per successful or empty pull. |
+| `CM_COLLATE_PAUSE_AT_SECONDS` | 7200 | Window at/above which the account auto-pauses. |
+| `CM_COLLATE_PAUSE_DURATION_SECONDS` | 3600 | How long an auto-pause lasts before self-resume. |
+| `CM_COLLATE_JITTER_MAX_SECONDS` | 5 | Upper bound of the per-fire random jitter. |
+| `CM_CURSOR_MAX_AGE_SECONDS` | 3600 | The §3.1 pull cap: no pull reaches back further than this. |
+| `CM_MAX_HISTORY_PAGES` | 50 | history.list page cap per pull (a count, not seconds). |
+| `CM_MAX_LISTED_MESSAGES` | 2000 | messages.list result cap — the listing brake (a count, not seconds). |
+
+With no variables set, behavior is exactly the designed defaults above.
 
 ## 11. Read contract
 

@@ -17,6 +17,8 @@ export type AuditEventType =
   | 'unbind'
   | 'revocation-freeze'
   | 'circuit-breaker-reset'
+  | 'collation-hold'
+  | 'collation-release'
   | 'purge-complete'
   | 'rebaseline'
   | 'unknown-user-detected';

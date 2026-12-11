@@ -2,8 +2,9 @@
  * AccountSyncDO — the Durable Object binding for one tenant-account
  * (spec §7). One Object per tenant-account: it serializes all syncs
  * for its account (single-writer), holds the hot cache in front of
- * Firestore, serves the read contract, and owns the hourly
- * reconciliation wake-up via its alarm (jittered, §10.3).
+ * Firestore, serves the read contract, and owns the collation
+ * timer via its alarm (§10.5 — the hourly reconciliation cadence
+ * runs inside that schedule, §10.3).
  *
  * The Object's identity comes from its name — `${tenantId}:${accountId}`
  * via idFromName — never from request data. Behavior lives in
@@ -12,13 +13,15 @@
  *
  * Routes (internal — reached only through the Worker surface, never
  * directly by clients):
- *   GET  /health                  freshness verdict + signals + breaker
+ *   GET  /health                  freshness verdict + signals + breaker + collation
  *   POST /sync {kind}             kind: sync | reconcile | renew-watch | purge
  *   POST /read {feed}             the §11 read contract for one feed
  *   POST /revoke                  freeze the account (§9.4)
  *   POST /breaker-reset           operator reset of the circuit breaker
  *   POST /cursor-rebaseline       operator cursor re-baseline to now
- *   POST /schedule-reconciliation arm the next jittered alarm
+ *   POST /collation-hold          operator manual hold on pulls
+ *   POST /collation-release       operator release of the manual hold
+ *   POST /schedule-reconciliation arm the next collation timer fire
  *
  * Circuit breaker (Dec 8, 2026): every AUTOMATIC sync attempt —
  * queue-driven /sync, the hourly alarm, and read fills — passes the
@@ -28,9 +31,24 @@
  * a single cooldown probe succeeds or the operator resets the
  * breaker. Purge and stop-watch are never gated — deletions and
  * revocation always continue, exactly as under the §9.4 freeze.
+ *
+ * Collation scheduler (Dec 11, 2026, §10.5): pulls are
+ * timer-driven. The Object's alarm IS the collation timer: it
+ * fires at the account's current collation window (+ jitter),
+ * and each fire makes ONE pull covering everything since the
+ * cursor — push hints and read demand collect in between and
+ * never pull early, because the same gate denies a pull before
+ * the window elapses. The full reconciliation (watch renewal +
+ * sync + retention trim) runs when it falls due inside the
+ * schedule (hourly); lighter fires run a plain sync. The window
+ * adapts per pull outcome through the coordinator's success /
+ * failure recordings; at the pause threshold the account
+ * auto-pauses and later resumes itself, unless the operator's
+ * manual hold is set.
  */
 
 import { AccountCoordinator, type KeyValueStorage } from './coordinator.js';
+import { collationJitterMs } from './collation.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
 import { isReadContractError } from './errors.js';
@@ -128,6 +146,8 @@ export class AccountSyncDO implements DurableObject {
       this.tenantId,
       this.accountId,
       new DOStorageAdapter(state.storage),
+      Date.now,
+      configFromEnv(env).collation,
     );
   }
 
@@ -201,25 +221,82 @@ export class AccountSyncDO implements DurableObject {
 
   /**
    * The single choke point for automatic sync attempts. Every
-   * trigger path — queue-driven /sync, the hourly alarm, read
-   * fills — consults this gate before any engine work. Operator
-   * pauses (the ingestion switch) and the circuit breaker both
-   * live here, so no path can hammer the upstream API around them:
-   * before this, the ingestion switch alone did NOT gate the queue
-   * path, and nothing gated retries at all (Dec 2–8, 2026: ~150
-   * hours of unbounded retries per account).
+   * trigger path — queue-driven /sync, the collation alarm, read
+   * fills — consults this gate before any engine work. Three
+   * independent checks live here, in order: the operator's
+   * ingestion switch, the circuit breaker (§10.4), and the
+   * collation window (§10.5) — so no path can hammer the upstream
+   * API around any of them: before the breaker, the ingestion
+   * switch alone did NOT gate the queue path, and nothing gated
+   * retries at all (Dec 2–8, 2026: ~150 hours of unbounded
+   * retries per account); before collation, every push hint
+   * pulled immediately, however close together they arrived.
    */
   private async syncGate(): Promise<
     | { allowed: true; probe: boolean }
-    | { allowed: false; reason: 'ingestion-disabled' | 'backoff' | 'circuit-open'; retryAt: number | null }
+    | {
+        allowed: false;
+        reason:
+          | 'ingestion-disabled'
+          | 'backoff'
+          | 'circuit-open'
+          | 'collating'
+          | 'auto-pause'
+          | 'manual-hold';
+        retryAt: number | null;
+      }
   > {
     const cfg = configFromEnv(this.env);
     if (!cfg.ingestionEnabled) {
       return { allowed: false, reason: 'ingestion-disabled', retryAt: null };
     }
     const decision = await this.coordinator.checkSyncGate();
-    if (decision.allowed) return { allowed: true, probe: decision.probe };
-    return { allowed: false, reason: decision.reason, retryAt: decision.retryAt };
+    if (!decision.allowed) {
+      return { allowed: false, reason: decision.reason, retryAt: decision.retryAt };
+    }
+    const collation = await this.coordinator.collationGate();
+    if (!collation.allowed) {
+      return { allowed: false, reason: collation.reason, retryAt: collation.retryAt };
+    }
+    return { allowed: true, probe: decision.probe };
+  }
+
+  /**
+   * Arm the Object's alarm as the collation timer: the next fire
+   * is due at the end of the current collation window (the pause
+   * deadline while auto-paused; a slow re-check while manually
+   * held), plus one jitter sample so accounts never fire in
+   * lockstep — and never earlier than the circuit breaker's next
+   * allowed attempt, so a tripped account's timer sleeps at the
+   * breaker's cadence instead of spinning at the floor.
+   */
+  private async armCollationAlarm(): Promise<void> {
+    const policy = configFromEnv(this.env).collation;
+    const state = await this.coordinator.getCollationState();
+    const breaker = await this.coordinator.getBreakerState();
+    const now = Date.now();
+    let at: number;
+    if (state.manualHold) {
+      at = now + policy.pauseDurationMs + collationJitterMs(policy);
+    } else if (state.pausedUntil !== null && state.pausedUntil > now) {
+      at = state.pausedUntil + collationJitterMs(policy);
+    } else {
+      at = (state.nextPullAt > now ? state.nextPullAt : now + state.windowMs) + collationJitterMs(policy);
+    }
+    if (breaker.nextAttemptAt > at) {
+      at = breaker.nextAttemptAt + collationJitterMs(policy);
+    }
+    await this.state.storage.setAlarm(at);
+  }
+
+  /** Re-arm after a pull or an operator action; arming must never break the path it serves. */
+  private async rearmQuietly(): Promise<void> {
+    try {
+      await this.armCollationAlarm();
+    } catch {
+      // The next fire or operator action re-arms; a failed arm is
+      // not worth failing a completed pull over.
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -249,6 +326,13 @@ export class AccountSyncDO implements DurableObject {
           // trip reason — not just a failure count. Codes, counts,
           // and timestamps only.
           const breakerState = await this.coordinator.getBreakerState();
+          // The collation scheduler state (§10.5), always present:
+          // the current window, the pause/hold state, and the most
+          // recent window transitions — a window that keeps
+          // climbing must be visible here, not inferable only from
+          // failure counts. Codes, counts, and timestamps only.
+          const collationState = await this.coordinator.getCollationState();
+          const collationLog = await this.coordinator.getCollationLog();
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
@@ -266,6 +350,13 @@ export class AccountSyncDO implements DurableObject {
               nextAttemptAt: breakerState.nextAttemptAt,
               lastSkippedAt: breakerState.lastSkippedAt,
               lastSkipReason: breakerState.lastSkipReason,
+            },
+            collation: {
+              windowMs: collationState.windowMs,
+              nextPullAt: collationState.nextPullAt,
+              pausedUntil: collationState.pausedUntil,
+              manualHold: collationState.manualHold,
+              log: collationLog.slice(-10),
             },
             ...(recentTombstones.length > 0 ? { recentTombstones } : {}),
             ...(debug !== undefined ? { debug } : {}),
@@ -328,6 +419,8 @@ export class AccountSyncDO implements DurableObject {
                 return Response.json({ ok: true, kind: 'renew-watch' });
               case 'reconcile': {
                 const summary = await engine.reconcile();
+                await this.coordinator.markReconciled();
+                await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'reconcile', ...summary });
               }
               case 'purge': {
@@ -337,6 +430,7 @@ export class AccountSyncDO implements DurableObject {
               }
               default: {
                 const summary = await engine.syncMail();
+                await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'sync', ...summary });
               }
             }
@@ -353,6 +447,7 @@ export class AccountSyncDO implements DurableObject {
               await this.coordinator.revoke('token-death');
             }
             await this.coordinator.recordSyncFailure();
+            await this.rearmQuietly();
             throw err;
           }
         }
@@ -377,10 +472,37 @@ export class AccountSyncDO implements DurableObject {
             throw err;
           }
         }
+        case '/collation-hold': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action only — the Worker route that reaches
+          // this is operator-key gated, like /revoke (Security S2).
+          // The manual hold stops all pulls and overrides the
+          // auto-pause's self-resume until the operator releases it.
+          const collation = await this.coordinator.setManualHold(true);
+          await this.rearmQuietly();
+          return Response.json({ kind: 'collation-hold', collation });
+        }
+        case '/collation-release': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action only — same gating as /collation-hold.
+          // Releasing the hold re-arms the timer from the current
+          // state: an auto-pause still in force keeps the account
+          // paused until its deadline; otherwise the next pull is
+          // due at the end of the current window.
+          const collation = await this.coordinator.setManualHold(false);
+          await this.rearmQuietly();
+          return Response.json({ kind: 'collation-release', collation });
+        }
         case '/schedule-reconciliation': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
-          const at = Date.now() + nextReconciliationDelayMs();
-          await this.state.storage.setAlarm(at);
+          // Arm the collation timer (§10.5): the next fire lands
+          // at the end of the current collation window (+ jitter),
+          // from which the hourly reconciliation cadence runs as
+          // the schedule's due-check. The route name is kept from
+          // the hourly-alarm era — the Worker calls it at bind
+          // time to arm a fresh account.
+          await this.armCollationAlarm();
+          const at = await this.state.storage.getAlarm();
           return Response.json({ nextReconciliationAt: at });
         }
         default:
@@ -410,23 +532,39 @@ export class AccountSyncDO implements DurableObject {
   }
 
   async alarm(): Promise<void> {
-    // Reschedule FIRST with fresh jitter, so a failing reconciliation
-    // never kills the cadence (§10.3).
-    const at = Date.now() + nextReconciliationDelayMs();
-    await this.state.storage.setAlarm(at);
+    // The alarm IS the collation timer (§10.5). Whatever happens
+    // below — a gated skip, a failed pull, a dead token — the
+    // finally re-arms from the state the fire leaves behind, so
+    // the cadence survives every outcome (the §10.3 rule, carried
+    // into the collation schedule).
+    const cfg = configFromEnv(this.env);
+    let revoked = false;
     try {
-      const cfg = configFromEnv(this.env);
       if (!cfg.ingestionEnabled) return;
-      if (await this.coordinator.isRevoked()) return;
-      // The alarm is an automatic attempt: the circuit breaker
-      // gates it exactly like the queue and read-fill paths. A
-      // skip records no failure — the alarm was already
-      // rescheduled above, so the cadence survives (§10.3) and the
-      // next wake-up re-checks the gate.
+      if (await this.coordinator.isRevoked()) {
+        revoked = true;
+        return;
+      }
+      // The circuit breaker gates the timer exactly like every
+      // other automatic path (§10.4). A skip records no failure.
       const gate = await this.coordinator.checkSyncGate();
       if (!gate.allowed) return;
+      // The collation gate (§10.5): before the window elapses the
+      // notifications keep collecting; while auto-paused or
+      // manually held, no pull runs. An elapsed auto-pause
+      // resumes inside the gate (window back to the floor).
+      const collation = await this.coordinator.collationGate();
+      if (!collation.allowed) return;
       const { engine } = this.wiring();
-      await engine.reconcile();
+      // The full reconciliation (watch renewal + sync + retention
+      // trim) runs when due — hourly, as before; lighter fires
+      // run the plain sync the collation window paces.
+      if (await this.coordinator.reconcileDue()) {
+        await engine.reconcile();
+        await this.coordinator.markReconciled();
+      } else {
+        await engine.syncMail();
+      }
     } catch (err) {
       // Token death on the alarm path is a revocation trigger, not
       // an ordinary failure (Compliance C-F4): freeze locally at
@@ -435,9 +573,22 @@ export class AccountSyncDO implements DurableObject {
       // observes the TOKEN_DEAD / revoked state.
       if (err instanceof TokenDeadError) {
         await this.coordinator.revoke('token-death');
+        revoked = true;
       }
       await this.coordinator.recordSyncFailure();
       await this.stashDebugError(err);
+    } finally {
+      try {
+        if (!cfg.ingestionEnabled || revoked) {
+          // Off or frozen: keep only the slow hourly wake-up, as
+          // the pre-collation alarm did.
+          await this.state.storage.setAlarm(Date.now() + nextReconciliationDelayMs());
+        } else {
+          await this.armCollationAlarm();
+        }
+      } catch {
+        // Arming must never throw out of the alarm handler.
+      }
     }
   }
 }

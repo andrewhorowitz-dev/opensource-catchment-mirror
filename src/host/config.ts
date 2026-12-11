@@ -20,6 +20,9 @@
  */
 
 import type { TenantId } from '../core/types.js';
+import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
+import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
+import { DEFAULT_MAX_HISTORY_PAGES, DEFAULT_MAX_LISTED_MESSAGES } from '../google/gmail-rest.js';
 
 /**
  * Fallback placeholder for the Worker hostname (the hostname itself
@@ -63,6 +66,24 @@ export interface CollectorConfig {
    * data as live. Decommission flips this off before teardown.
    */
   ingestionEnabled: boolean;
+  /**
+   * The collation scheduler policy (spec §10.5): how long change
+   * notifications collect before a pull, how the window adapts to
+   * failures and successes, when the account auto-pauses, and the
+   * per-fire jitter. From the CM_COLLATE_* vars; each var falls
+   * back to the designed default when absent or unparseable.
+   */
+  collation: CollationPolicy;
+  /**
+   * The one-hour pull cap (spec §3.1) in milliseconds: no pull
+   * ever reaches back further than this. From
+   * CM_CURSOR_MAX_AGE_SECONDS.
+   */
+  cursorMaxAgeMs: number;
+  /** history.list page cap per pull. From CM_MAX_HISTORY_PAGES. */
+  maxHistoryPages: number;
+  /** messages.list result cap (the listing brake). From CM_MAX_LISTED_MESSAGES. */
+  maxListedMessages: number;
 }
 
 /** Secret slots (names only — values are deposited at deploy time). */
@@ -100,6 +121,24 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_READER_SA?: string;
   CM_PUBSUB_PUSH_SA?: string;
   CM_INGESTION_ENABLED?: string;
+  /**
+   * Collation scheduler knobs (spec §10.5) — plain vars, never
+   * secrets. Integer seconds (counts for the last three). Each
+   * falls back to its designed default when absent or
+   * unparseable; parsing never throws.
+   */
+  CM_COLLATE_FLOOR_SECONDS?: string;
+  CM_COLLATE_ERROR_STEP_SECONDS?: string;
+  CM_COLLATE_RECOVERY_STEP_SECONDS?: string;
+  CM_COLLATE_PAUSE_AT_SECONDS?: string;
+  CM_COLLATE_PAUSE_DURATION_SECONDS?: string;
+  CM_COLLATE_JITTER_MAX_SECONDS?: string;
+  /** The one-hour pull cap (spec §3.1), in seconds. */
+  CM_CURSOR_MAX_AGE_SECONDS?: string;
+  /** history.list page cap per pull (a count, not seconds). */
+  CM_MAX_HISTORY_PAGES?: string;
+  /** messages.list result cap (a count, not seconds). */
+  CM_MAX_LISTED_MESSAGES?: string;
   CM_OAUTH_CLIENT_SECRET?: string;
   CM_TOKEN_KEK?: string;
   CM_INGEST_SA_KEY?: string;
@@ -115,6 +154,40 @@ export interface CollectorEnv extends Record<string, unknown> {
 }
 
 const DEFAULT_PROJECT_ID_PLACEHOLDER = 'PROJECT_ID_UNSET';
+
+/**
+ * Parse one integer config var. The rule for every knob in this
+ * file: a var that is absent, not a plain integer literal, or
+ * below its floor yields the designed default — parsing NEVER
+ * throws, so a typo'd var degrades to the designed behavior
+ * instead of taking the collector down at startup.
+ */
+function parseBoundedInt(raw: string | undefined, fallback: number, min: number): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return fallback;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min) return fallback;
+  return value;
+}
+
+/** Parse a seconds-valued var into milliseconds, with fallback. */
+function secondsVar(raw: string | undefined, fallbackMs: number, minSeconds = 0): number {
+  return parseBoundedInt(raw, fallbackMs / 1000, minSeconds) * 1000;
+}
+
+/** The collation policy from the CM_COLLATE_* vars (§10.5). */
+function collationFromEnv(env: CollectorEnv): CollationPolicy {
+  const d = DEFAULT_COLLATION_POLICY;
+  return {
+    floorMs: secondsVar(env.CM_COLLATE_FLOOR_SECONDS, d.floorMs),
+    errorStepMs: secondsVar(env.CM_COLLATE_ERROR_STEP_SECONDS, d.errorStepMs),
+    recoveryStepMs: secondsVar(env.CM_COLLATE_RECOVERY_STEP_SECONDS, d.recoveryStepMs),
+    pauseAtMs: secondsVar(env.CM_COLLATE_PAUSE_AT_SECONDS, d.pauseAtMs, 1),
+    pauseDurationMs: secondsVar(env.CM_COLLATE_PAUSE_DURATION_SECONDS, d.pauseDurationMs),
+    jitterMaxMs: secondsVar(env.CM_COLLATE_JITTER_MAX_SECONDS, d.jitterMaxMs),
+  };
+}
 
 export function configFromEnv(env: CollectorEnv): CollectorConfig {
   const projectId = env.CM_PROJECT_ID ?? DEFAULT_PROJECT_ID_PLACEHOLDER;
@@ -136,6 +209,10 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
       pubsubPush: env.CM_PUBSUB_PUSH_SA ?? sa('cm-pubsub-push'),
     },
     ingestionEnabled: env.CM_INGESTION_ENABLED !== 'false',
+    collation: collationFromEnv(env),
+    cursorMaxAgeMs: secondsVar(env.CM_CURSOR_MAX_AGE_SECONDS, MAX_PULL_WINDOW_MS, 1),
+    maxHistoryPages: parseBoundedInt(env.CM_MAX_HISTORY_PAGES, DEFAULT_MAX_HISTORY_PAGES, 1),
+    maxListedMessages: parseBoundedInt(env.CM_MAX_LISTED_MESSAGES, DEFAULT_MAX_LISTED_MESSAGES, 1),
   };
 }
 

@@ -81,11 +81,17 @@ export interface RestGmailClientDeps {
   baseUrl?: string;
   /** Quota pacer; a default bucket (250 burst / 100 per s) is used when omitted. */
   pacer?: TokenBucket;
+  /** history.list page cap per pull; defaults to DEFAULT_MAX_HISTORY_PAGES. */
+  maxHistoryPages?: number;
+  /** messages.list result cap; defaults to DEFAULT_MAX_LISTED_MESSAGES. */
+  maxListedMessages?: number;
 }
 
 const HISTORY_TYPES = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved'] as const;
-const MAX_HISTORY_PAGES = 50;
-const MAX_LISTED_MESSAGES = 2000;
+/** Default history.list page cap per pull (CM_MAX_HISTORY_PAGES overrides it). */
+export const DEFAULT_MAX_HISTORY_PAGES = 50;
+/** Default messages.list result cap — the hard brake on any listing (CM_MAX_LISTED_MESSAGES overrides it). */
+export const DEFAULT_MAX_LISTED_MESSAGES = 2000;
 
 interface HistoryEntryJson {
   id?: string;
@@ -100,12 +106,16 @@ export class RestGmailClient implements GmailClient {
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly baseUrl: string;
   private readonly pacer: TokenBucket;
+  private readonly maxHistoryPages: number;
+  private readonly maxListedMessages: number;
 
   constructor(deps: RestGmailClientDeps) {
     this.accessToken = deps.accessToken;
     this.fetchImpl = deps.fetchFn;
     this.baseUrl = (deps.baseUrl ?? 'https://gmail.googleapis.com').replace(/\/$/, '');
     this.pacer = deps.pacer ?? new TokenBucket();
+    this.maxHistoryPages = deps.maxHistoryPages ?? DEFAULT_MAX_HISTORY_PAGES;
+    this.maxListedMessages = deps.maxListedMessages ?? DEFAULT_MAX_LISTED_MESSAGES;
   }
 
   /**
@@ -160,7 +170,7 @@ export class RestGmailClient implements GmailClient {
     let maxHistoryId = startHistoryId;
     let pageToken: string | undefined;
 
-    for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
+    for (let page = 0; page < this.maxHistoryPages; page++) {
       const params = new URLSearchParams();
       params.set('startHistoryId', startHistoryId);
       for (const type of HISTORY_TYPES) params.append('historyTypes', type);
@@ -200,7 +210,7 @@ export class RestGmailClient implements GmailClient {
     const messages: { id: string }[] = [];
     let pageToken: string | undefined;
 
-    while (messages.length < MAX_LISTED_MESSAGES) {
+    while (messages.length < this.maxListedMessages) {
       const params = new URLSearchParams();
       params.set('q', query);
       if (pageToken !== undefined) params.set('pageToken', pageToken);
@@ -209,7 +219,7 @@ export class RestGmailClient implements GmailClient {
         nextPageToken?: string;
       };
       for (const message of data.messages ?? []) {
-        if (messages.length >= MAX_LISTED_MESSAGES) break;
+        if (messages.length >= this.maxListedMessages) break;
         messages.push({ id: message.id });
       }
       pageToken = data.nextPageToken;

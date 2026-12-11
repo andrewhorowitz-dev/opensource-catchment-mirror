@@ -43,7 +43,9 @@ export const MAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.readonly'] as
  * The one-hour pull cap: the widest window any single pull may
  * cover, on any path. A cursor whose position is older than this
  * is never pulled from — the sync re-anchors to one hour back
- * and pulls only that hour.
+ * and pulls only that hour. This is the DEFAULT; a deployment
+ * overrides it with CM_CURSOR_MAX_AGE_SECONDS (wired through
+ * MailModuleDeps.maxPullWindowMs by the host).
  */
 export const MAX_PULL_WINDOW_MS = 60 * 60 * 1000;
 
@@ -71,6 +73,8 @@ export interface MailModuleDeps {
   /** The Pub/Sub topic the watch publishes to (operator wiring). */
   topicName: string;
   now?: () => number;
+  /** The pull cap in ms; defaults to MAX_PULL_WINDOW_MS (one hour). */
+  maxPullWindowMs?: number;
 }
 
 export class MailModule implements FeedModule {
@@ -78,9 +82,11 @@ export class MailModule implements FeedModule {
   readonly scopes = MAIL_SCOPES;
   private watchState: WatchState | null = null;
   private readonly now: () => number;
+  private readonly maxPullWindowMs: number;
 
   constructor(private readonly deps: MailModuleDeps) {
     this.now = deps.now ?? Date.now;
+    this.maxPullWindowMs = deps.maxPullWindowMs ?? MAX_PULL_WINDOW_MS;
   }
 
   /**
@@ -147,7 +153,7 @@ export class MailModule implements FeedModule {
       await coordinator.advanceCursors('mail', { historyId: cursors.historyId });
       cursorAt = this.now();
     }
-    if (this.now() - cursorAt > MAX_PULL_WINDOW_MS) {
+    if (this.now() - cursorAt > this.maxPullWindowMs) {
       return this.reanchor(ctx, 'stale-cursor', cursors.historyId);
     }
     let history;
@@ -279,7 +285,7 @@ export class MailModule implements FeedModule {
   ): Promise<SyncResult> {
     const { coordinator, client } = this.deps;
     const windowEnd = this.now();
-    const windowStart = windowEnd - MAX_PULL_WINDOW_MS;
+    const windowStart = windowEnd - this.maxPullWindowMs;
     const anchor = await this.resolveHourAnchor(windowStart);
     const skip: SyncResult['skip'] = {
       reason,

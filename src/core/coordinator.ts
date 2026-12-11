@@ -13,6 +13,12 @@
  * notice issues and the account freezes at once — nothing new is
  * accepted and no updates are applied, EXCEPT deletions, which always
  * continue. A revoked account can only shrink.
+ *
+ * And it persists the collation scheduler's per-account state
+ * (spec §10.5, src/core/collation.ts): the adaptive pull window,
+ * the auto-pause, and the operator's manual hold. The sync
+ * success/failure recordings below are the scheduler's inputs, so
+ * every trigger path paces the account identically.
  */
 
 import type {
@@ -36,9 +42,24 @@ import {
   type BreakerState,
   type GateDecision,
 } from './breaker.js';
+import {
+  applyManualHold,
+  applyPullFailure,
+  applyPullSuccess,
+  collationGateDecision,
+  initialCollationState,
+  COLLATION_LOG_LIMIT,
+  DEFAULT_COLLATION_POLICY,
+  type CollationGateDecision,
+  type CollationLogEntry,
+  type CollationPolicy,
+  type CollationState,
+} from './collation.js';
 
 export type { BreakerState, GateDecision } from './breaker.js';
 export { DEFAULT_BREAKER_POLICY } from './breaker.js';
+export type { CollationGateDecision, CollationLogEntry, CollationPolicy, CollationState } from './collation.js';
+export { DEFAULT_COLLATION_POLICY } from './collation.js';
 
 /** Minimal key-value storage, satisfied by Durable Object storage. */
 export interface KeyValueStorage {
@@ -84,6 +105,16 @@ const REVOKED_KEY = 'revoked';
 const WINDOW_KEY = 'window';
 const TOMBSTONES_KEY = 'tombstones';
 const BREAKER_KEY = 'breaker';
+const COLLATION_KEY = 'collation';
+const COLLATION_LOG_KEY = 'collation-log';
+
+/**
+ * The interval at which the full reconciliation (watch renewal +
+ * sync + retention trim) falls due inside the collation schedule
+ * (§10.3/§10.5): the collation timer fires far more often than
+ * hourly at the floor, but the heavyweight legs stay hourly.
+ */
+export const RECONCILE_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
  * Minimum interval between persisted skip records: a gated path can
@@ -128,6 +159,7 @@ export class AccountCoordinator {
     readonly accountId: AccountId,
     private readonly storage: KeyValueStorage,
     private readonly now: () => number = Date.now,
+    private readonly collationPolicy: CollationPolicy = DEFAULT_COLLATION_POLICY,
   ) {}
 
   /**
@@ -191,6 +223,75 @@ export class AccountCoordinator {
     return stamps?.historyIdAt;
   }
 
+  /**
+   * The persisted collation state for this account (the pull
+   * scheduler, src/core/collation.ts). An account with no stored
+   * record — every account predating the scheduler — starts at
+   * the initial state: window at the floor, a pull due, no pause,
+   * no hold.
+   */
+  async getCollationState(): Promise<CollationState> {
+    return (await this.storage.get<CollationState>(COLLATION_KEY)) ?? initialCollationState(this.collationPolicy);
+  }
+
+  /** The retained collation transition log, oldest first. */
+  async getCollationLog(): Promise<CollationLogEntry[]> {
+    return (await this.storage.get<CollationLogEntry[]>(COLLATION_LOG_KEY)) ?? [];
+  }
+
+  /** Persist a collation transition: the new state plus its log entries. */
+  private async persistCollation(state: CollationState, entries: CollationLogEntry[]): Promise<void> {
+    await this.storage.put(COLLATION_KEY, state);
+    if (entries.length > 0) {
+      const next = [...(await this.getCollationLog()), ...entries];
+      await this.storage.put(COLLATION_LOG_KEY, next.slice(-COLLATION_LOG_LIMIT));
+    }
+  }
+
+  /**
+   * The collation gate: may a pull start now? Consulted by the
+   * Durable Object alongside the circuit-breaker gate on every
+   * automatic path. The decision may transition the state (an
+   * elapsed auto-pause resumes here); that transition is
+   * persisted before the decision is returned. A denied pull is
+   * not a failure and records none — the notifications simply
+   * keep collecting until the window fires.
+   */
+  async collationGate(): Promise<CollationGateDecision> {
+    const state = await this.getCollationState();
+    const { decision, state: next, entries } = collationGateDecision(state, this.now(), this.collationPolicy);
+    if (entries.length > 0 || next !== state) {
+      await this.persistCollation(next, entries);
+    }
+    return decision;
+  }
+
+  /**
+   * Set or release the operator's manual hold. While held, no
+   * pulls run and an elapsed auto-pause does not resume the
+   * account; only the operator routes call this.
+   */
+  async setManualHold(hold: boolean): Promise<CollationState> {
+    const state = await this.getCollationState();
+    const { state: next, entries } = applyManualHold(state, hold, this.now());
+    if (entries.length > 0) {
+      await this.persistCollation(next, entries);
+    }
+    return next;
+  }
+
+  /** True when the full reconciliation is due inside the collation schedule. */
+  async reconcileDue(at: number = this.now()): Promise<boolean> {
+    const state = await this.getCollationState();
+    return state.lastReconcileAt === null || at - state.lastReconcileAt >= RECONCILE_INTERVAL_MS;
+  }
+
+  /** Record that the full reconciliation ran at `at`. */
+  async markReconciled(at: number = this.now()): Promise<void> {
+    const state = await this.getCollationState();
+    await this.storage.put(COLLATION_KEY, { ...state, lastReconcileAt: at });
+  }
+
   async getSignals(): Promise<HealthSignals> {
     return (await this.storage.get<HealthSignals>(SIGNALS_KEY)) ?? { ...DEFAULT_SIGNALS };
   }
@@ -210,6 +311,13 @@ export class AccountCoordinator {
     if (breaker.status !== 'closed' || breaker.consecutiveFailures !== 0 || breaker.nextAttemptAt !== 0) {
       await this.storage.put(BREAKER_KEY, applySuccess(breaker));
     }
+    // A successful (or empty) pull also steps the collation
+    // window down toward the floor (src/core/collation.ts):
+    // recordSyncSuccess is the one recording every successful
+    // pull on every path funnels through, so the scheduler's
+    // step-down lives here beside the breaker's.
+    const collation = applyPullSuccess(await this.getCollationState(), this.now(), this.collationPolicy);
+    await this.persistCollation(collation.state, collation.entries);
   }
 
   async recordSyncFailure(opts: { apiHealthy?: boolean } = {}): Promise<void> {
@@ -230,6 +338,12 @@ export class AccountCoordinator {
       BREAKER_KEY,
       applyFailure(breaker, consecutiveFailures, this.now(), DEFAULT_BREAKER_POLICY),
     );
+    // And it drives the collation scheduler (src/core/
+    // collation.ts): the window steps up per failed pull, and at
+    // the pause threshold the account auto-pauses. Same choke
+    // point, same per-account, path-independent recording.
+    const collation = applyPullFailure(await this.getCollationState(), this.now(), this.collationPolicy);
+    await this.persistCollation(collation.state, collation.entries);
   }
 
   /** The persisted circuit-breaker state for this account. */
@@ -371,6 +485,8 @@ export class AccountCoordinator {
       await this.storage.delete(SIGNALS_KEY);
       await this.storage.delete(TOMBSTONES_KEY);
       await this.storage.delete(BREAKER_KEY);
+      await this.storage.delete(COLLATION_KEY);
+      await this.storage.delete(COLLATION_LOG_KEY);
     });
   }
 }

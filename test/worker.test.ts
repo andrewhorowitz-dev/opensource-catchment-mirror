@@ -130,6 +130,11 @@ async function setup() {
     CM_HOSTNAME: 'collector.example.com',
     CM_TOPIC_ID: 'cm-gmail-events',
     CM_INGESTION_ENABLED: 'true',
+    // The e2e exercises the pipeline, not the pacing: a zero
+    // collation floor lets the push-triggered pull follow the
+    // bind reconcile immediately. Pacing itself is covered by
+    // test/collation.test.ts.
+    CM_COLLATE_FLOOR_SECONDS: '0',
     __test: { stores, oauthHttp, gmailFetch: gmail.fetchFn },
   };
   const env: CollectorEnv = {

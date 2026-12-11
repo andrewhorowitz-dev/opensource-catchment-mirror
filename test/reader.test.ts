@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_COLLATION_POLICY } from '../src/core/collation.js';
 import type { CollectorConfig } from '../src/host/config.js';
 import { handleRead } from '../src/host/reader.js';
 import { issueReaderKey, MemoryReaderKeyStore, resolveReaderKey } from '../src/host/reader-keys.js';
@@ -20,6 +21,10 @@ function cfg(ingestionEnabled = true): CollectorConfig {
       pubsubPush: 'cm-pubsub-push@x.iam.gserviceaccount.com',
     },
     ingestionEnabled,
+    collation: DEFAULT_COLLATION_POLICY,
+    cursorMaxAgeMs: 60 * 60 * 1000,
+    maxHistoryPages: 50,
+    maxListedMessages: 2000,
   };
 }
 
