@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { GoogleOAuthHttp } from '../src/auth/oauth.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { createMemoryStores } from '../src/store/memory.js';
+import { resetStubTracing, stubActiveSpan } from './stubs/cloudflare-workers.js';
 
 /**
  * Failure recording on the non-alarm sync paths (Nov 30, 2026 sync
@@ -93,6 +94,52 @@ describe('sync failure recording on the DO routes', () => {
     expect(signals.consecutiveFailures).toBe(1);
     expect(signals.lastFailedSyncAt).not.toBeNull();
     expect(signals.lastSuccessfulSyncAt).toBeNull();
+  });
+
+  it('a failing /sync surfaces lastSyncError on DO health — class only, never the message (§10.6)', async () => {
+    const instance = makeFailingDO();
+    const res = await instance.fetch(
+      new Request('https://do/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'sync' }),
+      }),
+    );
+    expect(res.status).toBe(500);
+    const healthRes = await instance.fetch(new Request('https://do/health'));
+    const health = (await healthRes.json()) as {
+      lastSyncError?: { class: string; code?: string; at: number };
+    };
+    // The vault's missing-record failure is a plain Error with no
+    // machine code; its message names the account and must not
+    // appear anywhere in the health payload.
+    expect(health.lastSyncError).toBeDefined();
+    expect(health.lastSyncError?.class).toBe('Error');
+    expect(health.lastSyncError?.code).toBeUndefined();
+    expect(typeof health.lastSyncError?.at).toBe('number');
+    expect(JSON.stringify(health)).not.toContain('no token record');
+  });
+
+  it('a failing /sync annotates the active span with account context and the error class (§10.6)', async () => {
+    resetStubTracing();
+    const instance = makeFailingDO();
+    const res = await instance.fetch(
+      new Request('https://do/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'sync' }),
+      }),
+    );
+    expect(res.status).toBe(500);
+    const span = stubActiveSpan();
+    expect(span?.attributes.get('tenant.id')).toBe('andrew');
+    expect(span?.attributes.get('account.id')).toBe('sub-1');
+    expect(span?.attributes.get('trigger.kind')).toBe('sync');
+    expect(span?.attributes.get('sync.kind')).toBe('sync');
+    expect(span?.attributes.get('error.class')).toBe('Error');
+    // Exactly one synthetic exception for the one failure.
+    expect(span?.exceptions).toEqual([{ name: 'Error', message: 'Error' }]);
+    expect(span?.statuses).toEqual([{ code: 'error', message: 'Error' }]);
   });
 
   it('a failing read fill records a sync failure', async () => {

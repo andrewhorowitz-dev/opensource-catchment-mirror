@@ -18,7 +18,10 @@ async function registryWithBoundAccount() {
   return registry;
 }
 
-function probeWith(extra: { recentTombstones?: { id: string; at: number }[] }) {
+function probeWith(extra: {
+  recentTombstones?: { id: string; at: number }[];
+  lastSyncError?: { class: string; code?: string; at: number } | null;
+}) {
   return async () => ({
     freshness: FRESH,
     lastSuccessfulSyncAt: NOW,
@@ -62,5 +65,47 @@ describe('buildHealth tombstone pass-through', () => {
       probe: probeWith({ recentTombstones: [] }),
     });
     expect(health.accounts[0]).not.toHaveProperty('recentTombstones');
+  });
+});
+
+describe('buildHealth lastSyncError pass-through (§10.6)', () => {
+  it("surfaces the probe's lastSyncError on the account's health", async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: probeWith({
+        lastSyncError: { class: 'GmailApiError', code: 'rateLimitExceeded', at: NOW },
+      }),
+    });
+    expect(health.accounts).toHaveLength(1);
+    expect(health.accounts[0]!.lastSyncError).toEqual({
+      class: 'GmailApiError',
+      code: 'rateLimitExceeded',
+      at: NOW,
+    });
+  });
+
+  it('omits lastSyncError when the probe reports none', async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: probeWith({}),
+    });
+    expect(health.accounts[0]).not.toHaveProperty('lastSyncError');
+  });
+
+  it('omits lastSyncError when the probe reports null', async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: probeWith({ lastSyncError: null }),
+    });
+    expect(health.accounts[0]).not.toHaveProperty('lastSyncError');
   });
 });

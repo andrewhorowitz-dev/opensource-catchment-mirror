@@ -5,6 +5,7 @@ import {
   MemoryStorage,
   TOMBSTONE_LOG_LIMIT,
 } from '../src/core/coordinator.js';
+import { GmailApiError } from '../src/google/gmail-rest.js';
 import { makeItem, NOW } from './helpers.js';
 
 function coordinator(now: () => number = () => NOW) {
@@ -161,5 +162,56 @@ describe('tombstone log', () => {
     await c.serialize(() => c.recordTombstonesLocked(['gone']));
     await c.purgeLocal();
     expect(await c.getTombstones()).toEqual([]);
+  });
+});
+
+describe('last sync error record (§10.6)', () => {
+  it('is null before any failure records one', async () => {
+    const c = coordinator();
+    expect(await c.getLastSyncError()).toBeNull();
+  });
+
+  it('a failure recorded with its error persists the class marker', async () => {
+    const c = coordinator();
+    const record = await c.recordSyncFailure({
+      error: new GmailApiError('list', 403, 'rateLimitExceeded'),
+    });
+    expect(record).toEqual({ class: 'GmailApiError', code: 'rateLimitExceeded', at: NOW });
+    expect(await c.getLastSyncError()).toEqual(record);
+  });
+
+  it('a failure recorded without the error leaves the record untouched', async () => {
+    const c = coordinator();
+    await c.recordSyncFailure();
+    expect(await c.getLastSyncError()).toBeNull();
+    await c.recordSyncFailure({ error: new Error('first') });
+    const before = await c.getLastSyncError();
+    const returned = await c.recordSyncFailure();
+    expect(await c.getLastSyncError()).toEqual(before);
+    expect(returned).toEqual(before);
+  });
+
+  it('a later failure overwrites the record with the newer class', async () => {
+    let t = NOW;
+    const c = coordinator(() => t);
+    await c.recordSyncFailure({ error: new GmailApiError('list', 403, 'rateLimitExceeded') });
+    t = NOW + 60_000;
+    await c.recordSyncFailure({ error: new GmailApiError('get', 404) });
+    expect(await c.getLastSyncError()).toEqual({ class: 'GmailApiError', code: '404', at: NOW + 60_000 });
+  });
+
+  it('survives a later success — the record is the most recent failure, not the current state', async () => {
+    const c = coordinator();
+    await c.recordSyncFailure({ error: new Error('boom') });
+    await c.recordSyncSuccess();
+    expect((await c.getSignals()).consecutiveFailures).toBe(0);
+    expect(await c.getLastSyncError()).toEqual({ class: 'Error', at: NOW });
+  });
+
+  it('purgeLocal clears the record with the rest of local state', async () => {
+    const c = coordinator();
+    await c.recordSyncFailure({ error: new Error('boom') });
+    await c.purgeLocal();
+    expect(await c.getLastSyncError()).toBeNull();
   });
 });

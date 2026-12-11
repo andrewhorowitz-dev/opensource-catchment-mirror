@@ -15,7 +15,8 @@ workers_dev = true
 
 # Observability: declared so a wrangler deploy cannot silently drop
 # the setting (observability enabled, logs enabled/persisted with
-# invocation logs, traces disabled but persisted).
+# invocation logs, traces enabled and persisted — the collector
+# annotates spans with sync context and error classes, spec §10.6).
 [observability]
 enabled = true
 head_sampling_rate = 1
@@ -27,7 +28,7 @@ persist = true
 invocation_logs = true
 
 [observability.traces]
-enabled = false
+enabled = true
 head_sampling_rate = 1
 persist = true
 

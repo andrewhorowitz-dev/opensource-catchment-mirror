@@ -50,6 +50,8 @@ import {
 import { fetchGoogleOAuthHttp } from './google-http.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
 import { buildHealth, type AccountBreakerHealth, type AccountCollationHealth } from './health.js';
+import type { LastSyncError } from '../core/sync-error.js';
+import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
 import { handleRead } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
@@ -154,6 +156,14 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
   async function fetchHandler(request: Request, env: CollectorEnv): Promise<Response> {
     const url = new URL(request.url);
     const w = wiring(env);
+    // Tracing context (§10.6): annotate the invocation's active
+    // span with the tenant and route. The per-account Object adds
+    // the account and trigger context on its own paths.
+    setSpanAttributes({
+      'tenant.id': w.cfg.tenantId,
+      'cm.route': url.pathname,
+      'trigger.kind': 'request',
+    });
     try {
       switch (url.pathname) {
         case '/': {
@@ -260,6 +270,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 lastSuccessfulSyncAt: number | null;
                 lastFailedSyncAt: number | null;
                 consecutiveFailures: number;
+                lastSyncError?: LastSyncError | null;
                 breaker?: AccountBreakerHealth;
                 collation?: AccountCollationHealth;
                 recentTombstones?: { id: string; at: number }[];
@@ -476,6 +487,15 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
     const w = wiring(env);
     await drainBatch(batch.messages, {
       async execute(message) {
+        // Tracing context (§10.6): queue work is the push-derived
+        // trigger path; the account Object adds its own context
+        // when the work reaches it.
+        setSpanAttributes({
+          'tenant.id': message.tenantId,
+          'account.id': message.accountId,
+          'trigger.kind': 'push',
+          'sync.kind': message.kind,
+        });
         const record = await w.stores.reader.registry.getAccount(message.tenantId, message.accountId);
         if (message.kind === 'purge') {
           const stub = w.accountStub(message.tenantId, message.accountId);

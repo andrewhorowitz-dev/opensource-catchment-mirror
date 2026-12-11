@@ -55,9 +55,11 @@ import {
   type CollationPolicy,
   type CollationState,
 } from './collation.js';
+import { classifySyncError, type LastSyncError } from './sync-error.js';
 
 export type { BreakerState, GateDecision } from './breaker.js';
 export { DEFAULT_BREAKER_POLICY } from './breaker.js';
+export type { LastSyncError } from './sync-error.js';
 export type { CollationGateDecision, CollationLogEntry, CollationPolicy, CollationState } from './collation.js';
 export { DEFAULT_COLLATION_POLICY } from './collation.js';
 
@@ -105,6 +107,7 @@ const REVOKED_KEY = 'revoked';
 const WINDOW_KEY = 'window';
 const TOMBSTONES_KEY = 'tombstones';
 const BREAKER_KEY = 'breaker';
+const LAST_SYNC_ERROR_KEY = 'last-sync-error';
 const COLLATION_KEY = 'collation';
 const COLLATION_LOG_KEY = 'collation-log';
 
@@ -320,7 +323,9 @@ export class AccountCoordinator {
     await this.persistCollation(collation.state, collation.entries);
   }
 
-  async recordSyncFailure(opts: { apiHealthy?: boolean } = {}): Promise<void> {
+  async recordSyncFailure(
+    opts: { apiHealthy?: boolean; error?: unknown } = {},
+  ): Promise<LastSyncError | null> {
     const signals = await this.getSignals();
     const consecutiveFailures = signals.consecutiveFailures + 1;
     await this.storage.put(SIGNALS_KEY, {
@@ -329,6 +334,21 @@ export class AccountCoordinator {
       consecutiveFailures,
       ...(opts.apiHealthy !== undefined ? { apiHealthy: opts.apiHealthy } : {}),
     });
+    // The last-sync-error record (§10.6): when the caller hands
+    // over the thrown value, persist its class marker — class
+    // name and machine code only, never the message (see
+    // src/core/sync-error.ts) — so the health surface can answer
+    // "what's the error?" A recording without the error (a caller
+    // that never had it) leaves the previous record untouched.
+    // The record is the most recent failure's: it survives later
+    // successes, like the tombstone log, so a recovered failure
+    // stays identifiable after the fact; only purge clears it.
+    // Returns the record after this call, for the tracing surface.
+    let errorRecord: LastSyncError | null = null;
+    if (opts.error !== undefined) {
+      errorRecord = { ...classifySyncError(opts.error), at: this.now() };
+      await this.storage.put(LAST_SYNC_ERROR_KEY, errorRecord);
+    }
     // The same recording drives the circuit breaker (src/core/
     // breaker.ts): backoff below the threshold, self-pause at it.
     // Every trigger path records failures through here, so the
@@ -344,6 +364,12 @@ export class AccountCoordinator {
     // point, same per-account, path-independent recording.
     const collation = applyPullFailure(await this.getCollationState(), this.now(), this.collationPolicy);
     await this.persistCollation(collation.state, collation.entries);
+    return errorRecord ?? (await this.getLastSyncError());
+  }
+
+  /** The persisted last-sync-error record (§10.6), or null when no failure has recorded one. */
+  async getLastSyncError(): Promise<LastSyncError | null> {
+    return (await this.storage.get<LastSyncError>(LAST_SYNC_ERROR_KEY)) ?? null;
   }
 
   /** The persisted circuit-breaker state for this account. */
@@ -485,6 +511,7 @@ export class AccountCoordinator {
       await this.storage.delete(SIGNALS_KEY);
       await this.storage.delete(TOMBSTONES_KEY);
       await this.storage.delete(BREAKER_KEY);
+      await this.storage.delete(LAST_SYNC_ERROR_KEY);
       await this.storage.delete(COLLATION_KEY);
       await this.storage.delete(COLLATION_LOG_KEY);
     });
