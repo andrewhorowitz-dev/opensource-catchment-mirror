@@ -44,7 +44,7 @@ export const MAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.readonly'] as
  * cover, on any path. A cursor whose position is older than this
  * is never pulled from — the sync re-anchors to one hour back
  * and pulls only that hour. This is the DEFAULT; a deployment
- * overrides it with CM_CURSOR_MAX_AGE_SECONDS (wired through
+ * overrides it with CM_CURSOR_MAX_AGE_HOURS (wired through
  * MailModuleDeps.maxPullWindowMs by the host).
  */
 export const MAX_PULL_WINDOW_MS = 60 * 60 * 1000;

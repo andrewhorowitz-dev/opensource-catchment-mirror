@@ -26,16 +26,20 @@ import type { AccountRegistry } from '../auth/oauth.js';
 /**
  * The collation scheduler state as carried on the health surface
  * (§10.5): the account's current pull window, when the next pull
- * is due, its auto-pause deadline and manual-hold flag, and the
- * most recent window transitions. Codes, counts, and timestamps
+ * is due, its manual-hold flag, the notification markers (the
+ * earliest pending arrival, the most recent arrival, the most
+ * recent pull — the probe interval's anchors), and the most
+ * recent window transitions. Codes, counts, and timestamps
  * only — a window that keeps climbing is visible here, which is
  * the point of logging every change.
  */
 export interface AccountCollationHealth {
   windowMs: number;
   nextPullAt: number;
-  pausedUntil: number | null;
   manualHold: boolean;
+  pendingNotificationAt: number | null;
+  lastNotificationAt: number | null;
+  lastPullAt: number | null;
   log: CollationLogEntry[];
 }
 
@@ -61,8 +65,8 @@ export interface AccountHealth {
   /**
    * The account's collation scheduler state (§10.5) — present
    * when the probe reports it: the current pull window, the
-   * auto-pause and manual-hold state, and the recent window
-   * transition log.
+   * manual-hold state, the notification markers, and the recent
+   * window transition log.
    */
   collation?: AccountCollationHealth;
   /**

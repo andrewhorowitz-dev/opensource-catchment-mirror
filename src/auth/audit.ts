@@ -18,6 +18,7 @@ export type AuditEventType =
   | 'revocation-freeze'
   | 'collation-hold'
   | 'collation-release'
+  | 'collation-reset'
   | 'purge-complete'
   | 'rebaseline'
   | 'unknown-user-detected';

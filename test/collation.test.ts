@@ -15,7 +15,8 @@ import { AccountCoordinator, MemoryStorage } from '../src/core/coordinator.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { MailModule, anchorQueryFor } from '../src/feeds/mail/mail.js';
 import type { GmailClient, GmailMessage, WatchState } from '../src/feeds/mail/gmail-client.js';
-import { configFromEnv } from '../src/host/config.js';
+import { configFromEnv, type CollectorEnv } from '../src/host/config.js';
+import { createCollectorWorker } from '../src/host/worker.js';
 import { InMemoryTenantStore } from '../src/store/firestore.js';
 import { createMemoryStores } from '../src/store/memory.js';
 import { NOW } from './helpers.js';
@@ -32,14 +33,18 @@ describe('collation policy transitions', () => {
     expect(state).toEqual({
       windowMs: 10 * SECOND,
       nextPullAt: 0,
-      pausedUntil: null,
       manualHold: false,
       lastReconcileAt: null,
       consecutiveErrors: 0,
+      pendingNotificationAt: null,
+      lastNotificationAt: null,
+      lastPullAt: null,
     });
+    // No activity has ever been recorded, so the probe is due:
+    // a fresh account checks in rather than waiting for a first
+    // notification that may never come.
     expect(collationGateDecision(state, NOW, DEFAULT_COLLATION_POLICY).decision).toEqual({
       allowed: true,
-      resumed: false,
     });
   });
 
@@ -59,37 +64,41 @@ describe('collation policy transitions', () => {
     });
 
     t = NOW + 10 * SECOND;
-    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true, resumed: false });
+    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true });
   });
 
   it('each failed pull steps the window up by a doubling error step', () => {
-    const first = applyPullFailure(initialCollationState(), NOW, DEFAULT_COLLATION_POLICY);
+    // A growth ratio of 2 (the pre-Dec-11 default, kept here to
+    // pin the doubling arithmetic exactly): +30s, +60s, +120s.
+    const policy = { ...DEFAULT_COLLATION_POLICY, errorGrowthRatio: 2 };
+    const first = applyPullFailure(initialCollationState(policy), NOW, policy);
     expect(first.state.windowMs).toBe(40 * SECOND);
     expect(first.state.nextPullAt).toBe(NOW + 40 * SECOND);
     expect(first.state.consecutiveErrors).toBe(1);
 
-    const second = applyPullFailure(first.state, NOW + 40 * SECOND, DEFAULT_COLLATION_POLICY);
+    const second = applyPullFailure(first.state, NOW + 40 * SECOND, policy);
     expect(second.state.windowMs).toBe(100 * SECOND);
     expect(second.state.nextPullAt).toBe(NOW + 140 * SECOND);
     expect(second.state.consecutiveErrors).toBe(2);
 
-    const third = applyPullFailure(second.state, NOW + 140 * SECOND, DEFAULT_COLLATION_POLICY);
+    const third = applyPullFailure(second.state, NOW + 140 * SECOND, policy);
     expect(third.state.windowMs).toBe(220 * SECOND);
     expect(third.state.consecutiveErrors).toBe(3);
   });
 
   it('a successful pull resets the consecutive-error count to the base step', () => {
+    // Default policy (growth ratio 1.5): +30s, then +45s.
     const first = applyPullFailure(initialCollationState(), NOW, DEFAULT_COLLATION_POLICY);
     const second = applyPullFailure(first.state, NOW, DEFAULT_COLLATION_POLICY);
-    expect(second.state.windowMs).toBe(100 * SECOND);
+    expect(second.state.windowMs).toBe(85 * SECOND);
     expect(second.state.consecutiveErrors).toBe(2);
 
     const recovered = applyPullSuccess(second.state, NOW, DEFAULT_COLLATION_POLICY);
-    expect(recovered.state.windowMs).toBe(90 * SECOND);
+    expect(recovered.state.windowMs).toBe(75 * SECOND);
     expect(recovered.state.consecutiveErrors).toBe(0);
 
     const again = applyPullFailure(recovered.state, NOW, DEFAULT_COLLATION_POLICY);
-    expect(again.state.windowMs).toBe(120 * SECOND);
+    expect(again.state.windowMs).toBe(105 * SECOND);
     expect(again.state.consecutiveErrors).toBe(1);
   });
 
@@ -160,94 +169,68 @@ describe('collation policy transitions', () => {
   });
 });
 
-describe('collation auto-pause and manual hold', () => {
-  it('auto-pauses when the default-policy window reaches 7200 seconds', async () => {
+describe('collation max window and manual hold', () => {
+  it('the window caps at the max window and never exceeds it across many errors', async () => {
+    // Pure transitions: the geometric steps (+30s, +45s, +67.5s,
+    // … at the default 1.5 ratio) climb until the window reaches
+    // the 7200-second max, and every further failure leaves it
+    // exactly there — the penalty has no separate cap; the
+    // window's cap is the only bound, and the capped window IS
+    // the pause.
+    let state = initialCollationState();
+    const seen: number[] = [];
+    for (let n = 0; n < 40; n++) {
+      state = applyPullFailure(state, NOW, DEFAULT_COLLATION_POLICY).state;
+      seen.push(state.windowMs);
+    }
+    expect(Math.max(...seen)).toBe(7200 * SECOND);
+    expect(state.windowMs).toBe(7200 * SECOND);
+    expect(state.nextPullAt).toBe(NOW + 7200 * SECOND);
+    expect(state.consecutiveErrors).toBe(40);
+
+    // The same through the coordinator's recording path.
     const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => NOW);
-
-    // The doubling steps (+30, +60, …, +1920) bring the window
-    // to 3820 seconds after seven consecutive failures — still
-    // short of the 7200-second pause threshold.
-    for (let n = 0; n < 7; n++) await coordinator.recordSyncFailure();
-    expect(await coordinator.getCollationState()).toMatchObject({
-      windowMs: 3820 * SECOND,
-      pausedUntil: null,
-    });
-
-    // The eighth failure adds +3840 seconds and crosses it.
-    await coordinator.recordSyncFailure();
-    expect(await coordinator.getCollationState()).toMatchObject({
-      windowMs: 7660 * SECOND,
-      pausedUntil: NOW + 3600 * SECOND,
-    });
-    expect((await coordinator.getCollationLog()).slice(-2)).toEqual([
-      { at: NOW, kind: 'window-up', fromMs: 3820 * SECOND, toMs: 7660 * SECOND },
-      { at: NOW, kind: 'pause-start', fromMs: 7660 * SECOND, toMs: 7660 * SECOND },
-    ]);
-    await expect(coordinator.collationGate()).resolves.toEqual({
-      allowed: false,
-      reason: 'auto-pause',
-      retryAt: NOW + 3600 * SECOND,
-    });
+    for (let n = 0; n < 40; n++) await coordinator.recordSyncFailure();
+    expect((await coordinator.getCollationState()).windowMs).toBe(7200 * SECOND);
   });
 
-  it('auto-resumes after 3600 seconds paused, returning the window to the floor', async () => {
-    let t = NOW;
-    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
-    for (let n = 0; n < 8; n++) await coordinator.recordSyncFailure();
-
-    t = NOW + 3600 * SECOND;
-    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true, resumed: true });
-    expect(await coordinator.getCollationState()).toMatchObject({
-      windowMs: 10 * SECOND,
-      nextPullAt: 0,
-      pausedUntil: null,
-      manualHold: false,
-      consecutiveErrors: 0,
-    });
-    expect((await coordinator.getCollationLog()).at(-1)).toEqual({
-      at: t,
-      kind: 'pause-resume',
-      fromMs: 7660 * SECOND,
-      toMs: 10 * SECOND,
-    });
+  it('collation state carries no auto-pause field', () => {
+    // The pause is the capped window; there is no pause state,
+    // no pause deadline, and no resume transition to carry.
+    expect(initialCollationState()).not.toHaveProperty('pausedUntil');
+    const failed = applyPullFailure(initialCollationState(), NOW, DEFAULT_COLLATION_POLICY);
+    expect(failed.state).not.toHaveProperty('pausedUntil');
+    expect(failed.entries.map((e) => e.kind)).toEqual(['window-up']);
   });
 
-  it('a manual hold blocks auto-resume until the operator releases it', async () => {
-    let t = NOW;
+  it('a manual hold blocks pulls until the operator releases it', async () => {
     const storage = new MemoryStorage();
     await storage.put('collation', {
-      windowMs: 7210 * SECOND,
-      nextPullAt: NOW + 7210 * SECOND,
-      pausedUntil: NOW + 10 * SECOND,
+      windowMs: 100 * SECOND,
+      nextPullAt: NOW - SECOND,
       manualHold: false,
       lastReconcileAt: NOW,
     } satisfies CollationState);
-    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', storage, () => t);
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', storage, () => NOW);
 
     await coordinator.setManualHold(true);
-    t = NOW + 3600 * SECOND;
     await expect(coordinator.collationGate()).resolves.toEqual({
       allowed: false,
       reason: 'manual-hold',
       retryAt: null,
     });
     expect(await coordinator.getCollationState()).toMatchObject({
-      windowMs: 7210 * SECOND,
-      pausedUntil: NOW + 10 * SECOND,
+      windowMs: 100 * SECOND,
       manualHold: true,
     });
 
     await coordinator.setManualHold(false);
-    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true, resumed: true });
-    expect(await coordinator.getCollationState()).toMatchObject({
-      windowMs: 10 * SECOND,
-      pausedUntil: null,
-      manualHold: false,
-    });
+    // The window has elapsed and no activity is on record, so
+    // the probe admits the pull the moment the hold lifts.
+    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true });
     expect((await coordinator.getCollationLog()).map((entry) => entry.kind)).toEqual([
       'hold-on',
       'hold-off',
-      'pause-resume',
     ]);
   });
 
@@ -258,10 +241,88 @@ describe('collation auto-pause and manual hold', () => {
     await first.recordSyncFailure();
     await first.recordSyncFailure();
 
-    expect((await first.getCollationState()).windowMs).toBe(100 * SECOND);
+    expect((await first.getCollationState()).windowMs).toBe(85 * SECOND);
     expect((await second.getCollationState()).windowMs).toBe(10 * SECOND);
-    await expect(second.collationGate()).resolves.toEqual({ allowed: true, resumed: false });
+    await expect(second.collationGate()).resolves.toEqual({ allowed: true });
     expect(await second.getCollationLog()).toEqual([]);
+  });
+});
+
+describe('collation notification gate', () => {
+  it('notifications collate down to the earliest pending arrival', async () => {
+    let t = NOW;
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
+
+    await coordinator.noteNotification();
+    t = NOW + 30 * SECOND;
+    await coordinator.noteNotification();
+    t = NOW + 90 * SECOND;
+    await coordinator.noteNotification();
+
+    // One marker: the earliest arrival stays pending; the
+    // most-recent stamp tracks the latest.
+    expect(await coordinator.getCollationState()).toMatchObject({
+      pendingNotificationAt: NOW,
+      lastNotificationAt: NOW + 90 * SECOND,
+    });
+  });
+
+  it('with no notification and no probe due, the gate denies as no-notification', async () => {
+    let t = NOW;
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
+    // A pull just ran (activity stamped, nothing pending) and
+    // the window has elapsed: the only missing ingredient is a
+    // reason to call out.
+    await coordinator.noteNotification();
+    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true });
+
+    t = NOW + 30 * MINUTE;
+    await expect(coordinator.collationGate()).resolves.toEqual({
+      allowed: false,
+      reason: 'no-notification',
+      retryAt: NOW + HOUR,
+    });
+    // A denial records nothing: no window move, no failure, and
+    // the pull stamp is still the admitted pull's.
+    expect(await coordinator.getCollationState()).toMatchObject({
+      windowMs: 10 * SECOND,
+      lastPullAt: NOW,
+      pendingNotificationAt: null,
+    });
+    expect(await coordinator.getCollationLog()).toEqual([]);
+  });
+
+  it('a pending notification admits a pull and is consumed by it', async () => {
+    let t = NOW;
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
+    await coordinator.recordSyncSuccess();
+
+    t = NOW + 10 * SECOND;
+    await coordinator.noteNotification();
+    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true });
+    expect(await coordinator.getCollationState()).toMatchObject({
+      pendingNotificationAt: null,
+      lastNotificationAt: NOW + 10 * SECOND,
+      lastPullAt: NOW + 10 * SECOND,
+    });
+  });
+
+  it('the probe admits a pull at or over the probe interval of silence', async () => {
+    let t = NOW;
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
+    await coordinator.noteNotification();
+    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true });
+
+    // Just under the interval: still denied.
+    t = NOW + HOUR - SECOND;
+    await expect(coordinator.collationGate()).resolves.toMatchObject({
+      allowed: false,
+      reason: 'no-notification',
+    });
+    // At the interval: the probe fires — check regardless.
+    t = NOW + HOUR;
+    await expect(coordinator.collationGate()).resolves.toEqual({ allowed: true });
+    expect((await coordinator.getCollationState()).lastPullAt).toBe(NOW + HOUR);
   });
 });
 
@@ -282,13 +343,13 @@ describe('collation configuration fallback', () => {
       CM_COLLATE_ERROR_STEP_SECONDS: '45',
       CM_COLLATE_ERROR_GROWTH_RATIO: '3',
       CM_COLLATE_RECOVERY_STEP_SECONDS: '5',
-      CM_COLLATE_PAUSE_AT_SECONDS: '7201',
-      CM_COLLATE_PAUSE_DURATION_SECONDS: '1800',
+      CM_COLLATE_MAX_WINDOW_HOURS: '3',
+      CM_COLLATE_PROBE_AFTER_HOURS: '2',
       CM_COLLATE_JITTER_MAX_SECONDS: '7',
-      CM_CURSOR_MAX_AGE_SECONDS: '1800',
+      CM_CURSOR_MAX_AGE_HOURS: '2',
       CM_PULL_BATCH_SIZE: '25',
       CM_PULL_MAX_RECORDS: '75',
-      CM_PULL_SUBBATCH_PAUSE_MS: '250',
+      CM_PULL_SUBBATCH_PAUSE_SECONDS: '2',
     });
 
     expect(cfg.collation).toEqual({
@@ -296,14 +357,14 @@ describe('collation configuration fallback', () => {
       errorStepMs: 45 * SECOND,
       errorGrowthRatio: 3,
       recoveryStepMs: 5 * SECOND,
-      pauseAtMs: 7201 * SECOND,
-      pauseDurationMs: 1800 * SECOND,
+      maxWindowMs: 3 * HOUR,
+      probeAfterMs: 2 * HOUR,
       jitterMaxMs: 7 * SECOND,
     });
-    expect(cfg.cursorMaxAgeMs).toBe(30 * MINUTE);
+    expect(cfg.cursorMaxAgeMs).toBe(2 * HOUR);
     expect(cfg.pullBatchSize).toBe(25);
     expect(cfg.pullMaxRecords).toBe(75);
-    expect(cfg.pullSubBatchPauseMs).toBe(250);
+    expect(cfg.pullSubBatchPauseMs).toBe(2000);
   });
 
   it('invalid variables fall back to the defaults and never throw', () => {
@@ -312,13 +373,13 @@ describe('collation configuration fallback', () => {
       CM_COLLATE_ERROR_STEP_SECONDS: '-3',
       CM_COLLATE_ERROR_GROWTH_RATIO: '0',
       CM_COLLATE_RECOVERY_STEP_SECONDS: '1.5',
-      CM_COLLATE_PAUSE_AT_SECONDS: '',
-      CM_COLLATE_PAUSE_DURATION_SECONDS: 'soon',
+      CM_COLLATE_MAX_WINDOW_HOURS: '',
+      CM_COLLATE_PROBE_AFTER_HOURS: 'soon',
       CM_COLLATE_JITTER_MAX_SECONDS: '-1',
-      CM_CURSOR_MAX_AGE_SECONDS: '0',
+      CM_CURSOR_MAX_AGE_HOURS: '0',
       CM_PULL_BATCH_SIZE: '0',
       CM_PULL_MAX_RECORDS: 'many',
-      CM_PULL_SUBBATCH_PAUSE_MS: '-5',
+      CM_PULL_SUBBATCH_PAUSE_SECONDS: '-5',
     });
 
     expect(cfg.collation).toEqual(DEFAULT_COLLATION_POLICY);
@@ -329,8 +390,8 @@ describe('collation configuration fallback', () => {
   });
 
   it('a fractional growth ratio is honored and a non-numeric one falls back', () => {
-    expect(configFromEnv({ CM_COLLATE_ERROR_GROWTH_RATIO: '1.5' }).collation.errorGrowthRatio).toBe(1.5);
-    expect(configFromEnv({ CM_COLLATE_ERROR_GROWTH_RATIO: 'double' }).collation.errorGrowthRatio).toBe(2);
+    expect(configFromEnv({ CM_COLLATE_ERROR_GROWTH_RATIO: '2.5' }).collation.errorGrowthRatio).toBe(2.5);
+    expect(configFromEnv({ CM_COLLATE_ERROR_GROWTH_RATIO: 'double' }).collation.errorGrowthRatio).toBe(1.5);
   });
 });
 
@@ -396,7 +457,6 @@ describe('mail pulls under collation', () => {
     await storage.put('collation', {
       windowMs: 40 * SECOND,
       nextPullAt: 0,
-      pausedUntil: null,
       manualHold: false,
       lastReconcileAt: NOW,
     } satisfies CollationState);
@@ -428,7 +488,6 @@ describe('mail pulls under collation', () => {
     await storage.put('collation', {
       windowMs: 40 * SECOND,
       nextPullAt: 0,
-      pausedUntil: null,
       manualHold: false,
       lastReconcileAt: NOW,
     } satisfies CollationState);
@@ -598,8 +657,10 @@ async function doHealth(instance: AccountSyncDO) {
     collation: {
       windowMs: number;
       nextPullAt: number;
-      pausedUntil: number | null;
       manualHold: boolean;
+      pendingNotificationAt: number | null;
+      lastNotificationAt: number | null;
+      lastPullAt: number | null;
       log: { kind: string }[];
     };
   };
@@ -625,7 +686,6 @@ describe('Durable Object collation timer', () => {
     await storage.put('collation', {
       windowMs: 10 * SECOND,
       nextPullAt: Date.now() + MINUTE,
-      pausedUntil: null,
       manualHold: false,
       lastReconcileAt: Date.now(),
     } satisfies CollationState);
@@ -652,22 +712,190 @@ describe('Durable Object collation timer', () => {
     expect((await doHealth(instance)).collation.manualHold).toBe(true);
   });
 
-  it('an alarm after an elapsed auto-pause resumes to the floor before its failed pull steps up once', async () => {
-    const { instance, storage } = makeDO();
+  it('health exposes the gate markers and no auto-pause field', async () => {
+    const { instance } = makeDO();
+    const health = await doHealth(instance);
+    expect(health.collation).not.toHaveProperty('pausedUntil');
+    expect(health.collation.pendingNotificationAt).toBeNull();
+    expect(health.collation.lastNotificationAt).toBeNull();
+    expect(health.collation.lastPullAt).toBeNull();
+  });
+});
+
+/** A Gmail fetch that counts calls by endpoint and answers empty. */
+function countingGmailFetch(counter: { watch: number; history: number; total: number }) {
+  return (async (input: unknown) => {
+    const url = String(input);
+    counter.total++;
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (url.endsWith('/users/me/watch')) {
+      counter.watch++;
+      return json({ historyId: '100', expiration: String(Date.now() + 7 * 86_400_000) });
+    }
+    if (url.endsWith('/users/me/profile')) return json({ historyId: '100', messagesTotal: 0 });
+    if (url.includes('/users/me/history')) {
+      counter.history++;
+      return json({ history: [], historyId: '100' });
+    }
+    if (url.includes('/users/me/messages')) return json({ messages: [], resultSizeEstimate: 0 });
+    return json({});
+  }) as typeof fetch;
+}
+
+async function makeCountedDO(counter: { watch: number; history: number; total: number }) {
+  const stores = createMemoryStores();
+  const vault = new TokenVault({
+    store: stores.tokenStore,
+    kekBase64: KEK,
+    exchanger: { async refresh() { return { accessToken: 'x', expiresAt: Date.now() + 3600_000 }; } },
+  });
+  await vault.putRefreshToken('tenant-1', 'sub-123', 'rt-seed');
+  const storage = new RecordingStorage();
+  const env: CoordinatorEnv = {
+    CM_TENANT_ID: 'tenant-1',
+    CM_PROJECT_ID: 'catchment-mirror-test',
+    CM_OAUTH_CLIENT_ID: 'client-1',
+    CM_OAUTH_CLIENT_SECRET: 'test-secret',
+    CM_TOKEN_KEK: KEK,
+    CM_HOSTNAME: 'collector.example.com',
+    CM_INGESTION_ENABLED: 'true',
+    __test: { stores, oauthHttp, gmailFetch: countingGmailFetch(counter) },
+  };
+  const state = { id: { name: 'tenant-1:sub-123' }, storage } as never;
+  return { instance: new AccountSyncDO(state, env), storage, stores };
+}
+
+describe('Durable Object notification gate', () => {
+  it('a timer fire with no notification and no probe due makes no Gmail call', async () => {
+    const counter = { watch: 0, history: 0, total: 0 };
+    const { instance, storage } = await makeCountedDO(counter);
+    const recent = Date.now();
     await storage.put('collation', {
-      windowMs: 7210 * SECOND,
-      nextPullAt: Date.now() - SECOND,
-      pausedUntil: Date.now() - 1,
+      windowMs: 10 * SECOND,
+      nextPullAt: 0,
       manualHold: false,
-      lastReconcileAt: null,
+      lastReconcileAt: recent,
+      pendingNotificationAt: null,
+      lastNotificationAt: recent,
+      lastPullAt: recent,
     } satisfies CollationState);
 
     await instance.alarm();
 
+    expect(counter.total).toBe(0);
     const health = await doHealth(instance);
-    expect(health.collation.windowMs).toBe(40 * SECOND);
-    expect(health.collation.pausedUntil).toBeNull();
-    expect(health.collation.log.map((entry) => entry.kind)).toContain('pause-resume');
+    expect(health.collation.windowMs).toBe(10 * SECOND);
+    expect(health.collation.lastPullAt).toBe(recent);
+  });
+
+  it('a pending notification makes the timer pull', async () => {
+    const counter = { watch: 0, history: 0, total: 0 };
+    const { instance, storage } = await makeCountedDO(counter);
+    await storage.put('collation', {
+      windowMs: 10 * SECOND,
+      nextPullAt: 0,
+      manualHold: false,
+      lastReconcileAt: Date.now(),
+      pendingNotificationAt: Date.now(),
+      lastNotificationAt: Date.now(),
+      lastPullAt: Date.now() - HOUR,
+    } satisfies CollationState);
+
+    await instance.alarm();
+
+    expect(counter.total).toBeGreaterThanOrEqual(1);
+    const health = await doHealth(instance);
+    expect(health.collation.pendingNotificationAt).toBeNull();
+    expect(health.collation.lastPullAt).toBeGreaterThan(Date.now() - MINUTE);
+  });
+
+  it('a due probe makes the timer pull without any notification', async () => {
+    const counter = { watch: 0, history: 0, total: 0 };
+    const { instance, storage } = await makeCountedDO(counter);
+    await storage.put('collation', {
+      windowMs: 10 * SECOND,
+      nextPullAt: 0,
+      manualHold: false,
+      lastReconcileAt: Date.now(),
+      pendingNotificationAt: null,
+      lastNotificationAt: null,
+      lastPullAt: Date.now() - 2 * HOUR,
+    } satisfies CollationState);
+
+    await instance.alarm();
+
+    expect(counter.total).toBeGreaterThanOrEqual(1);
+    const health = await doHealth(instance);
+    expect(health.collation.lastPullAt).toBeGreaterThan(Date.now() - MINUTE);
+  });
+
+  it('reconciliation renews the watch without a pull when nothing is pending', async () => {
+    const counter = { watch: 0, history: 0, total: 0 };
+    const { instance, storage } = await makeCountedDO(counter);
+    await storage.put('collation', {
+      windowMs: 10 * SECOND,
+      nextPullAt: 0,
+      manualHold: false,
+      lastReconcileAt: Date.now() - 2 * HOUR,
+      pendingNotificationAt: null,
+      lastNotificationAt: null,
+      lastPullAt: Date.now(),
+    } satisfies CollationState);
+
+    await instance.alarm();
+
+    // The hourly leg ran (watch renewed) but the sync leg obeyed
+    // the gate: recent activity, nothing pending, probe not due.
+    expect(counter.watch).toBe(1);
+    expect(counter.total).toBe(1);
+  });
+
+  it('the /notify route records a pending notification', async () => {
+    const { instance } = await makeCountedDO({ watch: 0, history: 0, total: 0 });
+    const res = await post(instance, '/notify');
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ kind: 'notification' });
+    const health = await doHealth(instance);
+    expect(health.collation.pendingNotificationAt).toBeGreaterThan(Date.now() - MINUTE);
+    expect(health.collation.lastNotificationAt).toBeGreaterThan(Date.now() - MINUTE);
+  });
+
+  it('the /collation-reset route restores fresh state and keeps a manual hold', async () => {
+    const { instance, storage } = await makeCountedDO({ watch: 0, history: 0, total: 0 });
+    await storage.put('collation', {
+      windowMs: 2050 * SECOND,
+      nextPullAt: Date.now() + HOUR,
+      manualHold: true,
+      lastReconcileAt: Date.now(),
+      consecutiveErrors: 11,
+      pendingNotificationAt: 123,
+      lastNotificationAt: 456,
+      lastPullAt: 789,
+    } satisfies CollationState);
+    await storage.put('signals', {
+      consecutiveFailures: 11,
+      lastSuccessAt: null,
+      lastFailureAt: NOW,
+      lastSyncError: { class: 'Error' },
+    });
+
+    const res = await post(instance, '/collation-reset');
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      kind: 'collation-reset',
+      collation: {
+        windowMs: 10 * SECOND,
+        consecutiveErrors: 0,
+        manualHold: true,
+        pendingNotificationAt: null,
+        lastPullAt: null,
+      },
+    });
+    const health = (await (await instance.fetch(new Request('https://do/health'))).json()) as {
+      consecutiveFailures: number;
+    };
+    expect(health.consecutiveFailures).toBe(0);
   });
 });
 
@@ -715,7 +943,6 @@ describe('Durable Object collation timer arming', () => {
     await storage.put('collation', {
       windowMs: 10 * SECOND,
       nextPullAt,
-      pausedUntil: null,
       manualHold: false,
       lastReconcileAt: Date.now(),
     } satisfies CollationState);
@@ -773,5 +1000,112 @@ describe('Durable Object collation timer arming', () => {
 
     expect(res.status).toBe(200);
     expect(storage.alarmAt).toBe(nextReconciliationAt);
+  });
+});
+
+describe('worker /collation/reset route', () => {
+  const OPERATOR_KEY = 'operator-secret';
+
+  function makeWorkerEnv(operatorKey?: string) {
+    const stores = createMemoryStores();
+    const storages = new Map<string, RecordingStorage>();
+    const namespace = {
+      idFromName(name: string) {
+        return { name };
+      },
+      get(id: { name: string }) {
+        let storage = storages.get(id.name);
+        if (!storage) {
+          storage = new RecordingStorage();
+          storages.set(id.name, storage);
+        }
+        const doEnv: CoordinatorEnv = {
+          CM_TENANT_ID: 'andrew',
+          CM_PROJECT_ID: 'catchment-mirror-test',
+          CM_OAUTH_CLIENT_ID: 'client-1',
+          CM_OAUTH_CLIENT_SECRET: 'secret-1',
+          CM_TOKEN_KEK: KEK,
+          CM_HOSTNAME: 'collector.example.com',
+          CM_INGESTION_ENABLED: 'true',
+          __test: { stores, oauthHttp, gmailFetch: emptyGmailFetch },
+        };
+        const instance = new AccountSyncDO({ id, storage } as never, doEnv);
+        return {
+          async fetch(input: string, init?: RequestInit): Promise<Response> {
+            return instance.fetch(new Request(input, init));
+          },
+        };
+      },
+    };
+    const env: CollectorEnv = {
+      CM_TENANT_ID: 'andrew',
+      CM_PROJECT_ID: 'catchment-mirror-test',
+      CM_OAUTH_CLIENT_ID: 'client-1',
+      CM_TOKEN_KEK: KEK,
+      CM_HOSTNAME: 'collector.example.com',
+      CM_INGESTION_ENABLED: 'true',
+      ...(operatorKey ? { CM_OPERATOR_KEY: operatorKey } : {}),
+      ACCOUNT_SYNC: namespace as never,
+      CM_QUEUE: { async send() {} } as never,
+    };
+    const handlers = createCollectorWorker({ stores: { writer: stores, reader: stores }, oauthHttp });
+    return { stores, env, handlers, storages };
+  }
+
+  function resetRequest(key?: string, accountId?: string) {
+    return new Request('https://collector.example.com/collation/reset', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(key ? { authorization: `Bearer ${key}` } : {}),
+      },
+      body: JSON.stringify(accountId ? { accountId } : {}),
+    });
+  }
+
+  it('fails closed with 503 when the operator key is not deposited', async () => {
+    const { env, handlers } = makeWorkerEnv(undefined);
+    const res = await handlers.fetch(resetRequest(OPERATOR_KEY, 'sub-1'), env);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'OPERATOR_KEY_NOT_SET' });
+  });
+
+  it('rejects a missing or wrong operator key with 401', async () => {
+    const { env, handlers } = makeWorkerEnv(OPERATOR_KEY);
+    expect((await handlers.fetch(resetRequest(undefined, 'sub-1'), env)).status).toBe(401);
+    expect((await handlers.fetch(resetRequest('not-the-key', 'sub-1'), env)).status).toBe(401);
+  });
+
+  it('returns 400 when accountId is missing', async () => {
+    const { env, handlers } = makeWorkerEnv(OPERATOR_KEY);
+    const res = await handlers.fetch(resetRequest(OPERATOR_KEY), env);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: 'BAD_REQUEST' });
+  });
+
+  it('resets the account collation to fresh state and audits it', async () => {
+    const { stores, env, handlers, storages } = makeWorkerEnv(OPERATOR_KEY);
+    const storage = new RecordingStorage();
+    storages.set('andrew:sub-1', storage);
+    await storage.put('collation', {
+      windowMs: 2050 * SECOND,
+      nextPullAt: Date.now() + HOUR,
+      manualHold: false,
+      lastReconcileAt: Date.now(),
+      consecutiveErrors: 11,
+      pendingNotificationAt: 123,
+      lastNotificationAt: 456,
+      lastPullAt: 789,
+    } satisfies CollationState);
+
+    const res = await handlers.fetch(resetRequest(OPERATOR_KEY, 'sub-1'), env);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      kind: 'collation-reset',
+      accountId: 'sub-1',
+      collation: { windowMs: 10 * SECOND, consecutiveErrors: 0, pendingNotificationAt: null },
+    });
+    const audit = await stores.auditLog.list('andrew' as never);
+    expect(audit.some((e) => e.type === 'collation-reset' && e.accountId === 'sub-1')).toBe(true);
   });
 });

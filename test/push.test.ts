@@ -43,6 +43,32 @@ describe('handlePubSubPush (§8.2)', () => {
     expect(JSON.stringify(deps.sent[0])).not.toContain('historyId');
   });
 
+  it('verified push stamps the notification on the account Object', async () => {
+    const deps = await setup(goodVerifier);
+    const notified: string[] = [];
+    const res = await handlePubSubPush(envelope('fourpshot@gmail.com'), {
+      ...deps,
+      notify: async (_tenantId: string, accountId: string) => {
+        notified.push(accountId);
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(notified).toEqual(['sub-1']);
+    expect(deps.sent).toHaveLength(1);
+  });
+
+  it('a failing notification stamp never fails the push (the queue message re-stamps on drain)', async () => {
+    const deps = await setup(goodVerifier);
+    const res = await handlePubSubPush(envelope('fourpshot@gmail.com'), {
+      ...deps,
+      notify: async () => {
+        throw new Error('do down');
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(deps.sent).toHaveLength(1);
+  });
+
   it('failed OIDC verification → identical 401, nothing enqueued', async () => {
     const deps = await setup(badVerifier);
     const res = await handlePubSubPush(envelope('fourpshot@gmail.com'), deps);
