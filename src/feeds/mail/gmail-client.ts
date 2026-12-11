@@ -62,6 +62,12 @@ export interface GmailClient {
   /** Bounded window listing used by re-baseline, e.g. query "newer_than:30d". */
   messagesList(query: string): Promise<{ messages: { id: string }[]; historyId: string }>;
   /**
+   * The mailbox's CURRENT profile historyId — metadata only. Reads
+   * no message, lists nothing: the operator cursor re-baseline
+   * adopts this value so the next sync starts from now.
+   */
+  profileHistoryId(): Promise<string>;
+  /**
    * Fetch full messages. Implementations batch or cap concurrency
    * (§3.1). Per-message 404s are reported in the result's
    * notFoundIds, never thrown; any other failure throws.

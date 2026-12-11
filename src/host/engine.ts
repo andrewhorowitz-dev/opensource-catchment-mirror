@@ -36,6 +36,14 @@ export interface AccountEngine {
   readonly coordinator: AccountCoordinator;
   /** Run one incremental mail sync (or a bounded re-baseline on 404). */
   syncMail(): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
+  /**
+   * Operator cursor re-baseline to now (fresh-start resume): adopt
+   * the mailbox's current profile historyId as the sync cursor
+   * without listing or fetching any messages, so the next sync
+   * requests only mail that arrives afterwards. Audit-logged as a
+   * re-baseline (§8.3), like every cursor re-baseline.
+   */
+  rebaselineCursorToNow(): Promise<{ historyId: string }>;
   /** Register/renew the INBOX watch if it is near expiry (§3.1). */
   ensureWatch(): Promise<void>;
   /** Stop the Gmail watch (revocation path). */
@@ -119,6 +127,17 @@ export function buildAccountEngine(deps: {
           detail: { feed: 'mail' },
         });
       }
+      return result;
+    },
+    async rebaselineCursorToNow() {
+      const result = await mail.rebaselineCursorToNow();
+      await stores.audit.append({
+        type: 'rebaseline',
+        tenantId,
+        accountId,
+        at: Date.now(),
+        detail: { feed: 'mail', via: 'operator' },
+      });
       return result;
     },
     async stopWatch() {

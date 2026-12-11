@@ -42,6 +42,12 @@ class FakeGmail implements GmailClient {
     this.listQueries.push(query);
     return this.listResult;
   }
+  profileHistoryIdResult = '3000';
+  profileHistoryIdCalls = 0;
+  async profileHistoryId() {
+    this.profileHistoryIdCalls++;
+    return this.profileHistoryIdResult;
+  }
   async getMessages(ids: string[]): Promise<GetMessagesResult> {
     if (this.fetchError) throw this.fetchError;
     return {
