@@ -9,7 +9,10 @@
  * Settled ceilings:
  *  - mail:              trimmed once 30 days old (ruled Dec 11, 2026)
  *  - completed tasks:   trimmed once 3 days old
- *  - calendar events:   trimmed once more than a week past their end
+ *  - calendar events:   no system-max ceiling — host configuration;
+ *                       Andrew's instance keeps events 30 days past
+ *                       their end (ruled Dec 12, 2026); the module
+ *                       default remains one week past the end
  *  - notes:             trimmed after 30 days unmodified
  *
  * MAIL — RULED by Andrew, Dec 11, 2026 (superseding his Nov 30, 2026
@@ -24,6 +27,21 @@
  * entry (Infinity below) and the 3-day value as the module-config
  * default, which Andrew's Nov 30, 2026 ruling adopted as the ceiling
  * before the Dec 11, 2026 ruling replaced it with 30 days.
+ *
+ * CALENDAR — RULED by Andrew, Dec 12, 2026: cached calendar events
+ * are kept 30 days past their end, matching mail's 30 days. The
+ * value is configuration, not a constant: the host sets it with the
+ * CM_CALENDAR_RETENTION_DAYS Worker variable; the module default
+ * below (RETENTION_DEFAULTS_MS) remains one week for a host that
+ * declares nothing. History: the calendar entry in the system-max
+ * table was 7 days — the module's own default, never a ruled
+ * ceiling — the same unauthorized pattern as mail's 3-day entry
+ * above. It shipped anyway, and the morning Andrew configured the
+ * ruled 30 days (Dec 12, 2026) validateHostPolicy threw at engine
+ * construction, which failed every sync and every read fill for
+ * the account (the live incident that surfaced it). Calendar
+ * therefore ships with NO system-max entry (Infinity below),
+ * exactly as mail does.
  */
 
 import type { CachedItem, FeedId } from './types.js';
@@ -31,23 +49,27 @@ import type { CachedItem, FeedId } from './types.js';
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * System-max retention per feed, in milliseconds. Mail is Infinity:
- * no system-max entry — the ruled 30-day mail retention (Andrew,
- * Dec 11, 2026) is carried by the module default below (see header).
+ * System-max retention per feed, in milliseconds. Mail and calendar
+ * are Infinity: no system-max entry — mail's ruled 30-day retention
+ * (Andrew, Dec 11, 2026) is carried by the module default below, and
+ * calendar's ruled 30 days (Andrew, Dec 12, 2026) is host
+ * configuration via CM_CALENDAR_RETENTION_DAYS (see header).
  */
 export const RETENTION_CEILINGS_MS: Readonly<Record<FeedId, number>> = {
   mail: Number.POSITIVE_INFINITY,
   tasks: 3 * DAY_MS,
-  calendar: 7 * DAY_MS,
+  calendar: Number.POSITIVE_INFINITY,
   notes: 30 * DAY_MS,
 };
 
 /**
  * Default retention per feed, applied when a host declares no limit
- * for that feed. For tasks/calendar/notes the default equals the
- * ceiling. For mail the default is 30 days — the retention Andrew
- * ruled on Dec 11, 2026 (see header note); a host overrides it with
- * the CM_MAIL_RETENTION_DAYS variable.
+ * for that feed. For tasks/notes the default equals the ceiling. For
+ * mail the default is 30 days — the retention Andrew ruled on
+ * Dec 11, 2026 (see header note); a host overrides it with the
+ * CM_MAIL_RETENTION_DAYS variable. For calendar the default remains
+ * one week; the ruled 30 days (Dec 12, 2026) is host configuration,
+ * set with CM_CALENDAR_RETENTION_DAYS.
  */
 export const RETENTION_DEFAULTS_MS: Readonly<Record<FeedId, number>> = {
   mail: 30 * DAY_MS,
