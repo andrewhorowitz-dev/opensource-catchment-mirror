@@ -64,7 +64,7 @@ async function makeSaJson(): Promise<string> {
   for (const b of der) bin += String.fromCharCode(b);
   const b64 = btoa(bin);
   const lines = b64.match(/.{1,64}/g) ?? [];
-  const pem = `-----BEGIN PRIVATE KEY-----\n${lines.join('\n')}\n-----END PRIVATE KEY-----\n`;
+  const pem = `-----BEGIN PRIVATE KEY-----\n${lines.join('\n')}\n-----END PRIVATE KEY-----\n`; // gitleaks:allow — test-only fixture: the key is generated in-test by WebCrypto above; no real key material exists in source
   return JSON.stringify({
     client_email: 'svc@test-project.iam.gserviceaccount.com',
     private_key: pem,
