@@ -246,7 +246,7 @@ Configuration — every knob is a plain (non-secret) Worker variable, read when 
 | `CM_COLLATE_MAX_WINDOW_HOURS` | 2 | The longest window an account can reach: failed pulls step the window up toward it and never past it. The capped window is the pause — there is no separate pause setting. |
 | `CM_COLLATE_PROBE_AFTER_HOURS` | 1 | The probe interval: at or over this much silence since the last activity (the later of the last pull and the last notification), a pull runs regardless of notifications. |
 | `CM_COLLATE_JITTER_MAX_SECONDS` | 5 | Upper bound of the per-fire random jitter. |
-| `CM_CURSOR_MAX_AGE_HOURS` | 1 | The §3.1 pull cap: no pull reaches back further than this. |
+| `CM_CURSOR_MAX_AGE_HOURS` | 1 | The §3.1 pull cap: no pull reaches back further than this. Fractional hours are honored (0.5 = 30 minutes); absent, unparseable, zero, negative, or below one minute falls back to the default. |
 | `CM_PULL_BATCH_SIZE` | 50 | Records per sub-batch — one Gmail request (`maxResults` on history.list and on the re-anchor messages.list). |
 | `CM_PULL_MAX_RECORDS` | 150 | Total records per pull — a ceiling, not a target; a pull ends early when the data runs out. |
 | `CM_PULL_SUBBATCH_PAUSE_SECONDS` | 1 | Pause between sub-batches of one pull (seconds). |

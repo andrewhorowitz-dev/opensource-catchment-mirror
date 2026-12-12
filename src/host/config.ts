@@ -85,7 +85,8 @@ export interface CollectorConfig {
   /**
    * The one-hour pull cap (spec §3.1) in milliseconds: no pull
    * ever reaches back further than this. From
-   * CM_CURSOR_MAX_AGE_HOURS.
+   * CM_CURSOR_MAX_AGE_HOURS; fractional hours are honored
+   * (0.5 = 30 minutes, Dec 11, 2026).
    */
   cursorMaxAgeMs: number;
   /**
@@ -166,7 +167,7 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_COLLATE_MAX_WINDOW_HOURS?: string;
   CM_COLLATE_PROBE_AFTER_HOURS?: string;
   CM_COLLATE_JITTER_MAX_SECONDS?: string;
-  /** The one-hour pull cap (spec §3.1), in hours. */
+  /** The one-hour pull cap (spec §3.1), in hours; fractions honored (0.5 = 30 min). */
   CM_CURSOR_MAX_AGE_HOURS?: string;
   /**
    * Pull-shape knobs (Dec 11, 2026) — plain vars, never secrets.
@@ -239,6 +240,23 @@ function hoursVar(raw: string | undefined, fallbackMs: number, minHours = 0): nu
 }
 
 /**
+ * Parse an hours-valued var that honors FRACTIONS into
+ * milliseconds, with fallback. The cursor cap is the one knob
+ * where a fraction is the natural way to say it (Andrew,
+ * Dec 11, 2026): 0.5 is 30 minutes, 1.5 is 90. Same
+ * never-throws rule as every knob in this file: absent,
+ * unparseable, non-finite, zero, negative, or below the
+ * one-minute floor yields the designed default.
+ */
+function fractionalHoursVar(raw: string | undefined, fallbackMs: number): number {
+  if (raw === undefined) return fallbackMs;
+  const value = Number(raw.trim());
+  if (!Number.isFinite(value) || value <= 0) return fallbackMs;
+  const ms = Math.round(value * 3_600_000);
+  return ms >= 60_000 ? ms : fallbackMs;
+}
+
+/**
  * Parse a dimensionless ratio var (the collation error growth
  * ratio). Same never-throws rule as every knob in this file:
  * absent, unparseable, non-finite, or below 1 yields the
@@ -287,7 +305,7 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     },
     ingestionEnabled: env.CM_INGESTION_ENABLED !== 'false',
     collation: collationFromEnv(env),
-    cursorMaxAgeMs: hoursVar(env.CM_CURSOR_MAX_AGE_HOURS, MAX_PULL_WINDOW_MS, 1),
+    cursorMaxAgeMs: fractionalHoursVar(env.CM_CURSOR_MAX_AGE_HOURS, MAX_PULL_WINDOW_MS),
     pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),
     pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),
     pullSubBatchPauseMs: secondsVar(env.CM_PULL_SUBBATCH_PAUSE_SECONDS, DEFAULT_PULL_SUBBATCH_PAUSE_MS),
