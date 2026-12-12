@@ -393,6 +393,34 @@ describe('collation configuration fallback', () => {
     expect(configFromEnv({ CM_COLLATE_ERROR_GROWTH_RATIO: '2.5' }).collation.errorGrowthRatio).toBe(2.5);
     expect(configFromEnv({ CM_COLLATE_ERROR_GROWTH_RATIO: 'double' }).collation.errorGrowthRatio).toBe(1.5);
   });
+
+  it('a fractional cursor max age of 0.5 hours is honored as 30 minutes', () => {
+    expect(configFromEnv({ CM_CURSOR_MAX_AGE_HOURS: '0.5' }).cursorMaxAgeMs).toBe(30 * MINUTE);
+  });
+
+  it('a non-round fractional cursor max age of 1.5 hours is honored as 90 minutes', () => {
+    expect(configFromEnv({ CM_CURSOR_MAX_AGE_HOURS: '1.5' }).cursorMaxAgeMs).toBe(90 * MINUTE);
+  });
+
+  it('an integer cursor max age is unchanged', () => {
+    expect(configFromEnv({ CM_CURSOR_MAX_AGE_HOURS: '1' }).cursorMaxAgeMs).toBe(HOUR);
+    expect(configFromEnv({ CM_CURSOR_MAX_AGE_HOURS: '3' }).cursorMaxAgeMs).toBe(3 * HOUR);
+  });
+
+  it('an invalid cursor max age falls back to the one-hour default and never throws', () => {
+    for (const raw of ['abc', '0', '-1', '', 'NaN', 'Infinity']) {
+      expect(configFromEnv({ CM_CURSOR_MAX_AGE_HOURS: raw }).cursorMaxAgeMs).toBe(HOUR);
+    }
+  });
+
+  it('the collation hour knobs stay integer-only (only the cursor knob is decimal-aware)', () => {
+    const cfg = configFromEnv({
+      CM_COLLATE_MAX_WINDOW_HOURS: '1.5',
+      CM_COLLATE_PROBE_AFTER_HOURS: '0.5',
+    });
+    expect(cfg.collation.maxWindowMs).toBe(DEFAULT_COLLATION_POLICY.maxWindowMs);
+    expect(cfg.collation.probeAfterMs).toBe(DEFAULT_COLLATION_POLICY.probeAfterMs);
+  });
 });
 
 describe('mail retention configuration (CM_MAIL_RETENTION_DAYS)', () => {
