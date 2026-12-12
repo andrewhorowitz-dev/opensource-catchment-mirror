@@ -3,6 +3,7 @@ import { InviteCodec, type GoogleOAuthHttp } from '../src/auth/oauth.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import type { CollectorEnv } from '../src/host/config.js';
 import { issueReaderKey } from '../src/host/reader-keys.js';
+import type { ClientTokenStore } from '../src/host/client-tokens.js';
 import { createCollectorWorker } from '../src/host/worker.js';
 import { createMemoryStores, type MemoryStores } from '../src/store/memory.js';
 
@@ -209,6 +210,87 @@ async function setup(extraEnv: Partial<CoordinatorEnv> = {}) {
   const runAlarm = () => fireAlarm(`${TENANT}:${SUB}`);
   const { key: readerKey } = await issueReaderKey(stores.readerKeyStore, TENANT, 'test-reader');
   return { stores, env, handlers, runAlarm, readerKey, gmailCalls: gmail.calls, calendarCalls: calendar.calls };
+}
+
+/**
+ * A client-token store that reads through but refuses every
+ * write — the shape of the production READER bundle, whose
+ * Firestore client (CM_READER_SA_KEY) cannot write. Token
+ * issuance writes, so any route wired to this bundle for its
+ * clientTokenStore fails the way production failed on
+ * Dec 12, 2026 (POST /authenticate → 500).
+ */
+function readOnlyClientTokenStore(inner: ClientTokenStore): ClientTokenStore {
+  const refuse = () => {
+    throw new Error('reader bundle is read-only: client-token writes are refused');
+  };
+  return {
+    putClientToken: refuse,
+    putClientSession: refuse,
+    revokeClientToken: refuse,
+    findClientToken: (t, id) => inner.findClientToken(t, id),
+    findClientSession: (t, id) => inner.findClientSession(t, id),
+  };
+}
+
+/**
+ * setup() with DISTINGUISHABLE store bundles, as production
+ * wires them: the account Object and the worker's writer bundle
+ * share the writable (ingest) stores; the reader bundle is a
+ * separate store set whose clientTokenStore refuses writes.
+ * The reader key is issued into the READER bundle (reader-key
+ * resolution reads it there).
+ */
+async function setupSplitBundles() {
+  const writerStores: MemoryStores = createMemoryStores();
+  const readerStores: MemoryStores = createMemoryStores();
+  const readerBundle: MemoryStores = {
+    ...readerStores,
+    clientTokenStore: readOnlyClientTokenStore(readerStores.clientTokenStore),
+  };
+  const gmail = makeGmailFetch();
+  const calendar = makeCalendarFetch();
+  const doEnv: CoordinatorEnv = {
+    CM_TENANT_ID: TENANT,
+    CM_PROJECT_NUMBER: '433340300416',
+    CM_PROJECT_ID: 'catchment-mirror-test',
+    CM_OAUTH_CLIENT_ID: 'client-1',
+    CM_OAUTH_CLIENT_SECRET: 'secret-1',
+    CM_TOKEN_KEK: KEK,
+    CM_OPERATOR_KEY: OPERATOR_KEY,
+    CM_HOSTNAME: 'collector.example.com',
+    CM_TOPIC_ID: 'cm-gmail-events',
+    CM_INGESTION_ENABLED: 'true',
+    CM_COLLATE_FLOOR_SECONDS: '0',
+    __test: { stores: writerStores, oauthHttp, gmailFetch: gmail.fetchFn, calendarFetch: calendar.fetchFn },
+  };
+  const { namespace, fireAlarm } = makeNamespace(doEnv);
+  const env: CollectorEnv = {
+    ...doEnv,
+    ACCOUNT_SYNC: namespace as never,
+  };
+  const handlers = createCollectorWorker({
+    stores: { writer: writerStores, reader: readerBundle },
+    oauthHttp,
+    knownEmails: [EMAIL],
+    verifier: {
+      async verify(authorization) {
+        if (!authorization) throw new Error('missing');
+        return { email: 'cm-pubsub-push@catchment-mirror-test.iam.gserviceaccount.com' };
+      },
+    },
+  });
+  const runAlarm = () => fireAlarm(`${TENANT}:${SUB}`);
+  const { key: readerKey } = await issueReaderKey(readerStores.readerKeyStore, TENANT, 'test-reader');
+  return {
+    stores: writerStores,
+    env,
+    handlers,
+    runAlarm,
+    readerKey,
+    gmailCalls: gmail.calls,
+    calendarCalls: calendar.calls,
+  };
 }
 
 async function bindAccount(ctx: Awaited<ReturnType<typeof setup>>) {
@@ -438,6 +520,28 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
       ctx.env,
     );
     expect(res.status).toBe(401);
+  });
+
+  it('regression (Dec 12, 2026): authenticate + read succeed with a read-only reader bundle — client-token records are written through the writer bundle', async () => {
+    const ctx = await setupSplitBundles();
+    await bindAccount(ctx);
+    await ctx.runAlarm();
+
+    // With the reader bundle wired as the token store (the bug),
+    // issuance's first write throws and this returns 500.
+    const auth = await authenticate(ctx);
+    const read = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.clientToken}` },
+        body: JSON.stringify({ feed: 'mail', accountId: SUB, clientId: auth.clientId }),
+      }),
+      ctx.env,
+    );
+    expect(read.status).toBe(200);
+    const body = (await read.json()) as { kind: string; items: { id: string }[] };
+    expect(body.kind).toBe('answer');
+    expect(body.items.map((i) => i.id)).toEqual(['msg-1']);
   });
 
   it('connect start without an invite is a 400; unknown route is a 404', async () => {

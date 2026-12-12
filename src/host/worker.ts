@@ -297,7 +297,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           return handleAuthenticate(request, {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
-            clientTokenStore: w.stores.reader.clientTokenStore,
+            clientTokenStore: w.stores.writer.clientTokenStore,
             auditLog: w.stores.writer.auditLog,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
@@ -310,7 +310,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           return handleRead(request, {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
-            clientTokenStore: w.stores.reader.clientTokenStore,
+            clientTokenStore: w.stores.writer.clientTokenStore,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
             readKeyPair: () => readKeyPair(w.secrets),
@@ -322,7 +322,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           return handleReadStream(request, {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
-            clientTokenStore: w.stores.reader.clientTokenStore,
+            clientTokenStore: w.stores.writer.clientTokenStore,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
             readKeyPair: () => readKeyPair(w.secrets),
