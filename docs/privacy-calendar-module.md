@@ -123,7 +123,7 @@ before anything syncs.
 ## Website disclosure addition — DRAFT for review, not published
 
 The block below is the proposed addition to the Catchment Mirror
-section of https://andrewdhorowitz.dev/privacy. Per §16 it is
+section of the operator's published privacy page. Per §16 it is
 published in the same pass as the Phase 2 deployment — when
 calendar collection begins — not before. It has **not** been
 published by the change that introduced this file.
