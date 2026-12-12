@@ -16,6 +16,7 @@
  *   GET  /health                  freshness verdict + signals + collation
  *   POST /sync {kind}             kind: sync | reconcile | renew-watch | purge
  *   POST /read {feed}             the §11 read contract for one feed
+ *   POST /read/stream {feed, since}  the §11 streaming read (SSE)
  *   POST /notify                  record a change notification's arrival
  *   POST /revoke                  freeze the account (§9.4)
  *   POST /cursor-rebaseline       operator cursor re-baseline to now
@@ -59,6 +60,8 @@ import { AccountCoordinator, RECONCILE_INTERVAL_MS, type KeyValueStorage } from 
 import { collationJitterMs, probeDueAt } from './collation.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
+import { StreamReadService } from './stream-read.js';
+import { streamReadResponse } from './stream-response.js';
 import { isReadContractError } from './errors.js';
 import type { RetentionPolicy } from './retention.js';
 import type { AccountId, FeedId, TenantId } from './types.js';
@@ -114,6 +117,7 @@ export class AccountSyncDO implements DurableObject {
   private readonly coordinator: AccountCoordinator;
   private engine: AccountEngine | null = null;
   private readService: ReadService | null = null;
+  private streamReadService: StreamReadService | null = null;
   private stores: FirestoreStores | null = null;
   /**
    * TEMPORARY diagnostic (Nov 30, 2026): the sanitized description
@@ -163,9 +167,19 @@ export class AccountSyncDO implements DurableObject {
   }
 
   /** Lazily build the wiring (needs env secrets at call time). */
-  private wiring(): { engine: AccountEngine; readService: ReadService; stores: FirestoreStores } {
-    if (this.engine && this.readService && this.stores) {
-      return { engine: this.engine, readService: this.readService, stores: this.stores };
+  private wiring(): {
+    engine: AccountEngine;
+    readService: ReadService;
+    streamReadService: StreamReadService;
+    stores: FirestoreStores;
+  } {
+    if (this.engine && this.readService && this.streamReadService && this.stores) {
+      return {
+        engine: this.engine,
+        readService: this.readService,
+        streamReadService: this.streamReadService,
+        stores: this.stores,
+      };
     }
     const cfg = configFromEnv(this.env);
     const secrets = secretsFromEnv(this.env);
@@ -213,9 +227,10 @@ export class AccountSyncDO implements DurableObject {
       ...(this.env.__test?.gmailFetch ? { fetchFn: this.env.__test.gmailFetch } : {}),
       ...(this.env.__test?.calendarFetch ? { calendarFetchFn: this.env.__test.calendarFetch } : {}),
     });
-    this.readService = new ReadService({
-      coordinator: this.coordinator,
-      fill: async (feed) => {
+    // The one fill both read shapes share (§11): a read that finds
+    // the cache wanting pulls the feed it asked for, through the
+    // sync gate, with failures recorded exactly like any sync's.
+    const fill = async (feed: FeedId) => {
         // Read fills are automatic attempts too: the same sync
         // gate applies. A gated fill is not an error and records
         // no failure — the read is served from whatever the cache
@@ -251,9 +266,15 @@ export class AccountSyncDO implements DurableObject {
           await this.stashDebugError(err);
           throw err;
         }
-      },
-    });
-    return { engine: this.engine, readService: this.readService, stores };
+    };
+    this.readService = new ReadService({ coordinator: this.coordinator, fill });
+    this.streamReadService = new StreamReadService({ coordinator: this.coordinator, fill });
+    return {
+      engine: this.engine,
+      readService: this.readService,
+      streamReadService: this.streamReadService,
+      stores,
+    };
   }
 
   /**
@@ -601,6 +622,42 @@ export class AccountSyncDO implements DurableObject {
             }
             throw err;
           }
+        }
+        case '/read/stream': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          const body = (await request.json().catch(() => ({}))) as {
+            feed?: FeedId;
+            since?: number;
+            follow?: boolean;
+            thin?: boolean;
+          };
+          if (!body.feed) return Response.json({ error: 'feed required' }, { status: 400 });
+          const feed = body.feed;
+          const follow = body.follow === true;
+          const thin = body.thin === true;
+          const since =
+            typeof body.since === 'number' && Number.isFinite(body.since) && body.since > 0
+              ? Math.floor(body.since)
+              : 0;
+          const { streamReadService } = this.wiring();
+          // The pre-stream refusal is the plain contract, exactly
+          // like /read's: a down feed answers the error JSON and no
+          // stream opens. Anything that fails AFTER this point is
+          // the stream's terminal error event (§11 addition).
+          try {
+            await streamReadService.preflight(feed);
+          } catch (err) {
+            if (isReadContractError(err)) {
+              if (debugSyncErrorsEnabled(this.env) && this.debugLastSyncError) {
+                return Response.json({ kind: 'error', code: err.code, debug: this.debugLastSyncError });
+              }
+              return Response.json({ kind: 'error', code: err.code });
+            }
+            throw err;
+          }
+          return streamReadResponse((sink) =>
+            streamReadService.stream(feed, since, sink, { follow, thin }),
+          );
         }
         case '/collation-hold': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });

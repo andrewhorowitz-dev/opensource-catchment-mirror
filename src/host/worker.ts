@@ -10,6 +10,7 @@
  *   POST /pubsub/push       Pub/Sub push webhook (OIDC-verified)
  *   POST /calendar/notify   Calendar channel webhook (§3.2; verified against stored registrations)
  *   POST /read              the §11 reader API (reader-key auth)
+ *   POST /read/stream       the §11 streaming read — point-in-time, SSE (reader-key auth)
  *   GET  /health            health surface (reader-key auth)
  *   POST /revoke            revoke an account (operator-key auth)
  *   POST /cursors/rebaseline  re-baseline an account's sync cursor to now (operator-key auth)
@@ -57,7 +58,7 @@ import type { LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
 import { handleCalendarWebhook } from './calendar-webhook.js';
-import { handleRead } from './reader.js';
+import { handleRead, handleReadStream } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
 
 export interface CollectorWorkerDeps {
@@ -274,6 +275,16 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
         case '/read': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           return handleRead(request, {
+            cfg: w.cfg,
+            readerKeyStore: w.stores.reader.readerKeyStore,
+            tenantIds: [w.cfg.tenantId],
+            accountStub: w.accountStub,
+            debugSyncErrors: debugSyncErrorsEnabled(env),
+          });
+        }
+        case '/read/stream': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          return handleReadStream(request, {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
             tenantIds: [w.cfg.tenantId],
