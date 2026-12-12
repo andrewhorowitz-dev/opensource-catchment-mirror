@@ -243,6 +243,20 @@ async function bindAccount(ctx: Awaited<ReturnType<typeof setup>>) {
 }
 
 describe('collector worker — end to end (fakes at every boundary)', () => {
+  /** Token-first step 1 (§11.2): the reader key exchanges for a client token at /authenticate. */
+  async function authenticate(ctx: Awaited<ReturnType<typeof setup>>) {
+    const res = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/authenticate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
+        body: JSON.stringify({}),
+      }),
+      ctx.env,
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as { clientId: string; clientToken: string };
+  }
+
   it('bind → reconcile backfill → read answer → push sync → health → revoke purge', async () => {
     const ctx = await setup();
     await bindAccount(ctx);
@@ -251,12 +265,13 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     // reconciliation legs and the initial backfill pull (a fresh
     // account is probe-due immediately).
     await ctx.runAlarm();
+    const auth = await authenticate(ctx);
     const read = () =>
       ctx.handlers.fetch(
         new Request('https://collector.example.com/read', {
           method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
-          body: JSON.stringify({ feed: 'mail', accountId: SUB }),
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.clientToken}` },
+          body: JSON.stringify({ feed: 'mail', accountId: SUB, clientId: auth.clientId }),
         }),
         ctx.env,
       );
@@ -381,11 +396,12 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     await ctx.runAlarm();
     expect(ctx.calendarCalls.some((u) => u.includes('/calendars/cal-primary/events'))).toBe(true);
 
+    const auth = await authenticate(ctx);
     const read = await ctx.handlers.fetch(
       new Request('https://collector.example.com/read', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
-        body: JSON.stringify({ feed: 'calendar', accountId: SUB }),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.clientToken}` },
+        body: JSON.stringify({ feed: 'calendar', accountId: SUB, clientId: auth.clientId }),
       }),
       ctx.env,
     );
@@ -411,7 +427,7 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     expect(await ctx.stores.tokenStore.getTokenRecord(TENANT, SUB)).toBeDefined();
   });
 
-  it('read without a reader key is an identical 401', async () => {
+  it('read without a client token is an identical 401', async () => {
     const ctx = await setup();
     const res = await ctx.handlers.fetch(
       new Request('https://collector.example.com/read', {

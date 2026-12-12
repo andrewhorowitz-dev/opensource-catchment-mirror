@@ -74,12 +74,24 @@ describe('HttpReaderApi fetch invocation (workerd receiver rule)', () => {
   it('invokes fetch with a bare receiver, never as a client method', async () => {
     // workerd's fetch throws "Illegal invocation" when its receiver
     // is a random object; Node's ignores it (Nov 30, 2026 fault).
-    const fetchFn = function (this: unknown) {
+    // The stub serves the token-first flow (§11.2): /authenticate
+    // mints the client token, /read answers under it.
+    const fetchFn = function (this: unknown, url?: unknown) {
       if (this !== undefined && this !== globalThis) {
         throw new TypeError("Illegal invocation: function called with incorrect `this` reference.");
       }
+      const payload = String(url).includes('/authenticate')
+        ? {
+            kind: 'authenticated',
+            clientId: 'client-1',
+            clientToken: 'cmc_test-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            sessionId: 'cms_test-session',
+            serverPublicKey: null,
+          }
+        : { kind: 'answer', items: [] };
       return Promise.resolve(
-        new Response(JSON.stringify({ kind: 'answer', items: [] }), {
+        new Response(JSON.stringify(payload), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         }),

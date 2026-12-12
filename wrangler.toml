@@ -79,6 +79,16 @@ CM_CALENDAR_STATE = "off"
 # the forward edge (e.g. 365) caches a year of upcoming events.
 CM_CALENDAR_WINDOW_BACK_DAYS = "30"
 CM_CALENDAR_WINDOW_FORWARD_DAYS = "30"
+# Client-token lifetime for the token-first read API (§11.2), in
+# whole minutes: POST /authenticate issues tokens that live this
+# long. Default 60 when unset.
+CM_CLIENT_TOKEN_TTL_MINUTES = "60"
+# The read-encryption pair's PUBLIC half (§11.2): base64url raw
+# uncompressed P-256 point. It is public — a plain variable is
+# fine — and POST /authenticate serves it to authenticated
+# callers. Placeholder below (not a real key); a deployment sets
+# its own value alongside the private half's secret deposit.
+CM_STREAM_PUBLIC_KEY = ""
 
 # Secrets — deposited at deploy time via `wrangler secret put`, NEVER
 # committed:
@@ -87,3 +97,8 @@ CM_CALENDAR_WINDOW_FORWARD_DAYS = "30"
 #   CM_INGEST_SA_KEY        cm-ingest-writer service-account key JSON
 #   CM_READER_SA_KEY        cm-reader service-account key JSON
 #   CM_OPERATOR_KEY         operator credential for the destructive /revoke endpoint
+#   CM_STREAM_PRIVATE_KEY   the read-encryption pair's private half (§11.2):
+#                           base64url PKCS#8 DER. Set ONCE by the operator;
+#                           deploy tooling must OMIT it from config PATCH
+#                           bodies so it survives deploys, and no read-back
+#                           ever returns it.

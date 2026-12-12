@@ -11,6 +11,7 @@ import type { TokenRecordStore } from '../auth/token-vault.js';
 import type { TenantStore } from '../store/firestore.js';
 import type { CalendarStateStore } from '../store/calendar-state.js';
 import type { ReaderKeyStore } from './reader-keys.js';
+import type { ClientTokenStore } from './client-tokens.js';
 
 export interface StoreBundle {
   tenantStore: TenantStore;
@@ -19,6 +20,8 @@ export interface StoreBundle {
   registry: AccountRegistry;
   auditLog: AuditLog;
   readerKeyStore: ReaderKeyStore;
+  /** Short-lived client tokens issued by /authenticate (§11.2). */
+  clientTokenStore: ClientTokenStore;
   /** Per-calendar sync state (syncTokens + channel registrations), Phase 2. */
   calendarStateStore: CalendarStateStore;
 }

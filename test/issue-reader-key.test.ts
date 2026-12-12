@@ -219,6 +219,7 @@ describe('issueFirstReaderKey (issuance through the repo’s own path)', () => {
     const droppingStore = {
       putReaderKey: async () => {},
       findReaderKeyByHash: async () => undefined,
+      findReaderKeyById: async () => undefined,
       listReaderKeys: async () => [],
     };
     await expect(issueFirstReaderKey(droppingStore)).rejects.toBeInstanceOf(ReaderKeyIssueError);
@@ -303,6 +304,7 @@ describe('issueLabeledReaderKey (additional labels)', () => {
     const droppingStore = {
       putReaderKey: async () => {},
       findReaderKeyByHash: async () => undefined,
+      findReaderKeyById: async () => undefined,
       listReaderKeys: async () => [],
     };
     await expect(

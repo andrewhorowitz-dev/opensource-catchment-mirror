@@ -25,6 +25,7 @@ export interface ReaderKeyRecord {
 export interface ReaderKeyStore {
   putReaderKey(tenantId: TenantId, record: ReaderKeyRecord): Promise<void>;
   findReaderKeyByHash(tenantId: TenantId, keyHash: string): Promise<ReaderKeyRecord | undefined>;
+  findReaderKeyById(tenantId: TenantId, keyId: string): Promise<ReaderKeyRecord | undefined>;
   listReaderKeys(tenantId: TenantId): Promise<ReaderKeyRecord[]>;
 }
 
@@ -42,6 +43,9 @@ export class MemoryReaderKeyStore implements ReaderKeyStore {
       if (k.startsWith(`${t}/`) && r.keyHash === keyHash) return r;
     }
     return undefined;
+  }
+  async findReaderKeyById(t: TenantId, keyId: string) {
+    return this.map.get(this.key(t, keyId));
   }
   async listReaderKeys(t: TenantId) {
     return [...this.map.entries()]

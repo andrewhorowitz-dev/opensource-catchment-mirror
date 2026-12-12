@@ -60,8 +60,14 @@ import { AccountCoordinator, RECONCILE_INTERVAL_MS, type KeyValueStorage } from 
 import { collationJitterMs, probeDueAt } from './collation.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
-import { StreamReadService } from './stream-read.js';
-import { createStreamEncryption, validateClientPublicKey } from './stream-encrypt.js';
+import { StreamReadService, type SessionEnding } from './stream-read.js';
+import {
+  createReadEncryption,
+  loadReadKeyPair,
+  validateClientPublicKey,
+  type ReadEncryption,
+  type ReadKeyPair,
+} from './read-encrypt.js';
 import { streamReadResponse } from './stream-response.js';
 import { isReadContractError } from './errors.js';
 import type { RetentionPolicy } from './retention.js';
@@ -78,6 +84,7 @@ import {
   type CollectorEnv,
 } from '../host/config.js';
 import { createFirestoreStores } from '../store/firestore-rest.js';
+import { isClientSessionLive } from '../host/client-tokens.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from '../host/debug-error.js';
 import { classifySyncError } from './sync-error.js';
 import { recordSpanSyncError, setSpanAttributes } from '../host/tracing.js';
@@ -120,6 +127,44 @@ export class AccountSyncDO implements DurableObject {
   private readService: ReadService | null = null;
   private streamReadService: StreamReadService | null = null;
   private stores: FirestoreStores | null = null;
+  /**
+   * The stored read-encryption pair (§11.2), loaded once per
+   * Object instance from the secret slots; undefined is a real
+   * outcome (no pair deposited) and is cached the same way.
+   */
+  private readKeyPairPromise: Promise<ReadKeyPair | undefined> | null = null;
+
+  /** Load (once) the deposited read-encryption pair from this Object's env. */
+  private readKeyPair(): Promise<ReadKeyPair | undefined> {
+    if (!this.readKeyPairPromise) {
+      const secrets = secretsFromEnv(this.env);
+      this.readKeyPairPromise = loadReadKeyPair(secrets.streamPrivateKey, secrets.streamPublicKey);
+    }
+    return this.readKeyPairPromise;
+  }
+
+  /**
+   * Build one request's sealer (§11.2) from the stored pair and
+   * the caller's validated ephemeral public key — or return
+   * undefined when no pair is deposited, which the read routes
+   * turn into the plain SOMETHING_WORSE refusal (an encrypted
+   * request is never silently served in the clear).
+   */
+  private async readEncryption(args: {
+    clientPublicKey: Uint8Array;
+    clientId: string;
+    feed: FeedId;
+  }): Promise<ReadEncryption | undefined> {
+    const pair = await this.readKeyPair();
+    if (!pair) return undefined;
+    return createReadEncryption({
+      keyPair: pair,
+      clientPublicKey: args.clientPublicKey,
+      clientId: args.clientId,
+      accountId: this.accountId,
+      feed: args.feed,
+    });
+  }
   /**
    * TEMPORARY diagnostic (Nov 30, 2026): the sanitized description
    * of the most recent fill failure, surfaced on the /read error
@@ -605,12 +650,46 @@ export class AccountSyncDO implements DurableObject {
         }
         case '/read': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
-          const body = (await request.json().catch(() => ({}))) as { feed?: FeedId };
+          const body = (await request.json().catch(() => ({}))) as {
+            feed?: FeedId;
+            encrypt?: boolean;
+            clientPublicKey?: string;
+            clientId?: string;
+          };
           if (!body.feed) return Response.json({ error: 'feed required' }, { status: 400 });
+          // Encryption opt-in (§11.2): the reader layer validated
+          // the consumer's ephemeral public key and the deposited
+          // pair before forwarding; the checks repeat here so this
+          // route never seals under an unvalidated key or serves
+          // an encrypted request in the clear when the pair is
+          // gone. The answer's items are sealed in place (envelope
+          // clear, body sealed) exactly as the stream's are.
+          let encryption: ReadEncryption | undefined;
+          if (body.encrypt === true) {
+            const clientPublicKey = await validateClientPublicKey(body.clientPublicKey);
+            if (!clientPublicKey || typeof body.clientId !== 'string') {
+              return Response.json({ error: 'clientPublicKey required' }, { status: 400 });
+            }
+            try {
+              encryption = await this.readEncryption({
+                clientPublicKey,
+                clientId: body.clientId,
+                feed: body.feed,
+              });
+            } catch {
+              return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' });
+            }
+            if (!encryption) {
+              return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' });
+            }
+          }
           const { readService } = this.wiring();
           try {
             const items = await readService.read(body.feed);
-            return Response.json({ kind: 'answer', items });
+            if (!encryption) return Response.json({ kind: 'answer', items });
+            const sealed: unknown[] = [];
+            for (const item of items) sealed.push(await encryption.sealItem(item));
+            return Response.json({ kind: 'answer', items: sealed });
           } catch (err) {
             if (isReadContractError(err)) {
               // TEMPORARY diagnostic (Nov 30, 2026): while the gate
@@ -633,29 +712,72 @@ export class AccountSyncDO implements DurableObject {
             thin?: boolean;
             encrypt?: boolean;
             clientPublicKey?: string;
-            readerKeyHash?: string;
+            clientId?: string;
+            sessionExpiresAt?: number;
           };
           if (!body.feed) return Response.json({ error: 'feed required' }, { status: 400 });
           const feed = body.feed;
           const follow = body.follow === true;
           const thin = body.thin === true;
-          // Encryption opt-in (§11.1): the reader layer has already
+          // Encryption opt-in (§11.2): the reader layer has already
           // validated the consumer's ephemeral public key and 400'd
           // a bad one; the checks repeat here so this route never
-          // seals under an unvalidated key or a missing hash.
+          // seals under an unvalidated key.
           const encrypt = body.encrypt === true;
           let clientPublicKey: Uint8Array | undefined;
           if (encrypt) {
             clientPublicKey = await validateClientPublicKey(body.clientPublicKey);
-            if (!clientPublicKey || typeof body.readerKeyHash !== 'string') {
+            if (!clientPublicKey || typeof body.clientId !== 'string') {
               return Response.json({ error: 'clientPublicKey required' }, { status: 400 });
             }
           }
+          // The session bound (§11.2): a follow ends at the client
+          // token's expiry when that precedes its own bound.
+          const followUntilMs =
+            typeof body.sessionExpiresAt === 'number' && Number.isFinite(body.sessionExpiresAt)
+              ? body.sessionExpiresAt
+              : undefined;
           const since =
             typeof body.since === 'number' && Number.isFinite(body.since) && body.since > 0
               ? Math.floor(body.since)
               : 0;
-          const { streamReadService } = this.wiring();
+          const { streamReadService, stores } = this.wiring();
+          // Service-side endings (§11.2): before every push sweep
+          // the stream probes why the service might end it, and
+          // ends as done with the truthful reason — 'revoked' (the
+          // client record, its session, or its reader is gone or
+          // revoked), 'service-off' (ingestion or this feed was
+          // switched off), or 'key-rotated' (the deposited public
+          // key changed under an encrypted stream, which cannot
+          // continue under the old pair). Only when a clientId
+          // crossed — the reader layer always sends one.
+          const openedPairPublic = encrypt ? secretsFromEnv(this.env).streamPublicKey : undefined;
+          const sessionEnding: (() => Promise<SessionEnding | undefined>) | undefined =
+            typeof body.clientId === 'string'
+              ? async () => {
+                  if (
+                    !(await isClientSessionLive(
+                      stores.clientTokenStore,
+                      stores.readerKeyStore,
+                      this.tenantId,
+                      body.clientId as string,
+                    ))
+                  ) {
+                    return 'revoked';
+                  }
+                  const cfgNow = configFromEnv(this.env);
+                  if (!cfgNow.ingestionEnabled) return 'service-off';
+                  if (feed === 'mail' && cfgNow.mailState === 'off') return 'service-off';
+                  if (feed === 'calendar' && cfgNow.calendarState === 'off') return 'service-off';
+                  if (
+                    openedPairPublic !== undefined &&
+                    secretsFromEnv(this.env).streamPublicKey !== openedPairPublic
+                  ) {
+                    return 'key-rotated';
+                  }
+                  return undefined;
+                }
+              : undefined;
           // The pre-stream refusal is the plain contract, exactly
           // like /read's: a down feed answers the error JSON and no
           // stream opens. Anything that fails AFTER this point is
@@ -671,18 +793,18 @@ export class AccountSyncDO implements DurableObject {
             }
             throw err;
           }
-          // The handshake runs after the pre-stream refusal point
-          // and before the stream opens: a handshake failure is
-          // still the plain pre-stream error contract, and the
-          // key-exchange event is the stream's first frame.
+          // The encryption setup runs after the pre-stream refusal
+          // point and before the stream opens: a failure (pair not
+          // deposited, derivation error) is still the plain
+          // pre-stream error contract. No handshake crosses the
+          // stream — the stored pair (§11.2) is the server side.
           let encryption;
           if (encrypt) {
             try {
-              encryption = await createStreamEncryption({
+              encryption = await this.readEncryption({
                 clientPublicKey: clientPublicKey as Uint8Array,
-                accountId: this.accountId,
+                clientId: body.clientId as string,
                 feed,
-                readerKeyHash: body.readerKeyHash as string,
               });
             } catch (err) {
               if (debugSyncErrorsEnabled(this.env) && this.debugLastSyncError) {
@@ -690,9 +812,19 @@ export class AccountSyncDO implements DurableObject {
               }
               return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' });
             }
+            if (!encryption) {
+              return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' });
+            }
           }
           return streamReadResponse(
-            (sink) => streamReadService.stream(feed, since, sink, { follow, thin }),
+            (sink) =>
+              streamReadService.stream(feed, since, sink, {
+                follow,
+                thin,
+                followUntilMs,
+                sessionClientId: typeof body.clientId === 'string' ? body.clientId : undefined,
+                sessionEnding,
+              }),
             { encryption },
           );
         }

@@ -8,6 +8,7 @@ import {
 } from '../src/host/debug-error.js';
 import { handleRead } from '../src/host/reader.js';
 import { createMemoryStores } from '../src/store/memory.js';
+import { issueClientToken, startClientSession } from '../src/host/client-tokens.js';
 import { issueReaderKey } from '../src/host/reader-keys.js';
 import { configFromEnv } from '../src/host/config.js';
 
@@ -199,16 +200,28 @@ describe('DO diagnostic surface', () => {
 
 async function readWithStub(debugField: string | undefined, gate: boolean) {
   const stores = createMemoryStores();
-  const { key } = await issueReaderKey(stores.readerKeyStore, 'andrew', 'test');
+  const { record } = await issueReaderKey(stores.readerKeyStore, 'andrew', 'test');
+  // Token-first (§11.2): the read presents a client token issued
+  // under the reader key, never the key itself.
+  const sessionId = await startClientSession(stores.clientTokenStore, 'andrew', record);
+  const { clientToken, record: tokenRecord } = await issueClientToken(
+    stores.clientTokenStore,
+    'andrew',
+    record,
+    60 * 60 * 1000,
+    sessionId,
+  );
   const cfg = configFromEnv({ CM_TENANT_ID: 'andrew', CM_INGESTION_ENABLED: 'true' });
   const request = new Request('https://collector.example.com/read', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-    body: JSON.stringify({ feed: 'mail', accountId: 'sub-1' }),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${clientToken}` },
+    body: JSON.stringify({ feed: 'mail', accountId: 'sub-1', clientId: tokenRecord.clientId }),
   });
   return handleRead(request, {
     cfg,
     readerKeyStore: stores.readerKeyStore,
+    clientTokenStore: stores.clientTokenStore,
+    readKeyPair: async () => undefined,
     tenantIds: ['andrew'],
     accountStub: () => ({
       fetch: async () =>

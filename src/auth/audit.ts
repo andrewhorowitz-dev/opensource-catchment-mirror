@@ -22,6 +22,7 @@ export type AuditEventType =
   | 'purge-complete'
   | 'rebaseline'
   | 'calendar-probe'
+  | 'client-session-claim'
   | 'unknown-user-detected';
 
 export interface AuditEvent {
