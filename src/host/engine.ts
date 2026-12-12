@@ -12,16 +12,27 @@
 
 import { AccountCoordinator } from '../core/coordinator.js';
 import { BURST_THRESHOLD } from '../core/queue.js';
-import { effectiveLimitMs, shouldTrim, validateHostPolicy, type RetentionPolicy } from '../core/retention.js';
+import {
+  DAY_MS,
+  effectiveLimitMs,
+  shouldTrim,
+  validateHostPolicy,
+  type RetentionPolicy,
+} from '../core/retention.js';
 import type { AccountId, FeedId, TenantId } from '../core/types.js';
 import type { AuditLog } from '../auth/audit.js';
 import type { AccountRegistry } from '../auth/oauth.js';
 import { TokenVault } from '../auth/token-vault.js';
 import type { TenantStore } from '../store/firestore.js';
-import type { CalendarStateStore } from '../store/calendar-state.js';
+import type { CalendarStateStore, CalendarWindowEdges } from '../store/calendar-state.js';
 import type { SyncResult } from '../feeds/types.js';
 import { MailModule } from '../feeds/mail/mail.js';
-import { CALENDAR_SCOPES, CalendarModule } from '../feeds/calendar/calendar.js';
+import {
+  CALENDAR_SCOPES,
+  CALENDAR_WINDOW_EDGE_DEFAULT_MS,
+  CalendarModule,
+  type CalendarSyncOutcome,
+} from '../feeds/calendar/calendar.js';
 import { RestGmailClient } from '../google/gmail-rest.js';
 import { RestCalendarClient } from '../google/calendar-rest.js';
 import type { GoogleOAuthClient } from '../auth/oauth.js';
@@ -68,10 +79,13 @@ export interface AccountEngine {
   /**
    * Run one calendar sync over the account's selected calendars
    * (Phase 2, §3.2): incremental per calendar from its stored
-   * syncToken, bounded window re-sync on 410. A no-op returning
-   * zeroes unless the calendar feed state is 'on' (the
-   * CM_CALENDAR_STATE var governs, §19) AND the account's
-   * recorded grant carries the calendar scope (§14.4).
+   * syncToken, bounded window re-sync on 410 — plus, when a
+   * configured window edge has widened past the applied record,
+   * the one-time catch-up window sync per token-holding
+   * calendar (§3.2). A no-op returning zeroes unless the
+   * calendar feed state is 'on' (the CM_CALENDAR_STATE var
+   * governs, §19) AND the account's recorded grant carries the
+   * calendar scope (§14.4).
    */
   syncCalendar(): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
   /**
@@ -174,14 +188,8 @@ export function buildAccountEngine(deps: {
     return CALENDAR_SCOPES.every((scope) => granted.includes(scope));
   }
 
-  /** Run the calendar sync and audit-log its rebaselines (§8.3). */
-  async function runCalendarSync(): Promise<{
-    upserted: number;
-    deleted: number;
-    rebaselined: boolean;
-    tombstonedIds?: string[];
-  }> {
-    const outcome = await calendar.syncAccount(ctx);
+  /** Audit-log an outcome's calendar re-baselines (§8.3). */
+  async function auditCalendarRebaselines(outcome: CalendarSyncOutcome): Promise<void> {
     // Every calendar re-baseline is audit-logged (§8.3), like
     // every mail one: which calendar, and why it re-anchored.
     for (const entry of outcome.perCalendar) {
@@ -198,7 +206,87 @@ export function buildAccountEngine(deps: {
         },
       });
     }
+  }
+
+  /** Run the calendar sync and audit-log its rebaselines (§8.3). */
+  async function runCalendarSync(): Promise<{
+    upserted: number;
+    deleted: number;
+    rebaselined: boolean;
+    tombstonedIds?: string[];
+  }> {
+    const outcome = await calendar.syncAccount(ctx);
+    await auditCalendarRebaselines(outcome);
     return outcome.result;
+  }
+
+  /**
+   * The window-widening catch-up (Dec 12, 2026, §3.2), checked
+   * on the same cycles as the feed-state transitions. The
+   * engine persists the last-applied window edges per account
+   * alongside the calendar applied-state record and compares
+   * them against the configured CM_CALENDAR_WINDOW_* edges: if
+   * either edge WIDENED, one catch-up window sync runs for
+   * each token-holding calendar of the account — covering the
+   * newly widened band's pre-existing, unchanged events, which
+   * incremental sync can never reach — and the record then
+   * updates to the configured edges. A narrowing or an
+   * unchanged window triggers nothing. An absent record reads
+   * as the module's default edges (the window every pre-record
+   * token was issued under) and is established on first sight,
+   * so a later widening has a baseline to compare against. If
+   * the catch-up throws, the record is NOT updated and the
+   * error propagates to the caller's failure recording, so the
+   * next cycle retries the catch-up — the feed-state
+   * transition discipline, verbatim. The check runs only in
+   * state 'on' with the calendar scope granted: 'hold' pulls
+   * nothing and 'off' is fully stopped, and a widening that
+   * lands in either is caught up on the cycle the feed returns
+   * to 'on'. Returns the catch-up's sync summary, or null when
+   * no catch-up was due.
+   */
+  async function applyCalendarWindowCatchup(): Promise<{
+    upserted: number;
+    deleted: number;
+    rebaselined: boolean;
+    tombstonedIds?: string[];
+  } | null> {
+    if (cfg.calendarState !== 'on' || !(await calendarScopeGranted())) return null;
+    const configured: CalendarWindowEdges = {
+      backDays: cfg.calendarWindowBackMs / DAY_MS,
+      forwardDays: cfg.calendarWindowForwardMs / DAY_MS,
+    };
+    const record = await stores.calendarStateStore.getAppliedCalendarWindow(tenantId, accountId);
+    const applied: CalendarWindowEdges = record ?? {
+      backDays: CALENDAR_WINDOW_EDGE_DEFAULT_MS / DAY_MS,
+      forwardDays: CALENDAR_WINDOW_EDGE_DEFAULT_MS / DAY_MS,
+    };
+    const widened =
+      configured.backDays > applied.backDays || configured.forwardDays > applied.forwardDays;
+    if (!widened) {
+      if (record === undefined) {
+        await stores.calendarStateStore.putAppliedCalendarWindow(tenantId, accountId, configured);
+      }
+      return null;
+    }
+    const outcome = await calendar.syncWindowCatchup(ctx);
+    await auditCalendarRebaselines(outcome);
+    await stores.calendarStateStore.putAppliedCalendarWindow(tenantId, accountId, configured);
+    return outcome.result;
+  }
+
+  /** Merge two calendar sync summaries (a catch-up rides alongside a cycle's own sync). */
+  function mergeCalendarResults(
+    a: { upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] },
+    b: { upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] },
+  ): { upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] } {
+    const tombstonedIds = [...(a.tombstonedIds ?? []), ...(b.tombstonedIds ?? [])];
+    return {
+      upserted: a.upserted + b.upserted,
+      deleted: a.deleted + b.deleted,
+      rebaselined: a.rebaselined || b.rebaselined,
+      ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+    };
   }
 
   /**
@@ -365,15 +453,20 @@ export function buildAccountEngine(deps: {
     },
     async syncCalendar() {
       // A due transition runs first (§19); a move into 'on'
-      // already synced, and its summary is this call's answer.
+      // already synced, and its summary feeds this call's answer.
       const transitionSync = await applyCalendarTransition();
-      if (transitionSync) return transitionSync;
       // Feed-state gate (§19): only 'on' syncs, and only for an
       // account whose recorded grant carries the scope (§14.4).
       if (cfg.calendarState !== 'on' || !(await calendarScopeGranted())) {
-        return { upserted: 0, deleted: 0, rebaselined: false };
+        return transitionSync ?? { upserted: 0, deleted: 0, rebaselined: false };
       }
-      return runCalendarSync();
+      // A widened window edge is caught up on this cycle too
+      // (§3.2): one window sync per token-holding calendar,
+      // riding alongside the cycle's own sync — which, when the
+      // transition already synced, is the transition's summary.
+      const catchup = await applyCalendarWindowCatchup();
+      const own = transitionSync ?? (await runCalendarSync());
+      return catchup ? mergeCalendarResults(catchup, own) : own;
     },
     async ensureCalendarChannels() {
       // A due transition runs first (§19) — a move into 'on'
@@ -386,6 +479,11 @@ export function buildAccountEngine(deps: {
       // for an account that never granted the scope (§14.4),
       // nothing is registered.
       if (cfg.calendarState === 'off' || !(await calendarScopeGranted())) return;
+      // The window check rides this leg too (§3.2), as the
+      // transition check does: a dashboard var flip is seen
+      // within the hour even when no notification drives a sync
+      // first. The applied record makes a repeat check a no-op.
+      await applyCalendarWindowCatchup();
       await calendar.ensureChannels(ctx, calendarWebhookAddress(cfg));
     },
     async stopCalendarChannels() {

@@ -32,6 +32,18 @@ export interface CalendarChannelRegistration {
   expiration: number;
 }
 
+/**
+ * The calendar window sync's edges, in whole days (spec §3.2):
+ * how far back and how far forward a window sync lists. The
+ * configured edges come from the host vars; the APPLIED edges
+ * (below) are what an account's token-holding calendars were
+ * last caught up to.
+ */
+export interface CalendarWindowEdges {
+  backDays: number;
+  forwardDays: number;
+}
+
 /** Everything the sync path persists for one calendar of one account. */
 export interface CalendarSyncState {
   tenantId: TenantId;
@@ -78,6 +90,30 @@ export interface CalendarStateStore {
   getAppliedFeedState(tenantId: TenantId, accountId: AccountId): Promise<FeedState | undefined>;
   /** Persist the last-applied calendar feed state (see getAppliedFeedState). */
   putAppliedFeedState(tenantId: TenantId, accountId: AccountId, state: FeedState): Promise<void>;
+  /**
+   * The last-applied calendar window edges for one account
+   * (Dec 12, 2026, §3.2): the engine compares them against the
+   * configured CM_CALENDAR_WINDOW_* edges on every cycle and,
+   * when either edge has widened, runs one catch-up window sync
+   * per token-holding calendar before updating the record —
+   * the same applied-record discipline as the feed state above.
+   * The edges live in the SAME account-level record as the
+   * applied feed state (fields on the calendarFeedStates doc),
+   * never in listCalendarStates. Absent means no window was
+   * ever recorded for the account: the engine reads it as the
+   * module's default edges, the window every pre-record token
+   * was issued under.
+   */
+  getAppliedCalendarWindow(
+    tenantId: TenantId,
+    accountId: AccountId,
+  ): Promise<CalendarWindowEdges | undefined>;
+  /** Persist the last-applied calendar window edges (see getAppliedCalendarWindow). */
+  putAppliedCalendarWindow(
+    tenantId: TenantId,
+    accountId: AccountId,
+    edges: CalendarWindowEdges,
+  ): Promise<void>;
 }
 
 /**
@@ -115,6 +151,7 @@ export function calendarFeedStatePath(tenantId: TenantId, accountId: AccountId):
 export class InMemoryCalendarStateStore implements CalendarStateStore {
   private readonly data = new Map<string, CalendarSyncState>();
   private readonly appliedFeedStates = new Map<string, FeedState>();
+  private readonly appliedWindows = new Map<string, CalendarWindowEdges>();
 
   private key(tenantId: TenantId, accountId: AccountId, calendarId: string): string {
     return calendarStatePath(tenantId, accountId, calendarId);
@@ -161,6 +198,7 @@ export class InMemoryCalendarStateStore implements CalendarStateStore {
       await this.deleteCalendarState(tenantId, accountId, state.calendarId);
     }
     this.appliedFeedStates.delete(calendarFeedStatePath(tenantId, accountId));
+    this.appliedWindows.delete(calendarFeedStatePath(tenantId, accountId));
     return states.length;
   }
 
@@ -170,5 +208,21 @@ export class InMemoryCalendarStateStore implements CalendarStateStore {
 
   async putAppliedFeedState(tenantId: TenantId, accountId: AccountId, state: FeedState): Promise<void> {
     this.appliedFeedStates.set(calendarFeedStatePath(tenantId, accountId), state);
+  }
+
+  async getAppliedCalendarWindow(
+    tenantId: TenantId,
+    accountId: AccountId,
+  ): Promise<CalendarWindowEdges | undefined> {
+    const edges = this.appliedWindows.get(calendarFeedStatePath(tenantId, accountId));
+    return edges ? { ...edges } : undefined;
+  }
+
+  async putAppliedCalendarWindow(
+    tenantId: TenantId,
+    accountId: AccountId,
+    edges: CalendarWindowEdges,
+  ): Promise<void> {
+    this.appliedWindows.set(calendarFeedStatePath(tenantId, accountId), { ...edges });
   }
 }

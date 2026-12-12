@@ -20,6 +20,12 @@
  *    triggers a bounded re-sync over a time window, adopting the
  *    final nextSyncToken — the calendar form of the bounded
  *    re-baseline (§9.3): never an unbounded full-history sync.
+ *  - A widened window edge triggers a one-time catch-up window
+ *    sync per token-holding calendar (Dec 12, 2026, §3.2): the
+ *    engine detects the widening against its applied-window
+ *    record and calls syncWindowCatchup; the catch-up adopts
+ *    the window sync's token like any window path, so the
+ *    token chain continues across it.
  *  - Deletion propagation (§9.2): a cancelled event's CONTENT
  *    leaves the cache on the sync that reports it. What remains is
  *    a content-free tombstone — event ID, calendar ID, status, and
@@ -183,13 +189,17 @@ export interface SingleCalendarSync {
   result: SyncResult;
   rebaselined: boolean;
   /** Why the sync went through the window path, when it did. */
-  rebaselineReason?: 'initial' | 'sync-token-gone';
+  rebaselineReason?: 'initial' | 'sync-token-gone' | 'window-widened';
 }
 
 export interface CalendarSyncOutcome {
   /** Aggregate over the account's selected calendars. */
   result: SyncResult;
-  perCalendar: { calendarId: string; rebaselined: boolean; rebaselineReason?: 'initial' | 'sync-token-gone' }[];
+  perCalendar: {
+    calendarId: string;
+    rebaselined: boolean;
+    rebaselineReason?: 'initial' | 'sync-token-gone' | 'window-widened';
+  }[];
 }
 
 export class CalendarModule implements FeedModule {
@@ -294,6 +304,76 @@ export class CalendarModule implements FeedModule {
       result: { ...result, rebaselined },
       rebaselined,
       ...(rebaselineReason !== undefined ? { rebaselineReason } : {}),
+    };
+  }
+
+  /**
+   * Force the bounded window sync for one calendar, whatever
+   * token it holds (the window-widening catch-up, Dec 12, 2026,
+   * §3.2). The stored token is never discarded: the window
+   * page is applied through the same path as a baseline or a
+   * 410 re-sync, which adopts the window sync's final
+   * nextSyncToken — incremental sync continues from that token,
+   * so the token chain is preserved across the catch-up.
+   */
+  async catchUpCalendar(ctx: FeedContext, calendarId: string): Promise<SingleCalendarSync> {
+    const state = await this.deps.stateStore.getCalendarState(ctx.tenantId, ctx.accountId, calendarId);
+    const page = await this.windowSync(calendarId);
+    const result = await this.applyEvents(ctx, calendarId, page, state);
+    return {
+      result: { ...result, rebaselined: true },
+      rebaselined: true,
+      rebaselineReason: 'window-widened',
+    };
+  }
+
+  /**
+   * The window-widening catch-up for one account (Dec 12, 2026,
+   * §3.2): one window sync for each calendar holding a stored
+   * syncToken, covering the configured window. A calendar with
+   * no stored token was never baselined — its first sync takes
+   * the window path anyway — so this path leaves it untouched.
+   * Per-calendar isolation matches syncAccount: one calendar's
+   * failure does not block the others, and the first failure is
+   * thrown after the loop, so the caller (the engine) can leave
+   * its applied-window record stale and retry the whole
+   * catch-up on the next cycle.
+   */
+  async syncWindowCatchup(ctx: FeedContext): Promise<CalendarSyncOutcome> {
+    const states = await this.deps.stateStore.listCalendarStates(ctx.tenantId, ctx.accountId);
+    const perCalendar: CalendarSyncOutcome['perCalendar'] = [];
+    let upserted = 0;
+    const tombstonedIds: string[] = [];
+    let firstError: unknown;
+    let failed = false;
+    for (const state of states) {
+      if (state.syncToken === undefined) continue;
+      try {
+        const single = await this.catchUpCalendar(ctx, state.calendarId);
+        upserted += single.result.upserted;
+        if (single.result.tombstonedIds) tombstonedIds.push(...single.result.tombstonedIds);
+        perCalendar.push({
+          calendarId: state.calendarId,
+          rebaselined: true,
+          rebaselineReason: 'window-widened',
+        });
+      } catch (err) {
+        if (!failed) {
+          firstError = err;
+          failed = true;
+        }
+      }
+    }
+    if (failed) throw firstError;
+    return {
+      result: {
+        feed: 'calendar',
+        upserted,
+        deleted: 0,
+        rebaselined: perCalendar.length > 0,
+        ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+      },
+      perCalendar,
     };
   }
 
