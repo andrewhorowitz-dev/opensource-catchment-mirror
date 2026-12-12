@@ -8,6 +8,12 @@
  *                      sourceUpdatedAt — its watermark position, so
  *                      a browser EventSource tracks Last-Event-ID
  *                      in exactly the units the watermark uses
+ *   event: key-exchange — encrypted streams only (§11.1): the first
+ *                      event, carrying the Worker's ephemeral public
+ *                      key and the handshake authentication tag. Item
+ *                      events keep this same framing (envelope
+ *                      clear); only each item's body is sealed in
+ *                      place (stream-encrypt.ts)
  *   : keepalive      — an SSE comment beat while waiting
  *   event: caught-up — follow mode: catch-up complete, stream open
  *   event: reconnect — follow mode's terminal event at the lifetime
@@ -30,6 +36,7 @@
  */
 
 import { isReadContractError } from './errors.js';
+import type { StreamEncryption } from './stream-encrypt.js';
 import type { StreamOutcome, StreamSink } from './stream-read.js';
 import type { CachedItem } from './types.js';
 
@@ -43,6 +50,15 @@ export function sseItemEvent(item: CachedItem): string {
   return `event: item\nid: ${item.sourceUpdatedAt}\ndata: ${JSON.stringify(item)}\n\n`;
 }
 
+/** The key-exchange event: an encrypted stream's first frame (public values only). */
+export function sseKeyExchangeEvent(encryption: StreamEncryption): string {
+  return sseEvent('key-exchange', {
+    kind: 'key-exchange',
+    publicKey: encryption.workerPublicKey,
+    authTag: encryption.authTag,
+  });
+}
+
 /** The keepalive beat: an SSE comment line, ignored by consumers. */
 export const SSE_KEEPALIVE = ': keepalive\n\n';
 
@@ -52,6 +68,14 @@ export const SSE_WRITE_STALL_MS = 15_000;
 export interface StreamResponseOptions {
   /** Override the write-stall deadline (tests use a short one). */
   stallMs?: number;
+  /**
+   * The stream's handshake result (stream-encrypt.ts), when the
+   * caller opted into encryption: the key-exchange event opens the
+   * stream and every item's body is sealed in place (envelope
+   * clear). Absent → the stream is byte-identical to the
+   * unencrypted framing.
+   */
+  encryption?: StreamEncryption;
 }
 
 /**
@@ -87,10 +111,18 @@ export function streamReadResponse(
     }
   };
 
+  const encryption = opts.encryption;
   const sink: StreamSink = {
     item: async (item) => {
       if (item.sourceUpdatedAt > deliveredWatermark) deliveredWatermark = item.sourceUpdatedAt;
-      await writeRaw(sseItemEvent(item));
+      if (encryption) {
+        // Sealing failure throws into the producer, which ends the
+        // stream with the terminal error event — an item whose body
+        // cannot be sealed is never sent in the clear instead.
+        await writeRaw(sseItemEvent(await encryption.sealItem(item)));
+      } else {
+        await writeRaw(sseItemEvent(item));
+      }
     },
     keepalive: () => writeRaw(SSE_KEEPALIVE),
     caughtUp: (watermark) => writeRaw(sseEvent('caught-up', { kind: 'caught-up', watermark })),
@@ -99,6 +131,10 @@ export function streamReadResponse(
 
   void (async () => {
     try {
+      // The handshake rides the stream itself: on an encrypted
+      // stream the key-exchange event is always the first frame,
+      // before any item or control event.
+      if (encryption) await writeRaw(sseKeyExchangeEvent(encryption));
       const result = await run(sink);
       // A follow that reached its lifetime bound already sent its
       // terminal `reconnect` event through the sink; `done` is only

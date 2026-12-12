@@ -61,6 +61,7 @@ import { collationJitterMs, probeDueAt } from './collation.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
 import { StreamReadService } from './stream-read.js';
+import { createStreamEncryption, validateClientPublicKey } from './stream-encrypt.js';
 import { streamReadResponse } from './stream-response.js';
 import { isReadContractError } from './errors.js';
 import type { RetentionPolicy } from './retention.js';
@@ -630,11 +631,26 @@ export class AccountSyncDO implements DurableObject {
             since?: number;
             follow?: boolean;
             thin?: boolean;
+            encrypt?: boolean;
+            clientPublicKey?: string;
+            readerKeyHash?: string;
           };
           if (!body.feed) return Response.json({ error: 'feed required' }, { status: 400 });
           const feed = body.feed;
           const follow = body.follow === true;
           const thin = body.thin === true;
+          // Encryption opt-in (§11.1): the reader layer has already
+          // validated the consumer's ephemeral public key and 400'd
+          // a bad one; the checks repeat here so this route never
+          // seals under an unvalidated key or a missing hash.
+          const encrypt = body.encrypt === true;
+          let clientPublicKey: Uint8Array | undefined;
+          if (encrypt) {
+            clientPublicKey = await validateClientPublicKey(body.clientPublicKey);
+            if (!clientPublicKey || typeof body.readerKeyHash !== 'string') {
+              return Response.json({ error: 'clientPublicKey required' }, { status: 400 });
+            }
+          }
           const since =
             typeof body.since === 'number' && Number.isFinite(body.since) && body.since > 0
               ? Math.floor(body.since)
@@ -655,8 +671,29 @@ export class AccountSyncDO implements DurableObject {
             }
             throw err;
           }
-          return streamReadResponse((sink) =>
-            streamReadService.stream(feed, since, sink, { follow, thin }),
+          // The handshake runs after the pre-stream refusal point
+          // and before the stream opens: a handshake failure is
+          // still the plain pre-stream error contract, and the
+          // key-exchange event is the stream's first frame.
+          let encryption;
+          if (encrypt) {
+            try {
+              encryption = await createStreamEncryption({
+                clientPublicKey: clientPublicKey as Uint8Array,
+                accountId: this.accountId,
+                feed,
+                readerKeyHash: body.readerKeyHash as string,
+              });
+            } catch (err) {
+              if (debugSyncErrorsEnabled(this.env) && this.debugLastSyncError) {
+                return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', debug: this.debugLastSyncError });
+              }
+              return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' });
+            }
+          }
+          return streamReadResponse(
+            (sink) => streamReadService.stream(feed, since, sink, { follow, thin }),
+            { encryption },
           );
         }
         case '/collation-hold': {
