@@ -26,6 +26,7 @@ import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collatio
 import { DAY_MS, MAIL_RETENTION_DEFAULT_MS, RETENTION_DEFAULTS_MS } from '../core/retention.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
+import { CALENDAR_WINDOW_EDGE_DEFAULT_MS } from '../feeds/calendar/calendar.js';
 import {
   DEFAULT_PULL_BATCH_SIZE,
   DEFAULT_PULL_MAX_RECORDS,
@@ -153,6 +154,21 @@ export interface CollectorConfig {
    */
   calendarRetentionMs: number;
   /**
+   * The calendar window sync's edges (spec §3.2, Dec 12, 2026)
+   * in milliseconds: the initial baseline and the re-sync after
+   * a 410 list events from windowBackMs before now to
+   * windowForwardMs after now. From CM_CALENDAR_WINDOW_BACK_DAYS
+   * / CM_CALENDAR_WINDOW_FORWARD_DAYS (whole days); each falls
+   * back to the module's 30-day default edge when absent or
+   * unparseable. Independent of calendarRetentionMs: the window
+   * bounds what a window sync fetches, while retention trims
+   * what the cache keeps, by event end — a wide forward window
+   * with a short retention is coherent, because retention never
+   * trims an event whose end is still ahead.
+   */
+  calendarWindowBackMs: number;
+  calendarWindowForwardMs: number;
+  /**
    * Additional calendar IDs to cache beyond each account's
    * primary calendar (Phase 2): the calendar selection is the
    * primary plus this list, never a sweep of every calendar the
@@ -248,6 +264,14 @@ export interface CollectorEnv extends Record<string, unknown> {
    * when absent or unparseable; parsing never throws.
    */
   CM_CALENDAR_RETENTION_DAYS?: string;
+  /**
+   * Calendar window-sync edges in whole DAYS (spec §3.2) —
+   * plain vars, never secrets. Each falls back to the module's
+   * 30-day default edge when absent or unparseable; parsing
+   * never throws.
+   */
+  CM_CALENDAR_WINDOW_BACK_DAYS?: string;
+  CM_CALENDAR_WINDOW_FORWARD_DAYS?: string;
   /**
    * Additional calendar IDs to cache beyond each account's
    * primary calendar (Phase 2) — a comma-separated plain var,
@@ -393,6 +417,15 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     calendarRetentionMs:
       parseBoundedInt(env.CM_CALENDAR_RETENTION_DAYS, RETENTION_DEFAULTS_MS.calendar / DAY_MS, 1) *
       DAY_MS,
+    calendarWindowBackMs:
+      parseBoundedInt(env.CM_CALENDAR_WINDOW_BACK_DAYS, CALENDAR_WINDOW_EDGE_DEFAULT_MS / DAY_MS, 1) *
+      DAY_MS,
+    calendarWindowForwardMs:
+      parseBoundedInt(
+        env.CM_CALENDAR_WINDOW_FORWARD_DAYS,
+        CALENDAR_WINDOW_EDGE_DEFAULT_MS / DAY_MS,
+        1,
+      ) * DAY_MS,
     calendarIds: (env.CM_CALENDAR_IDS ?? '')
       .split(',')
       .map((id) => id.trim())

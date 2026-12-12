@@ -119,8 +119,19 @@ export type NotificationVerdict =
   | { action: 'enqueue-sync'; calendarId: string }
   | { action: 'reject-probing' };
 
-/** The bounded re-sync window after a 410 (and for the initial baseline): ±30 days around now. */
-export const RESYNC_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+/**
+ * The default for each edge of the bounded window sync (the
+ * initial baseline and the re-sync after a 410): 30 days. The
+ * host configures the two edges separately —
+ * CM_CALENDAR_WINDOW_BACK_DAYS / CM_CALENDAR_WINDOW_FORWARD_DAYS
+ * (§3.2, Dec 12, 2026) — and the engine passes them in as module
+ * deps; absent configuration, each edge is this default, which
+ * is the symmetric ±30-day window the module shipped with.
+ */
+export const CALENDAR_WINDOW_EDGE_DEFAULT_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Retained for compatibility: the window's edges are configured per edge now (CALENDAR_WINDOW_EDGE_DEFAULT_MS). */
+export const RESYNC_WINDOW_MS = CALENDAR_WINDOW_EDGE_DEFAULT_MS;
 
 /** Renew a channel when it has less than this long left to live (channels live at most ~30 days). */
 export const CHANNEL_RENEWAL_MARGIN_MS = 7 * 24 * 60 * 60 * 1000;
@@ -151,6 +162,18 @@ export interface CalendarModuleDeps {
   coordinator: AccountCoordinator;
   /** Additional calendar IDs to cache beyond the account's primary (host configuration). */
   extraCalendarIds?: readonly string[];
+  /**
+   * The window sync's back edge, in milliseconds before now
+   * (host configuration, CM_CALENDAR_WINDOW_BACK_DAYS). Defaults
+   * to CALENDAR_WINDOW_EDGE_DEFAULT_MS.
+   */
+  windowBackMs?: number;
+  /**
+   * The window sync's forward edge, in milliseconds after now
+   * (host configuration, CM_CALENDAR_WINDOW_FORWARD_DAYS).
+   * Defaults to CALENDAR_WINDOW_EDGE_DEFAULT_MS.
+   */
+  windowForwardMs?: number;
   now?: () => number;
   /** Channel ID generator; injectable for tests. Defaults to crypto.randomUUID. */
   newChannelId?: () => string;
@@ -274,10 +297,18 @@ export class CalendarModule implements FeedModule {
     };
   }
 
-  /** The bounded window listing: ±RESYNC_WINDOW_MS around now, never a full-history sync. */
+  /**
+   * The bounded window listing over the configured window around
+   * now (each edge defaults to 30 days), never a full-history
+   * sync. Both window paths — the initial baseline and the
+   * re-sync after a 410 — come through here, so both honor the
+   * configured edges.
+   */
   private async windowSync(calendarId: string): Promise<{ events: CalendarEvent[]; nextSyncToken: string }> {
     const now = this.now();
-    return this.deps.client.eventsListWindow(calendarId, now - RESYNC_WINDOW_MS, now + RESYNC_WINDOW_MS);
+    const backMs = this.deps.windowBackMs ?? CALENDAR_WINDOW_EDGE_DEFAULT_MS;
+    const forwardMs = this.deps.windowForwardMs ?? CALENDAR_WINDOW_EDGE_DEFAULT_MS;
+    return this.deps.client.eventsListWindow(calendarId, now - backMs, now + forwardMs);
   }
 
   /** Apply one calendar page under the single-writer chain, then persist the adopted token. */

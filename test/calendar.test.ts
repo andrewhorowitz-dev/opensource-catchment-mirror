@@ -11,6 +11,7 @@ import { InMemoryTenantStore } from '../src/store/firestore.js';
 import { InMemoryCalendarStateStore } from '../src/store/calendar-state.js';
 import {
   CalendarModule,
+  SyncTokenGoneError,
   type CalendarClient,
   type CalendarEvent,
 } from '../src/feeds/calendar/calendar.js';
@@ -50,7 +51,10 @@ function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
   };
 }
 
-function makeModule(client: CalendarClient, extra: { extraCalendarIds?: string[] } = {}) {
+function makeModule(
+  client: CalendarClient,
+  extra: { extraCalendarIds?: string[]; windowBackMs?: number; windowForwardMs?: number } = {},
+) {
   const store = new InMemoryTenantStore();
   const stateStore = new InMemoryCalendarStateStore();
   const mod = new CalendarModule({
@@ -61,6 +65,8 @@ function makeModule(client: CalendarClient, extra: { extraCalendarIds?: string[]
     now: () => NOW,
     newChannelId: () => 'chan-fixed',
     ...(extra.extraCalendarIds ? { extraCalendarIds: extra.extraCalendarIds } : {}),
+    ...(extra.windowBackMs !== undefined ? { windowBackMs: extra.windowBackMs } : {}),
+    ...(extra.windowForwardMs !== undefined ? { windowForwardMs: extra.windowForwardMs } : {}),
   });
   return { mod, store, stateStore };
 }
@@ -86,6 +92,50 @@ describe('calendar module sync', () => {
     expect(await store.getItem('tenant-1', 'calendar', 'cal-primary:e1')).toBeDefined();
     const state = await stateStore.getCalendarState('tenant-1', 'sub-123', 'cal-primary');
     expect(state?.syncToken).toBe('tok-window');
+  });
+
+  it('a window sync honors the configured back and forward edges', async () => {
+    let windowArgs: { timeMin: number; timeMax: number } | undefined;
+    const client = stubClient({
+      eventsListWindow: async (_calendarId, timeMin, timeMax) => {
+        windowArgs = { timeMin, timeMax };
+        return { events: [], nextSyncToken: 'tok-window' };
+      },
+    });
+    const { mod } = makeModule(client, { windowBackMs: 30 * DAY, windowForwardMs: 365 * DAY });
+    const sync = await mod.syncCalendar(CTX, 'cal-primary');
+    expect(sync.rebaselineReason).toBe('initial');
+    // Andrew's setting (Dec 12, 2026): 30 days back, up to a year forward.
+    expect(windowArgs).toEqual({ timeMin: NOW - 30 * DAY, timeMax: NOW + 365 * DAY });
+  });
+
+  it('a 410 re-sync uses the configured window too', async () => {
+    let windowArgs: { timeMin: number; timeMax: number } | undefined;
+    const client = stubClient({
+      eventsList: async () => {
+        throw new SyncTokenGoneError();
+      },
+      eventsListWindow: async (_calendarId, timeMin, timeMax) => {
+        windowArgs = { timeMin, timeMax };
+        return { events: [], nextSyncToken: 'tok-fresh' };
+      },
+    });
+    const { mod, stateStore } = makeModule(client, {
+      windowBackMs: 10 * DAY,
+      windowForwardMs: 90 * DAY,
+    });
+    await stateStore.putCalendarState({
+      tenantId: 'tenant-1',
+      accountId: 'sub-123',
+      calendarId: 'cal-primary',
+      syncToken: 'tok-stale',
+    });
+    const sync = await mod.syncCalendar(CTX, 'cal-primary');
+    expect(sync.rebaselined).toBe(true);
+    expect(sync.rebaselineReason).toBe('sync-token-gone');
+    expect(windowArgs).toEqual({ timeMin: NOW - 10 * DAY, timeMax: NOW + 90 * DAY });
+    const state = await stateStore.getCalendarState('tenant-1', 'sub-123', 'cal-primary');
+    expect(state?.syncToken).toBe('tok-fresh');
   });
 
   it('an incremental sync uses the stored token and applies updates', async () => {

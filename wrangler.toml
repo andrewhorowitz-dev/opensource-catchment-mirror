@@ -72,6 +72,13 @@ CM_INGESTION_ENABLED = "false"
 # watch/channels renewed.
 CM_MAIL_STATE = "on"
 CM_CALENDAR_STATE = "off"
+# Calendar window-sync edges (§3.2), in whole days: the initial
+# baseline and the re-sync after a 410 list events from this many
+# days before now to this many days after now. The defaults are
+# the symmetric ±30-day window the module shipped with; widening
+# the forward edge (e.g. 365) caches a year of upcoming events.
+CM_CALENDAR_WINDOW_BACK_DAYS = "30"
+CM_CALENDAR_WINDOW_FORWARD_DAYS = "30"
 
 # Secrets — deposited at deploy time via `wrangler secret put`, NEVER
 # committed:
