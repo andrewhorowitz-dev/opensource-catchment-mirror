@@ -19,6 +19,9 @@
 
 import { computeFreshness, type FreshnessVerdict } from '../core/freshness.js';
 import type { CollationLogEntry, TombstoneRecord } from '../core/coordinator.js';
+import type { AccountStreamStats } from '../core/stream-stats.js';
+
+export type { AccountStreamStats } from '../core/stream-stats.js';
 import type { LastSyncError } from '../core/sync-error.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
@@ -70,6 +73,16 @@ export interface AccountHealth {
    */
   collation?: AccountCollationHealth;
   /**
+   * The account's stream counters (§11.2) — present when the
+   * probe reports them: per feed, the followers open now, the
+   * streams served, the terminal dones by reason, and the
+   * reconnect offers by reason. Counts only — no client IDs, no
+   * token material, no content: the surface discloses that
+   * streams happened and how they ended, nothing about who held
+   * them or what they carried.
+   */
+  streams?: AccountStreamStats;
+  /**
    * The account's most recent tombstones — source message IDs a
    * sync found permanently gone at fetch (404) and treated as
    * deleted — present only when the log is non-empty. IDs only,
@@ -117,6 +130,7 @@ export interface HealthDeps {
     consecutiveFailures: number;
     lastSyncError?: LastSyncError | null;
     collation?: AccountCollationHealth;
+    streams?: AccountStreamStats;
     recentTombstones?: TombstoneRecord[];
     debug?: string;
   }>;
@@ -152,6 +166,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         consecutiveFailures: probeResult.consecutiveFailures,
         ...(probeResult.lastSyncError ? { lastSyncError: probeResult.lastSyncError } : {}),
         ...(probeResult.collation !== undefined ? { collation: probeResult.collation } : {}),
+        ...(probeResult.streams !== undefined ? { streams: probeResult.streams } : {}),
         ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0
           ? { recentTombstones: probeResult.recentTombstones }
           : {}),

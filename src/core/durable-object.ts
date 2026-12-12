@@ -13,7 +13,7 @@
  *
  * Routes (internal — reached only through the Worker surface, never
  * directly by clients):
- *   GET  /health                  freshness verdict + signals + collation
+ *   GET  /health                  freshness verdict + signals + collation + stream counters
  *   POST /sync {kind}             kind: sync | reconcile | renew-watch | purge
  *   POST /read {feed}             the §11 read contract for one feed
  *   POST /read/stream {feed, since}  the §11 streaming read (SSE)
@@ -69,6 +69,7 @@ import {
   type ReadKeyPair,
 } from './read-encrypt.js';
 import { streamReadResponse } from './stream-response.js';
+import { StreamStatsTracker } from './stream-stats.js';
 import { isReadContractError } from './errors.js';
 import type { RetentionPolicy } from './retention.js';
 import type { AccountId, FeedId, TenantId } from './types.js';
@@ -126,7 +127,20 @@ export class AccountSyncDO implements DurableObject {
   private engine: AccountEngine | null = null;
   private readService: ReadService | null = null;
   private streamReadService: StreamReadService | null = null;
+  private streamStatsTracker: StreamStatsTracker | null = null;
   private stores: FirestoreStores | null = null;
+
+  /**
+   * The stream observability counters (§11.2): cumulative counts
+   * persisted in this Object's storage, live follower counts in
+   * memory — the Object owns its streams, so it owns their count.
+   */
+  private streamStats(): StreamStatsTracker {
+    if (!this.streamStatsTracker) {
+      this.streamStatsTracker = new StreamStatsTracker(new DOStorageAdapter(this.state.storage));
+    }
+    return this.streamStatsTracker;
+  }
   /**
    * The stored read-encryption pair (§11.2), loaded once per
    * Object instance from the secret slots; undefined is a real
@@ -500,9 +514,15 @@ export class AccountSyncDO implements DurableObject {
           // has recorded one. Class/code/timestamp only — this is
           // what lets the health surface answer "what's the error?"
           const lastSyncError = await this.coordinator.getLastSyncError();
+          // The stream counters (§11.2): per feed — followers open
+          // now, streams served, terminal dones by reason, and
+          // reconnect offers by reason. Counts only: no client IDs,
+          // no token material, no content.
+          const streams = await this.streamStats().snapshot();
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
+            streams,
             revoked: await this.coordinator.isRevoked(),
             freshness: verdict,
             lastSuccessfulSyncAt: signals.lastSuccessfulSyncAt,
@@ -816,6 +836,12 @@ export class AccountSyncDO implements DurableObject {
               return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' });
             }
           }
+          // The stream opens here — past every pre-stream refusal —
+          // so the counters (§11.2) register it now: served +1, and
+          // a follow joins the live registry until its terminal
+          // report lands through the transport's onTerminal.
+          const stats = this.streamStats();
+          await stats.open(feed, follow);
           return streamReadResponse(
             (sink) =>
               streamReadService.stream(feed, since, sink, {
@@ -825,7 +851,10 @@ export class AccountSyncDO implements DurableObject {
                 sessionClientId: typeof body.clientId === 'string' ? body.clientId : undefined,
                 sessionEnding,
               }),
-            { encryption },
+            {
+              encryption,
+              onTerminal: (event) => stats.terminal(feed, follow, event),
+            },
           );
         }
         case '/collation-hold': {

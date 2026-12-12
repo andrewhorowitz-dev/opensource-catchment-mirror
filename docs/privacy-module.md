@@ -17,7 +17,10 @@ INBOX mail as delivered by the Gmail API under the read-only scope
 - Message headers (From, Subject, Date, and the full header set),
   body content, label assignments, and Gmail's internal timestamps.
 - Sync cursors (the Gmail `historyId`) and per-account health signals
-  (last successful/failed sync times, consecutive failure counts).
+  (last successful/failed sync times, consecutive failure counts,
+  and stream counters: per feed, how many read streams were served,
+  how each ended, and how many follow streams are open — counts
+  only, never client identities, token material, or content).
 - OAuth refresh tokens, **envelope-encrypted** (per-tenant data key
   wrapped by an operator-held key-encryption key); only ciphertext is
   stored. Access tokens are minted in memory and never stored.

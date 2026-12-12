@@ -54,7 +54,7 @@ import {
 } from './config.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
-import { buildHealth, type AccountCollationHealth } from './health.js';
+import { buildHealth, type AccountCollationHealth, type AccountStreamStats } from './health.js';
 import type { LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
@@ -352,6 +352,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 consecutiveFailures: number;
                 lastSyncError?: LastSyncError | null;
                 collation?: AccountCollationHealth;
+                streams?: AccountStreamStats;
                 recentTombstones?: { id: string; at: number }[];
                 debug?: string;
               };
