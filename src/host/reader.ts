@@ -17,6 +17,7 @@
  * existence oracle.
  */
 
+import { validateClientPublicKey } from '../core/stream-encrypt.js';
 import type { AccountId, FeedId, TenantId } from '../core/types.js';
 import type { CollectorConfig } from './config.js';
 import { resolveReaderKey, type ReaderKeyStore } from './reader-keys.js';
@@ -100,6 +101,11 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
  * handler passes through untouched: the stream is the wait, so
  * WORK_IN_PROGRESS never appears as a response here — a fill that
  * outlives its timeout arrives as the stream's terminal error event.
+ *
+ * The encrypt opt-in rides the same path: the consumer's ephemeral
+ * public key is validated here (a bad one is a plain 400) and the
+ * handshake itself runs inside the Object's stream — no separate
+ * endpoint (§11.1, stream-encrypt.ts).
  */
 export async function handleReadStream(request: Request, deps: ReaderDeps): Promise<Response> {
   const resolved = await resolveReaderKey(
@@ -108,7 +114,7 @@ export async function handleReadStream(request: Request, deps: ReaderDeps): Prom
     request.headers.get('authorization'),
   );
   if (!resolved) return UNAUTHORIZED();
-  const { tenantId } = resolved;
+  const { tenantId, record } = resolved;
 
   if (!deps.cfg.ingestionEnabled) {
     return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
@@ -120,9 +126,31 @@ export async function handleReadStream(request: Request, deps: ReaderDeps): Prom
     since?: number;
     follow?: boolean;
     thin?: boolean;
+    encrypt?: boolean;
+    clientPublicKey?: string;
   };
   if (!body.feed || !body.accountId) {
     return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+  }
+
+  // Encryption is opt-in (§11.1): encrypt: true demands the
+  // consumer's ephemeral ECDH public key, validated here so a
+  // missing or malformed key is a plain 400 before any stream
+  // opens — never a silent fall back to cleartext. The Object
+  // receives the key plus the resolved key record's stored hash
+  // (the handshake's authentication-tag key, stream-encrypt.ts);
+  // the raw token never leaves this layer, as everywhere else.
+  let encryptFields: Record<string, unknown> = {};
+  if (body.encrypt === true) {
+    const clientPublicKey = await validateClientPublicKey(body.clientPublicKey);
+    if (!clientPublicKey) {
+      return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+    }
+    encryptFields = {
+      encrypt: true,
+      clientPublicKey: body.clientPublicKey,
+      readerKeyHash: record.keyHash,
+    };
   }
   // The watermark is epoch ms; anything unusable means "from the
   // beginning" (0), never a hard failure — a consumer re-asking from
@@ -144,6 +172,9 @@ export async function handleReadStream(request: Request, deps: ReaderDeps): Prom
       // follow: true, and projects items only on thin: true.
       ...(body.follow === true ? { follow: true } : {}),
       ...(body.thin === true ? { thin: true } : {}),
+      // Encryption likewise: the handshake fields cross only when
+      // the caller opted in and its key validated.
+      ...encryptFields,
     }),
   });
 
