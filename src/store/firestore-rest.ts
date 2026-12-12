@@ -2,9 +2,10 @@
  * Firestore REST implementation of the durable stores (spec §7, §14.2).
  *
  * Firestore is accessed via its REST API with a service-account JWT
- * (fleet practice): an RS256 JWT is minted with WebCrypto, exchanged
- * at Google's token endpoint, and the access token is cached until
- * 60s before expiry.
+ * (fleet practice): an RS256 JWT is minted with jose (the JOSE
+ * reference implementation, on WebCrypto), exchanged at Google's
+ * token endpoint, and the access token is cached until 60s before
+ * expiry.
  *
  * Tenant isolation is mechanical: every store method addresses only
  * paths under `tenants/{tenantId}/...`, and FirestoreTenantStore
@@ -17,7 +18,7 @@ import type { AuditEvent, AuditLog } from '../auth/audit.js';
 import type { ReaderKeyRecord, ReaderKeyStore } from '../host/reader-keys.js';
 import { FEED_IDS, type CachedItem, type FeedId, type TenantId, type AccountId } from '../core/types.js';
 import { itemPath, type TenantStore } from './firestore.js';
-import { base64UrlEncode } from '../auth/crypto.js';
+import { importPKCS8, SignJWT } from 'jose';
 
 const webCrypto = (globalThis as unknown as { crypto: Crypto }).crypto;
 
@@ -127,14 +128,6 @@ export interface FirestoreDoc {
   fields: Record<string, unknown>;
 }
 
-function pemToDer(pem: string): Uint8Array {
-  const body = pem
-    .replace(/-----BEGIN [^-]+-----/g, '')
-    .replace(/-----END [^-]+-----/g, '')
-    .replace(/\s+/g, '');
-  return base64ToBytes(body);
-}
-
 export class FirestoreClient {
   private tokenCache: { accessToken: string; expiresAt: number } | null = null;
   private saKey: SaKey | null = null;
@@ -175,31 +168,19 @@ export class FirestoreClient {
     const sa = this.parseSaKey();
     const iat = Math.floor(now / 1000);
     const exp = iat + 3600;
-    const header = { alg: 'RS256', typ: 'JWT' };
-    const claims = {
-      iss: sa.client_email,
+    // Minting via jose (importPKCS8 + SignJWT): the algorithm is
+    // pinned to RS256 at both the key import and the protected
+    // header — nothing is negotiated from token contents.
+    const key = await importPKCS8(sa.private_key, 'RS256');
+    const assertion = await new SignJWT({
       scope: 'https://www.googleapis.com/auth/datastore',
-      aud: 'https://oauth2.googleapis.com/token',
-      iat,
-      exp,
-    };
-    const enc = (o: unknown): string =>
-      base64UrlEncode(new TextEncoder().encode(JSON.stringify(o)));
-    const unsigned = `${enc(header)}.${enc(claims)}`;
-    const der = pemToDer(sa.private_key);
-    const key = await webCrypto.subtle.importKey(
-      'pkcs8',
-      der as BufferSource,
-      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-      false,
-      ['sign'],
-    );
-    const sig = await webCrypto.subtle.sign(
-      'RSASSA-PKCS1-v1_5',
-      key,
-      new TextEncoder().encode(unsigned) as BufferSource,
-    );
-    const assertion = `${unsigned}.${base64UrlEncode(new Uint8Array(sig))}`;
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT' })
+      .setIssuer(sa.client_email)
+      .setAudience('https://oauth2.googleapis.com/token')
+      .setIssuedAt(iat)
+      .setExpirationTime(exp)
+      .sign(key);
     const body = new URLSearchParams({
       grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion,
