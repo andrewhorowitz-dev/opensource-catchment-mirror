@@ -57,6 +57,14 @@ describe('buildAccountEngine retention wiring (§13.1, Compliance C-F3)', () => 
   it('an over-ceiling host policy fails at construction, not at trim time', () => {
     expect(() => buildEngine({ tasks: 400 * 24 * 60 * 60 * 1000 })).toThrow(RetentionPolicyError);
   });
+
+  it('constructs with calendar retention at 30 days (Dec 12, 2026 ruling) — the removed 7-day ceiling no longer fails construction', () => {
+    // Regression (Dec 12, 2026): construction validates the whole
+    // policy, so the calendar ceiling entry failing here is what
+    // poisoned every sync and read fill for the account once the
+    // host configured the ruled 30-day calendar retention.
+    expect(buildEngine({ calendar: 30 * 24 * 60 * 60 * 1000 }).accountId).toBe('sub-1');
+  });
 });
 
 describe('one-hour pull cap — the skip is audit-recorded (§8.3)', () => {

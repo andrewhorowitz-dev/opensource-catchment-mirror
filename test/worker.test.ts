@@ -544,6 +544,33 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     expect(body.items.map((i) => i.id)).toEqual(['msg-1']);
   });
 
+  it('regression (Dec 12, 2026): mail sync + read succeed with CM_CALENDAR_RETENTION_DAYS=30 — the calendar retention no longer poisons the account engine', async () => {
+    // Andrew's Dec 12, 2026 ruling set calendar retention to 30
+    // days (CM_CALENDAR_RETENTION_DAYS=30). While the retention
+    // table carried a 7-day system-max entry for calendar, policy
+    // validation threw at engine construction inside the account
+    // Object — the bind backfill failed and every mail read fill
+    // failed with it (live: /read → 503 SOMETHING_WORSE, syncs
+    // recording RetentionPolicyError).
+    const ctx = await setup({ CM_CALENDAR_RETENTION_DAYS: '30' });
+    await bindAccount(ctx);
+    await ctx.runAlarm();
+
+    const auth = await authenticate(ctx);
+    const read = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.clientToken}` },
+        body: JSON.stringify({ feed: 'mail', accountId: SUB, clientId: auth.clientId }),
+      }),
+      ctx.env,
+    );
+    expect(read.status).toBe(200);
+    const body = (await read.json()) as { kind: string; items: { id: string }[] };
+    expect(body.kind).toBe('answer');
+    expect(body.items.map((i) => i.id)).toEqual(['msg-1']);
+  });
+
   it('connect start without an invite is a 400; unknown route is a 404', async () => {
     const ctx = await setup();
     const noInvite = await ctx.handlers.fetch(new Request('https://collector.example.com/connect/start'), ctx.env);

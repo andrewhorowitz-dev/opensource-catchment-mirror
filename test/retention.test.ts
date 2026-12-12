@@ -84,6 +84,27 @@ describe('host policy validation', () => {
     expect(() => validateHostPolicy({ mail: 30 * DAY_MS })).not.toThrow();
   });
 
+  it('calendar has no system-max ceiling entry (the 7-day entry was the module default, never a ruled ceiling)', () => {
+    // Same shape as mail above: the 7-day calendar entry in the
+    // system-max table was the module's own default dressed as a
+    // ceiling — the spec never authorized it. Andrew's Dec 12, 2026
+    // ruling (calendar retention 30 days, matching mail) is host
+    // configuration, so validation runs against Infinity here too.
+    expect(RETENTION_CEILINGS_MS.calendar).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it('a host policy with calendar retention at 30 days validates without throwing (Dec 12, 2026 ruling)', () => {
+    // Regression (Dec 12, 2026): with the 7-day ceiling entry in
+    // place, this exact policy — Andrew's configured
+    // CM_CALENDAR_RETENTION_DAYS=30 — threw RetentionPolicyError at
+    // engine construction and failed every sync and read fill for
+    // the account.
+    expect(() => validateHostPolicy({ calendar: 30 * DAY_MS })).not.toThrow();
+    expect(() => validateHostPolicy({ mail: 30 * DAY_MS, calendar: 30 * DAY_MS })).not.toThrow();
+    // And no ceiling means longer host configurations validate too.
+    expect(() => validateHostPolicy({ calendar: 365 * DAY_MS })).not.toThrow();
+  });
+
   it('mail falls back to the 30-day module default when undeclared', () => {
     expect(MAIL_RETENTION_DEFAULT_MS).toBe(30 * DAY_MS);
     expect(effectiveLimitMs({}, 'mail')).toBe(30 * DAY_MS);

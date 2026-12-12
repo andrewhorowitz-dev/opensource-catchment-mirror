@@ -68,13 +68,16 @@ access is revoked or the source item is deleted.
 
 ## Retention
 
-Retention is module configuration (§13.1) under the §13.2
-system-max ceiling for calendar events: cached events are
-**trimmed once they are more than a week past their end**. The
-default equals the ceiling; a host may configure a lower limit
-(`CM_CALENDAR_RETENTION_DAYS`, in days). Cancelled-event
-tombstones (below) trim on the same schedule. (This differs
-from mail's 30-day rule, which applies to mail only.)
+Retention is module configuration (§13.1). Calendar carries
+no §13.2 system-max ceiling (the one-week entry was removed on
+Dec 12, 2026 — it was the module default, never a ruled
+ceiling). This deployment configures 30 days: cached events
+are **trimmed once they are more than 30 days past their
+end** (`CM_CALENDAR_RETENTION_DAYS`, in days; where a host
+declares nothing, the module default is one week).
+Cancelled-event tombstones (below) trim on the same schedule.
+(Mail's 30-day rule is the same length but measured from the
+message's arrival; calendar's runs from the event's end.)
 
 ## Deletion and revocation (§9)
 
@@ -138,7 +141,7 @@ published by the change that introduced this file.
 > attendee email addresses, into the same cache, so reader
 > apps can read the cache instead of Google Calendar.
 > Catchment Mirror never changes anything in your Google
-> Calendar. Cached events are kept until a week after the
+> Calendar. Cached events are kept until 30 days after the
 > event has ended, and then trimmed. Deleting an event in
 > Google Calendar replaces the cached copy with a content-free
 > record of the deletion (no title or details), which is
