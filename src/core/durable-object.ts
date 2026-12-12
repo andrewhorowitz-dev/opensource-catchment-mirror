@@ -93,6 +93,7 @@ export interface CoordinatorEnv extends CollectorEnv {
     stores?: FirestoreStores;
     oauthHttp?: GoogleOAuthHttp;
     gmailFetch?: typeof fetch;
+    calendarFetch?: typeof fetch;
   };
 }
 
@@ -193,18 +194,28 @@ export class AccountSyncDO implements DurableObject {
       tenantId: this.tenantId,
       accountId: this.accountId,
       coordinator: this.coordinator,
-      stores: { tenantStore: stores.tenantStore, audit: stores.auditLog, registry: stores.registry },
+      stores: {
+        tenantStore: stores.tenantStore,
+        audit: stores.auditLog,
+        registry: stores.registry,
+        calendarStateStore: stores.calendarStateStore,
+      },
       vault,
       oauth,
-      // The configured mail retention (CM_MAIL_RETENTION_DAYS via
-      // cfg) is the base policy; an explicitly injected host policy
-      // still wins per feed (§13.1).
-      retentionPolicy: { mail: cfg.mailRetentionMs, ...(this.env.CM_RETENTION_POLICY ?? {}) },
+      // The configured retentions (CM_MAIL_RETENTION_DAYS and
+      // CM_CALENDAR_RETENTION_DAYS via cfg) are the base policy; an
+      // explicitly injected host policy still wins per feed (§13.1).
+      retentionPolicy: {
+        mail: cfg.mailRetentionMs,
+        calendar: cfg.calendarRetentionMs,
+        ...(this.env.CM_RETENTION_POLICY ?? {}),
+      },
       ...(this.env.__test?.gmailFetch ? { fetchFn: this.env.__test.gmailFetch } : {}),
+      ...(this.env.__test?.calendarFetch ? { calendarFetchFn: this.env.__test.calendarFetch } : {}),
     });
     this.readService = new ReadService({
       coordinator: this.coordinator,
-      fill: async () => {
+      fill: async (feed) => {
         // Read fills are automatic attempts too: the same sync
         // gate applies. A gated fill is not an error and records
         // no failure — the read is served from whatever the cache
@@ -214,7 +225,15 @@ export class AccountSyncDO implements DurableObject {
         if (!gate.allowed) return;
         try {
           setSpanAttributes({ 'trigger.kind': 'read-fill' });
-          await this.engine?.syncMail();
+          // The fill pulls the feed the read asked for (Phase 2):
+          // a calendar read fills the calendar cache, a mail read
+          // fills mail. A feed with no pull wired returns without
+          // work — the read serves whatever the cache holds.
+          if (feed === 'calendar') {
+            await this.engine?.syncCalendar();
+          } else if (feed === 'mail') {
+            await this.engine?.syncMail();
+          }
         } catch (err) {
           // A failed fill IS a failed sync: record it in the health
           // signals, the same recording the alarm path has always
@@ -504,10 +523,19 @@ export class AccountSyncDO implements DurableObject {
             switch (body.kind) {
               case 'stop-watch':
                 await engine.stopWatch();
+                await engine.stopCalendarChannels();
                 return Response.json({ ok: true, kind: 'stop-watch' });
               case 'renew-watch':
                 await engine.ensureWatch();
                 return Response.json({ ok: true, kind: 'renew-watch' });
+              case 'renew-calendar-channels':
+                await engine.ensureCalendarChannels();
+                return Response.json({ ok: true, kind: 'renew-calendar-channels' });
+              case 'sync-calendar': {
+                const summary = await engine.syncCalendar();
+                await this.rearmQuietly();
+                return Response.json({ ok: true, kind: 'sync-calendar', ...summary });
+              }
               case 'reconcile': {
                 const summary = await engine.reconcile();
                 await this.coordinator.markReconciled();
@@ -516,6 +544,7 @@ export class AccountSyncDO implements DurableObject {
               }
               case 'purge': {
                 const purged = await stores.tenantStore.purgeAccount(this.tenantId, this.accountId);
+                await stores.calendarStateStore.purgeAccount(this.tenantId, this.accountId);
                 await this.coordinator.purgeLocal();
                 return Response.json({ ok: true, kind: 'purge', purged });
               }
@@ -718,6 +747,17 @@ export class AccountSyncDO implements DurableObject {
           if (await recordFailure(err, { collationStep: false })) return;
         }
         try {
+          // Calendar channel renewal rides the same leg discipline
+          // (Phase 2, §3.2): channels expire like Gmail watches, so
+          // they renew in the hourly reconciliation, ungated, and
+          // a failing renewal is isolated exactly like a failing
+          // watch renewal — it never preempts the sync legs below.
+          await engine.ensureCalendarChannels();
+        } catch (err) {
+          reconciled = false;
+          if (await recordFailure(err, { collationStep: false })) return;
+        }
+        try {
           await engine.trimRetention();
         } catch (err) {
           reconciled = false;
@@ -732,7 +772,23 @@ export class AccountSyncDO implements DurableObject {
       // is no reason to make the call.
       const collation = await this.coordinator.collationGate();
       if (!collation.allowed) return;
-      await engine.syncMail();
+      // The sync legs are isolated per feed (Phase 2): a calendar
+      // pull failing must not starve mail, and a mail failure must
+      // not starve calendar — the same leg-isolation discipline
+      // as the reconciliation legs above. Each failing leg records
+      // once through recordFailure (token death still stops the
+      // fire); the calendar module itself never records, so no
+      // failure is double-counted.
+      try {
+        await engine.syncMail();
+      } catch (err) {
+        if (await recordFailure(err)) return;
+      }
+      try {
+        await engine.syncCalendar();
+      } catch (err) {
+        await recordFailure(err);
+      }
     } catch (err) {
       await recordFailure(err);
     } finally {

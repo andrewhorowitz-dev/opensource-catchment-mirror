@@ -23,7 +23,21 @@ export * from './feeds/types.js';
 export { MailModule, MAIL_SCOPES, MAX_PULL_WINDOW_MS, anchorQueryFor } from './feeds/mail/mail.js';
 export * from './feeds/mail/gmail-client.js';
 export * from './feeds/mail/throttle.js';
-export { CalendarModule, CALENDAR_SCOPES } from './feeds/calendar/calendar.js';
+export {
+  CalendarModule,
+  CALENDAR_SCOPES,
+  SyncTokenGoneError,
+  RESYNC_WINDOW_MS,
+  CHANNEL_RENEWAL_MARGIN_MS,
+  calendarItemId,
+  tombstonePayload,
+  type CalendarClient,
+  type CalendarEvent,
+  type CalendarListEntry,
+  type CalendarModuleDeps,
+  type CalendarSyncOutcome,
+} from './feeds/calendar/calendar.js';
+export * from './store/calendar-state.js';
 export { TasksModule, TASKS_SCOPES } from './feeds/tasks/tasks.js';
 export { NotesModule, NOTES_SCOPES } from './feeds/notes/notes.js';
 
@@ -34,6 +48,8 @@ export * from './auth/audit.js';
 export * from './auth/token-vault.js';
 export * from './auth/oauth.js';
 export { RestGmailClient, GmailApiError } from './google/gmail-rest.js';
+export { RestCalendarClient, CalendarApiError, calendarErrorReason } from './google/calendar-rest.js';
+export * from './host/calendar-webhook.js';
 export { PubSubOidcVerifier, OidcVerificationError } from './google/oidc.js';
 export type { OidcFailureReason } from './google/oidc.js';
 export { createFirestoreStores } from './store/firestore-rest.js';

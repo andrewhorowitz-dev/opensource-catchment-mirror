@@ -38,8 +38,7 @@ function gmailMessage(id: string, subject: string, at: number, historyId: string
 }
 
 /** Fake Gmail transport: one baseline message, then one history add. */
-function makeGmailFetch() {
-  let historyServed = false;
+function makeGmailFetch() {  let historyServed = false;
   const calls: string[] = [];
   const fetchFn = (async (input: unknown, init?: RequestInit) => {
     const url = String(input);
@@ -68,6 +67,44 @@ function makeGmailFetch() {
     if (url.includes('/users/me/messages/msg-2')) return json(gmailMessage('msg-2', 'Pushed', NOW, '101'));
     void init;
     return json({ error: 'not found' }, 404);
+  }) as typeof fetch;
+  return { fetchFn, calls };
+}
+
+/** Fake Calendar transport: one primary calendar with one upcoming event. */
+function makeCalendarFetch() {
+  const calls: string[] = [];
+  const fetchFn = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    calls.push(url);
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    if (url.includes('/channels/stop')) return new Response(null, { status: 204 });
+    if (url.includes('/events/watch')) {
+      return json({ resourceId: 'res-cal', expiration: String(NOW + 30 * 86400_000) });
+    }
+    if (url.includes('/calendarList')) {
+      return json({ items: [{ id: 'cal-primary', primary: true, summary: 'Main' }] });
+    }
+    if (url.includes('/calendars/cal-primary/events')) {
+      if (url.includes('syncToken=')) return json({ items: [], nextSyncToken: 'ctok-2' });
+      return json({
+        items: [
+          {
+            id: 'ev-1',
+            status: 'confirmed',
+            summary: 'Team standup',
+            created: new Date(NOW - 1000).toISOString(),
+            updated: new Date(NOW - 1000).toISOString(),
+            start: { dateTime: new Date(NOW + 3600_000).toISOString() },
+            end: { dateTime: new Date(NOW + 2 * 3600_000).toISOString() },
+          },
+        ],
+        nextSyncToken: 'ctok-1',
+      });
+    }
+    void init;
+    return json({ items: [] });
   }) as typeof fetch;
   return { fetchFn, calls };
 }
@@ -124,6 +161,7 @@ const OPERATOR_KEY = 'operator-secret';
 async function setup() {
   const stores: MemoryStores = createMemoryStores();
   const gmail = makeGmailFetch();
+  const calendar = makeCalendarFetch();
   const doEnv: CoordinatorEnv = {
     CM_TENANT_ID: TENANT,
     CM_PROJECT_NUMBER: '433340300416',
@@ -140,7 +178,7 @@ async function setup() {
     // bind reconcile immediately. Pacing itself is covered by
     // test/collation.test.ts.
     CM_COLLATE_FLOOR_SECONDS: '0',
-    __test: { stores, oauthHttp, gmailFetch: gmail.fetchFn },
+    __test: { stores, oauthHttp, gmailFetch: gmail.fetchFn, calendarFetch: calendar.fetchFn },
   };
   const { namespace, fireAlarm } = makeNamespace(doEnv);
   const env: CollectorEnv = {
@@ -161,7 +199,7 @@ async function setup() {
   /** Fire the account Object's collation timer (the pull trigger). */
   const runAlarm = () => fireAlarm(`${TENANT}:${SUB}`);
   const { key: readerKey } = await issueReaderKey(stores.readerKeyStore, TENANT, 'test-reader');
-  return { stores, env, handlers, runAlarm, readerKey, gmailCalls: gmail.calls };
+  return { stores, env, handlers, runAlarm, readerKey, gmailCalls: gmail.calls, calendarCalls: calendar.calls };
 }
 
 async function bindAccount(ctx: Awaited<ReturnType<typeof setup>>) {
@@ -269,6 +307,80 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     const auditTypes = (await ctx.stores.auditLog.list(TENANT)).map((e) => e.type);
     expect(auditTypes).toContain('revocation-freeze');
     expect(auditTypes).toContain('purge-complete');
+  });
+
+  it('calendar: a verified channel notification drives a gated pull and the reader serves the cached events', async () => {
+    const ctx = await setup();
+    await bindAccount(ctx);
+
+    // Phase 2 enablement is a per-account deployment step (§19):
+    // the bind enabled mail only, so the test switches the
+    // calendar feed on in the registry record, exactly as the
+    // operator step will, and registers the channel the webhook
+    // will present (as ensureChannels would have stored it).
+    const record = await ctx.stores.registry.getAccount(TENANT, SUB);
+    expect(record).toBeDefined();
+    await ctx.stores.registry.putAccount({ ...record!, feeds: ['mail', 'calendar'] });
+    await ctx.stores.calendarStateStore.putCalendarState({
+      tenantId: TENANT,
+      accountId: SUB,
+      calendarId: 'cal-primary',
+      channel: {
+        channelId: 'chan-e2e',
+        resourceId: 'res-cal',
+        calendarId: 'cal-primary',
+        expiration: NOW + 30 * 86400_000,
+      },
+    });
+
+    // A forged channel is answered identically and stamps nothing:
+    // no calendar call follows from it.
+    const forged = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/calendar/notify', {
+        method: 'POST',
+        headers: {
+          'x-goog-channel-id': 'chan-forged',
+          'x-goog-resource-id': 'res-cal',
+          'x-goog-resource-state': 'exists',
+        },
+      }),
+      ctx.env,
+    );
+    expect(forged.status).toBe(200);
+    const probeAudits = (await ctx.stores.auditLog.list(TENANT)).filter((e) => e.type === 'calendar-probe');
+    expect(probeAudits).toHaveLength(1);
+    // The audit record carries a hash of the channel ID, never the ID.
+    expect(JSON.stringify(probeAudits[0]?.detail)).not.toContain('chan-forged');
+
+    // The verified notification stamps the account; the timer fire
+    // pulls through the collation gate and caches the event.
+    const notify = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/calendar/notify', {
+        method: 'POST',
+        headers: {
+          'x-goog-channel-id': 'chan-e2e',
+          'x-goog-resource-id': 'res-cal',
+          'x-goog-resource-state': 'exists',
+        },
+      }),
+      ctx.env,
+    );
+    expect(notify.status).toBe(200);
+    await ctx.runAlarm();
+    expect(ctx.calendarCalls.some((u) => u.includes('/calendars/cal-primary/events'))).toBe(true);
+
+    const read = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
+        body: JSON.stringify({ feed: 'calendar', accountId: SUB }),
+      }),
+      ctx.env,
+    );
+    expect(read.status).toBe(200);
+    const body = (await read.json()) as { kind: string; items: { id: string }[] };
+    expect(body.kind).toBe('answer');
+    expect(body.items.map((i) => i.id)).toEqual(['cal-primary:ev-1']);
   });
 
   it('a reader key can NOT revoke: destruction requires the operator key (Security S2)', async () => {

@@ -1,0 +1,246 @@
+/**
+ * Calendar module behavior (Phase 2, spec §3.2): calendar
+ * selection, per-calendar sync state, the initial window sync,
+ * incremental pulls, channel registration/renewal/stop, and
+ * per-calendar failure isolation.
+ */
+
+import { describe, expect, it } from 'vitest';
+import { AccountCoordinator, MemoryStorage } from '../src/core/coordinator.js';
+import { InMemoryTenantStore } from '../src/store/firestore.js';
+import { InMemoryCalendarStateStore } from '../src/store/calendar-state.js';
+import {
+  CalendarModule,
+  type CalendarClient,
+  type CalendarEvent,
+} from '../src/feeds/calendar/calendar.js';
+import { NOW } from './helpers.js';
+
+const CTX = { tenantId: 'tenant-1', accountId: 'sub-123' };
+const DAY = 24 * 60 * 60 * 1000;
+
+function coordinator() {
+  return new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => NOW);
+}
+
+function ev(id: string, calendarId: string, overrides: Partial<CalendarEvent> = {}): CalendarEvent {
+  return {
+    id,
+    calendarId,
+    status: 'confirmed',
+    updated: NOW,
+    start: NOW + DAY,
+    end: NOW + DAY + 3600_000,
+    payload: { id, summary: `event ${id}` },
+    ...overrides,
+  };
+}
+
+function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
+  return {
+    calendarList: async () => [
+      { id: 'cal-primary', primary: true },
+      { id: 'cal-other', primary: false },
+    ],
+    eventsList: async () => ({ events: [], nextSyncToken: 'tok-next' }),
+    eventsListWindow: async () => ({ events: [], nextSyncToken: 'tok-window' }),
+    watch: async () => ({ resourceId: 'res-new', expiration: NOW + 30 * DAY }),
+    stopChannel: async () => {},
+    ...overrides,
+  };
+}
+
+function makeModule(client: CalendarClient, extra: { extraCalendarIds?: string[] } = {}) {
+  const store = new InMemoryTenantStore();
+  const stateStore = new InMemoryCalendarStateStore();
+  const mod = new CalendarModule({
+    client,
+    store,
+    stateStore,
+    coordinator: coordinator(),
+    now: () => NOW,
+    newChannelId: () => 'chan-fixed',
+    ...(extra.extraCalendarIds ? { extraCalendarIds: extra.extraCalendarIds } : {}),
+  });
+  return { mod, store, stateStore };
+}
+
+describe('calendar module sync', () => {
+  it('an initial sync with no stored token uses the window listing and adopts its token', async () => {
+    let windowArgs: { timeMin: number; timeMax: number } | undefined;
+    const client = stubClient({
+      eventsList: async () => {
+        throw new Error('eventsList must not run without a stored token');
+      },
+      eventsListWindow: async (calendarId, timeMin, timeMax) => {
+        windowArgs = { timeMin, timeMax };
+        return { events: [ev('e1', calendarId)], nextSyncToken: 'tok-window' };
+      },
+    });
+    const { mod, store, stateStore } = makeModule(client);
+    const sync = await mod.syncCalendar(CTX, 'cal-primary');
+    expect(sync.result).toEqual({ feed: 'calendar', upserted: 1, deleted: 0, rebaselined: true });
+    expect(sync.rebaselineReason).toBe('initial');
+    // The window is bounded: 30 days either side of now (§3.2).
+    expect(windowArgs).toEqual({ timeMin: NOW - 30 * DAY, timeMax: NOW + 30 * DAY });
+    expect(await store.getItem('tenant-1', 'calendar', 'cal-primary:e1')).toBeDefined();
+    const state = await stateStore.getCalendarState('tenant-1', 'sub-123', 'cal-primary');
+    expect(state?.syncToken).toBe('tok-window');
+  });
+
+  it('an incremental sync uses the stored token and applies updates', async () => {
+    let seenToken: string | undefined;
+    const client = stubClient({
+      eventsList: async (_calendarId, syncToken) => {
+        seenToken = syncToken;
+        return { events: [ev('e1', 'cal-primary')], nextSyncToken: 'tok-2' };
+      },
+      eventsListWindow: async () => {
+        throw new Error('window listing must not run when a token exists');
+      },
+    });
+    const { mod, stateStore } = makeModule(client);
+    await stateStore.putCalendarState({
+      tenantId: 'tenant-1',
+      accountId: 'sub-123',
+      calendarId: 'cal-primary',
+      syncToken: 'tok-1',
+    });
+    const sync = await mod.syncCalendar(CTX, 'cal-primary');
+    expect(seenToken).toBe('tok-1');
+    expect(sync.result).toEqual({ feed: 'calendar', upserted: 1, deleted: 0, rebaselined: false });
+    expect(sync.rebaselineReason).toBeUndefined();
+    const state = await stateStore.getCalendarState('tenant-1', 'sub-123', 'cal-primary');
+    expect(state?.syncToken).toBe('tok-2');
+  });
+
+  it('syncs only the primary calendar plus configured extras', async () => {
+    const listed: string[] = [];
+    const client = stubClient({
+      eventsListWindow: async (calendarId) => {
+        listed.push(calendarId);
+        return { events: [], nextSyncToken: 't' };
+      },
+    });
+    const { mod } = makeModule(client, { extraCalendarIds: ['cal-other'] });
+    await mod.syncAccount(CTX);
+    expect(listed.sort()).toEqual(['cal-other', 'cal-primary']);
+
+    const primaryOnly = makeModule(client);
+    listed.length = 0;
+    await primaryOnly.mod.syncAccount(CTX);
+    expect(listed).toEqual(['cal-primary']);
+  });
+
+  it('one calendar failing does not stop the others, and the failure still surfaces', async () => {
+    const client = stubClient({
+      eventsListWindow: async (calendarId) => {
+        if (calendarId === 'cal-primary') throw new Error('primary exploded');
+        return { events: [ev('e9', calendarId)], nextSyncToken: 't' };
+      },
+    });
+    const { mod, store } = makeModule(client, { extraCalendarIds: ['cal-other'] });
+    await expect(mod.syncAccount(CTX)).rejects.toThrow('primary exploded');
+    expect(await store.getItem('tenant-1', 'calendar', 'cal-other:e9')).toBeDefined();
+  });
+});
+
+describe('calendar module channels', () => {
+  it('registers a channel when none is stored', async () => {
+    const watched: { calendarId: string; channelId: string; address: string }[] = [];
+    const client = stubClient({
+      watch: async (calendarId, channelId, address) => {
+        watched.push({ calendarId, channelId, address });
+        return { resourceId: 'res-9', expiration: NOW + 30 * DAY };
+      },
+    });
+    const { mod, stateStore } = makeModule(client);
+    const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(outcome).toEqual({ registered: ['cal-primary'], renewed: [], kept: [] });
+    expect(watched).toEqual([
+      { calendarId: 'cal-primary', channelId: 'chan-fixed', address: 'https://collector.invalid/calendar/notify' },
+    ]);
+    const state = await stateStore.getCalendarState('tenant-1', 'sub-123', 'cal-primary');
+    expect(state?.channel).toEqual({
+      channelId: 'chan-fixed',
+      resourceId: 'res-9',
+      calendarId: 'cal-primary',
+      expiration: NOW + 30 * DAY,
+    });
+  });
+
+  it('renews a channel inside the margin and stops the old one', async () => {
+    const stopped: { channelId: string; resourceId: string }[] = [];
+    const client = stubClient({
+      stopChannel: async (channelId, resourceId) => {
+        stopped.push({ channelId, resourceId });
+      },
+    });
+    const { mod, stateStore } = makeModule(client);
+    await stateStore.putCalendarState({
+      tenantId: 'tenant-1',
+      accountId: 'sub-123',
+      calendarId: 'cal-primary',
+      syncToken: 'tok-keep',
+      channel: {
+        channelId: 'chan-old',
+        resourceId: 'res-old',
+        calendarId: 'cal-primary',
+        expiration: NOW + 3 * DAY, // inside the 7-day renewal margin
+      },
+    });
+    const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(outcome).toEqual({ registered: [], renewed: ['cal-primary'], kept: [] });
+    expect(stopped).toEqual([{ channelId: 'chan-old', resourceId: 'res-old' }]);
+    const state = await stateStore.getCalendarState('tenant-1', 'sub-123', 'cal-primary');
+    expect(state?.channel?.channelId).toBe('chan-fixed');
+    // Renewal never disturbs the sync cursor.
+    expect(state?.syncToken).toBe('tok-keep');
+  });
+
+  it('leaves a healthy channel untouched', async () => {
+    let watchCalls = 0;
+    const client = stubClient({
+      watch: async () => {
+        watchCalls++;
+        return { resourceId: 'res-x', expiration: NOW + 30 * DAY };
+      },
+    });
+    const { mod, stateStore } = makeModule(client);
+    await stateStore.putCalendarState({
+      tenantId: 'tenant-1',
+      accountId: 'sub-123',
+      calendarId: 'cal-primary',
+      channel: {
+        channelId: 'chan-healthy',
+        resourceId: 'res-healthy',
+        calendarId: 'cal-primary',
+        expiration: NOW + 20 * DAY, // outside the renewal margin
+      },
+    });
+    const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(outcome).toEqual({ registered: [], renewed: [], kept: ['cal-primary'] });
+    expect(watchCalls).toBe(0);
+  });
+
+  it('stopChannels stops every channel and clears the stored state', async () => {
+    const stopped: string[] = [];
+    const client = stubClient({
+      stopChannel: async (channelId) => {
+        stopped.push(channelId);
+      },
+    });
+    const { mod, stateStore } = makeModule(client, { extraCalendarIds: ['cal-other'] });
+    for (const calendarId of ['cal-primary', 'cal-other']) {
+      await stateStore.putCalendarState({
+        tenantId: 'tenant-1',
+        accountId: 'sub-123',
+        calendarId,
+        channel: { channelId: `chan-${calendarId}`, resourceId: 'res', calendarId, expiration: NOW + DAY },
+      });
+    }
+    await mod.stopChannels(CTX);
+    expect(stopped.sort()).toEqual(['chan-cal-other', 'chan-cal-primary']);
+    expect(await stateStore.listCalendarStates('tenant-1', 'sub-123')).toEqual([]);
+  });
+});

@@ -465,8 +465,8 @@ export class ConnectFlow {
         feed: 'calendar',
         scopes: CALENDAR_SCOPES,
         caches:
-          'Calendar events (titles, times, locations, descriptions, and attendee addresses) from this account\'s calendars, mirrored into the collector cache so reader apps read the cache instead of Google Calendar. Calendar caching starts when the calendar feed is enabled for the account (Phase 2); the permission is granted at this consent.',
-        retention: `Cached calendar events are trimmed once they are more than ${calendarDays} days past their end (the configured calendar retention). Deleting an event in Google Calendar deletes the cached copy. Revoking access freezes the account at once and purges the cache and the stored token.`,
+          'Calendar events (titles, times, locations, descriptions, and attendee addresses) from this account\'s primary calendar, plus any additional calendars the operator has configured, mirrored into the collector cache so reader apps read the cache instead of Google Calendar. Calendar caching starts when the calendar feed is enabled for the account (Phase 2); the permission is granted at this consent.',
+        retention: `Cached calendar events are trimmed once they are more than ${calendarDays} days past their end (the configured calendar retention). Deleting an event in Google Calendar replaces the cached copy with a content-free record of the deletion, trimmed on the same schedule. Revoking access freezes the account at once and purges the cache and the stored token.`,
       },
     ];
   }

@@ -19,6 +19,11 @@ import type { ReaderKeyRecord, ReaderKeyStore } from '../host/reader-keys.js';
 import { FEED_IDS, type CachedItem, type FeedId, type TenantId, type AccountId } from '../core/types.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { itemPath, type TenantStore } from './firestore.js';
+import {
+  calendarStatePath,
+  type CalendarStateStore,
+  type CalendarSyncState,
+} from './calendar-state.js';
 import { importPKCS8, SignJWT } from 'jose';
 
 const webCrypto = (globalThis as unknown as { crypto: Crypto }).crypto;
@@ -593,6 +598,99 @@ export class FirestoreReaderKeyStore implements ReaderKeyStore {
   }
 }
 
+// --- Calendar state store ------------------------------------------------------
+
+export class FirestoreCalendarStateStore implements CalendarStateStore {
+  constructor(private readonly client: FirestoreClient) {}
+
+  /**
+   * Read one state doc, verifying the record's own tenant/account/
+   * calendar fields against the addressed scope before trusting it
+   * (the same defense-in-depth as the sibling stores): a doc whose
+   * fields disagree with its path is not this scope's state.
+   */
+  private fieldsToState(
+    fields: Record<string, unknown>,
+    tenantId: TenantId,
+    accountId: AccountId,
+    calendarId: string,
+  ): CalendarSyncState | undefined {
+    if (fields.tenantId !== tenantId || fields.accountId !== accountId || fields.calendarId !== calendarId) {
+      return undefined;
+    }
+    return fields as unknown as CalendarSyncState;
+  }
+
+  async getCalendarState(
+    tenantId: TenantId,
+    accountId: AccountId,
+    calendarId: string,
+  ): Promise<CalendarSyncState | undefined> {
+    const f = await this.client.getDoc(calendarStatePath(tenantId, accountId, calendarId));
+    if (!f) return undefined;
+    return this.fieldsToState(f, tenantId, accountId, calendarId);
+  }
+
+  async putCalendarState(state: CalendarSyncState): Promise<void> {
+    await this.client.patchDoc(calendarStatePath(state.tenantId, state.accountId, state.calendarId), {
+      ...(state as unknown as Record<string, unknown>),
+    });
+  }
+
+  async listCalendarStates(tenantId: TenantId, accountId: AccountId): Promise<CalendarSyncState[]> {
+    const docs = await this.client.runQuery(`tenants/${tenantId}`, 'calendarStates', [
+      { field: 'accountId', value: accountId },
+    ]);
+    const out: CalendarSyncState[] = [];
+    for (const doc of docs) {
+      // Defense in depth: never trust the query scope alone.
+      if (doc.fields.tenantId !== tenantId || doc.fields.accountId !== accountId) continue;
+      out.push(doc.fields as unknown as CalendarSyncState);
+    }
+    return out;
+  }
+
+  async findByChannelId(
+    tenantId: TenantId,
+    channelId: string,
+  ): Promise<{ accountId: AccountId; state: CalendarSyncState } | undefined> {
+    const docs = await this.client.runQuery(`tenants/${tenantId}`, 'calendarStates', [
+      { field: 'channel.channelId', value: channelId },
+    ]);
+    for (const doc of docs) {
+      if (doc.fields.tenantId !== tenantId) continue;
+      const state = doc.fields as unknown as CalendarSyncState;
+      // The query matched on a nested field path; re-verify the
+      // resolved record carries exactly this channel before any
+      // caller acts on it (§8.2: context is re-resolved against
+      // stored registrations, never trusted from the lookup alone).
+      if (state.channel?.channelId !== channelId) continue;
+      return { accountId: state.accountId, state };
+    }
+    return undefined;
+  }
+
+  async deleteCalendarState(
+    tenantId: TenantId,
+    accountId: AccountId,
+    calendarId: string,
+  ): Promise<boolean> {
+    const existing = await this.getCalendarState(tenantId, accountId, calendarId);
+    if (!existing) return false;
+    await this.client.deleteDoc(calendarStatePath(tenantId, accountId, calendarId));
+    return true;
+  }
+
+  async purgeAccount(tenantId: TenantId, accountId: AccountId): Promise<number> {
+    const states = await this.listCalendarStates(tenantId, accountId);
+    const names = states.map((s) =>
+      this.client.docName(calendarStatePath(tenantId, accountId, s.calendarId)),
+    );
+    await this.client.commitDeletes(names);
+    return states.length;
+  }
+}
+
 // --- Factory ---------------------------------------------------------------------
 
 export function createFirestoreStores(deps: FirestoreClientDeps): {
@@ -602,6 +700,7 @@ export function createFirestoreStores(deps: FirestoreClientDeps): {
   registry: FirestoreAccountRegistry;
   auditLog: FirestoreAuditLog;
   readerKeyStore: FirestoreReaderKeyStore;
+  calendarStateStore: FirestoreCalendarStateStore;
 } {
   const client = deps.client ?? new FirestoreClient(deps);
   return {
@@ -611,5 +710,6 @@ export function createFirestoreStores(deps: FirestoreClientDeps): {
     registry: new FirestoreAccountRegistry(client),
     auditLog: new FirestoreAuditLog(client),
     readerKeyStore: new FirestoreReaderKeyStore(client),
+    calendarStateStore: new FirestoreCalendarStateStore(client),
   };
 }

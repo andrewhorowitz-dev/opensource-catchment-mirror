@@ -7,6 +7,7 @@ import { RetentionPolicyError } from '../src/core/retention.js';
 import { buildAccountEngine } from '../src/host/engine.js';
 import { configFromEnv } from '../src/host/config.js';
 import { InMemoryTenantStore } from '../src/store/firestore.js';
+import { InMemoryCalendarStateStore } from '../src/store/calendar-state.js';
 
 const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
 
@@ -40,6 +41,7 @@ function buildEngine(retentionPolicy: Parameters<typeof buildAccountEngine>[0]['
       tenantStore: new InMemoryTenantStore(),
       audit: new MemoryAuditLog(),
       registry: new MemoryAccountRegistry(),
+      calendarStateStore: new InMemoryCalendarStateStore(),
     },
     vault,
     oauth,
@@ -116,6 +118,7 @@ describe('one-hour pull cap — the skip is audit-recorded (§8.3)', () => {
         tenantStore: new InMemoryTenantStore(),
         audit,
         registry: new MemoryAccountRegistry(),
+        calendarStateStore: new InMemoryCalendarStateStore(),
       },
       vault,
       oauth,
