@@ -110,6 +110,53 @@ export const RECONCILE_INTERVAL_MS = 60 * 60 * 1000;
 export const RECENT_WINDOW_LIMIT = 200;
 
 /**
+ * Byte ceiling on the hot-cache recent window's serialized form.
+ * The window is stored as ONE Durable Object storage value, and
+ * the platform caps a single value at 2 MB (SQLite storage) — a
+ * count cap alone cannot bound it, because item sizes vary
+ * without limit. The Dec 11, 2026 incident: the largest
+ * account's 200-item window outgrew the cap and every applying
+ * sync threw SQLITE_TOOBIG at the put. The ceiling sits at half
+ * the platform cap: the window is measured in UTF-8 JSON bytes,
+ * and the headroom absorbs any difference between that measure
+ * and the storage layer's own encoding. A safety bound, not a
+ * tuning knob.
+ */
+export const RECENT_WINDOW_MAX_BYTES = 1_000_000;
+
+const textEncoder = new TextEncoder();
+
+/** UTF-8 byte length of a value's JSON serialization. */
+function serializedBytes(value: unknown): number {
+  return textEncoder.encode(JSON.stringify(value)).length;
+}
+
+/**
+ * Trim the recent window to its bounds — at most
+ * RECENT_WINDOW_LIMIT items and at most RECENT_WINDOW_MAX_BYTES
+ * serialized bytes — evicting oldest first under both. An item
+ * whose own serialized size exceeds the byte ceiling is evicted
+ * too: it is simply never held in the hot cache (it lives in the
+ * durable store and reads fall back to it), so no single item
+ * can make the window write throw.
+ */
+function trimRecentWindow(window: CachedItem[]): CachedItem[] {
+  const byCount = window.slice(-RECENT_WINDOW_LIMIT);
+  // The serialized array is the items' serializations joined by
+  // commas inside brackets; measure each item once and sum.
+  const itemBytes = byCount.map((item) => serializedBytes(item));
+  let total = itemBytes.reduce((sum, n) => sum + n, 0) + Math.max(0, byCount.length - 1) + 2;
+  let first = 0;
+  for (const bytes of itemBytes) {
+    if (total <= RECENT_WINDOW_MAX_BYTES) break;
+    total -= bytes;
+    if (byCount.length - first > 1) total -= 1; // the comma that followed the evicted item
+    first += 1;
+  }
+  return first === 0 ? byCount : byCount.slice(first);
+}
+
+/**
  * One tombstone record: a source item ID a sync found permanently
  * gone at fetch time (per-message 404) and treated as deleted.
  * Kept so the ID is identifiable after the fact — the Dec 3, 2026
@@ -439,7 +486,7 @@ export class AccountCoordinator {
     } else {
       window.push(change.item);
     }
-    const trimmed = window.slice(-RECENT_WINDOW_LIMIT);
+    const trimmed = trimRecentWindow(window);
     await this.storage.put(WINDOW_KEY, trimmed);
     return trimmed;
   }
