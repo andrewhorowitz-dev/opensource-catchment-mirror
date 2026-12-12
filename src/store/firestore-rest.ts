@@ -29,6 +29,7 @@ import {
   calendarStatePath,
   type CalendarStateStore,
   type CalendarSyncState,
+  type CalendarWindowEdges,
 } from './calendar-state.js';
 import { importPKCS8, SignJWT } from 'jose';
 
@@ -779,6 +780,50 @@ export class FirestoreCalendarStateStore implements CalendarStateStore {
 
   async putAppliedFeedState(tenantId: TenantId, accountId: AccountId, state: FeedState): Promise<void> {
     await this.client.patchDoc(calendarFeedStatePath(tenantId, accountId), { tenantId, accountId, state });
+  }
+
+  async getAppliedCalendarWindow(
+    tenantId: TenantId,
+    accountId: AccountId,
+  ): Promise<CalendarWindowEdges | undefined> {
+    const f = await this.client.getDoc(calendarFeedStatePath(tenantId, accountId));
+    if (!f) return undefined;
+    // Same defense-in-depth as the applied feed state on this
+    // doc: a doc whose fields disagree with its path is not this
+    // scope's record, and edges that are not both positive
+    // numbers are no edges — the engine then reads the record as
+    // absent and falls back to the default edges.
+    if (f.tenantId !== tenantId || f.accountId !== accountId) return undefined;
+    const backDays = f.windowBackDays;
+    const forwardDays = f.windowForwardDays;
+    if (
+      typeof backDays !== 'number' ||
+      typeof forwardDays !== 'number' ||
+      !Number.isFinite(backDays) ||
+      !Number.isFinite(forwardDays) ||
+      backDays <= 0 ||
+      forwardDays <= 0
+    ) {
+      return undefined;
+    }
+    return { backDays, forwardDays };
+  }
+
+  async putAppliedCalendarWindow(
+    tenantId: TenantId,
+    accountId: AccountId,
+    edges: CalendarWindowEdges,
+  ): Promise<void> {
+    // Fields on the SAME calendarFeedStates doc as the applied
+    // feed state: patchDoc's update mask touches only the named
+    // fields, so the two records coexist without overwriting
+    // each other.
+    await this.client.patchDoc(calendarFeedStatePath(tenantId, accountId), {
+      tenantId,
+      accountId,
+      windowBackDays: edges.backDays,
+      windowForwardDays: edges.forwardDays,
+    });
   }
 }
 
