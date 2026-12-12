@@ -10,6 +10,17 @@ export type FeedId = 'mail' | 'calendar' | 'tasks' | 'notes';
 
 export const FEED_IDS: readonly FeedId[] = ['mail', 'calendar', 'tasks', 'notes'];
 
+/**
+ * A feed's run state (Dec 12, 2026, §19): 'on' runs the feed,
+ * 'hold' pauses its pulls while keeping its registrations warm,
+ * 'off' stops it fully. Set per feed by the operator's
+ * CM_MAIL_STATE / CM_CALENDAR_STATE vars (src/host/config.ts);
+ * the engine compares the configured state against the applied
+ * state it persists per account and runs the difference's
+ * transition actions once.
+ */
+export type FeedState = 'on' | 'hold' | 'off';
+
 /** A tenant is one operator-side user of the subsystem (spec §4). */
 export type TenantId = string;
 

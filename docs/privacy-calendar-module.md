@@ -6,15 +6,17 @@ data handling. It describes the mechanism as designed in spec
 §3.2; each host remains responsible for its own policy page and
 its own verification.
 
-**Status (updated Dec 11, 2026).** The permission step was
+**Status (updated Dec 12, 2026).** The permission step was
 pulled forward at Andrew's direction: the collector's connect
 flow requests the calendar scope now (§14.4), ahead of the
 module wiring. The module itself is now built and wired into
 the collector (Phase 2): per-calendar sync state, push channels,
 the gated pull, retention, and the reader API all run through
 the same machinery as mail. No calendar data is cached until
-the updated Worker is deployed AND the calendar feed is enabled
-for an account — enablement is a per-account deployment step,
+the updated Worker is deployed AND the operator has switched
+the calendar feed on (the CM_CALENDAR_STATE variable, §19) —
+and an account's data is cached only while that account's own
+granted consent includes the calendar scope. The switch is
 sequenced after the operator console steps (Calendar API
 enabled; scope added to the consent screen) and the fresh
 consent each connected account already granted (Dec 1, 2026).

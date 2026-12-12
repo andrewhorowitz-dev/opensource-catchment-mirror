@@ -2,7 +2,7 @@
  * The bind/unbind audit record (spec §4).
  *
  * Every account bind, unbind, revocation, re-baseline, rejected
- * bind, re-consent, and operator feed enablement is recorded. Audit details NEVER contain
+ * bind, and re-consent is recorded. Audit details NEVER contain
  * tokens, message content, or credentials — identifiers and event
  * facts only (spec §14.5 logging policy).
  */
@@ -19,7 +19,6 @@ export type AuditEventType =
   | 'collation-hold'
   | 'collation-release'
   | 'collation-reset'
-  | 'feed-enable'
   | 'purge-complete'
   | 'rebaseline'
   | 'calendar-probe'

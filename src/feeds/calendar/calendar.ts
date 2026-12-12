@@ -450,4 +450,34 @@ export class CalendarModule implements FeedModule {
       await stateStore.deleteCalendarState(ctx.tenantId, ctx.accountId, state.calendarId);
     }
   }
+
+  /**
+   * Stop every live channel but KEEP the stored sync state
+   * (feed-state 'off', §19): the channel registration is dropped
+   * — the record is rewritten carrying only its syncToken — so
+   * a later return to 'on' resumes from the stored token where
+   * Google still honors it, rather than from a cleared state.
+   * Best effort per channel, like stopChannels: a stop failure
+   * never blocks the rest, and the registration is dropped
+   * regardless — a channel Google still holds expires on its
+   * own, and a late notification on it resolves against a
+   * registration that no longer exists (probing, §8.2).
+   */
+  async stopChannelsKeepingState(ctx: FeedContext): Promise<void> {
+    const { client, stateStore } = this.deps;
+    const states = await stateStore.listCalendarStates(ctx.tenantId, ctx.accountId);
+    for (const state of states) {
+      if (state.channel === undefined) continue;
+      await client.stopChannel(state.channel.channelId, state.channel.resourceId).catch(() => undefined);
+      await stateStore.deleteCalendarState(ctx.tenantId, ctx.accountId, state.calendarId);
+      if (state.syncToken !== undefined) {
+        await stateStore.putCalendarState({
+          tenantId: state.tenantId,
+          accountId: state.accountId,
+          calendarId: state.calendarId,
+          syncToken: state.syncToken,
+        });
+      }
+    }
+  }
 }

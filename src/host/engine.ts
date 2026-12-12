@@ -21,7 +21,7 @@ import type { TenantStore } from '../store/firestore.js';
 import type { CalendarStateStore } from '../store/calendar-state.js';
 import type { SyncResult } from '../feeds/types.js';
 import { MailModule } from '../feeds/mail/mail.js';
-import { CalendarModule } from '../feeds/calendar/calendar.js';
+import { CALENDAR_SCOPES, CalendarModule } from '../feeds/calendar/calendar.js';
 import { RestGmailClient } from '../google/gmail-rest.js';
 import { RestCalendarClient } from '../google/calendar-rest.js';
 import type { GoogleOAuthClient } from '../auth/oauth.js';
@@ -40,7 +40,13 @@ export interface AccountEngine {
   readonly tenantId: TenantId;
   readonly accountId: AccountId;
   readonly coordinator: AccountCoordinator;
-  /** Run one incremental mail sync (or a bounded re-baseline on 404). */
+  /**
+   * Run one incremental mail sync (or a bounded re-baseline on
+   * 404). A no-op returning zeroes unless the mail feed state is
+   * 'on' (the CM_MAIL_STATE var governs, §19): in 'hold' the
+   * account's notifications keep collating in the coordinator
+   * but nothing pulls; in 'off' nothing runs at all.
+   */
   syncMail(): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
   /**
    * Operator cursor re-baseline to now (fresh-start resume): adopt
@@ -50,7 +56,12 @@ export interface AccountEngine {
    * re-baseline (§8.3), like every cursor re-baseline.
    */
   rebaselineCursorToNow(): Promise<{ historyId: string }>;
-  /** Register/renew the INBOX watch if it is near expiry (§3.1). */
+  /**
+   * Register/renew the INBOX watch if it is near expiry (§3.1).
+   * Runs in mail states 'on' and 'hold' (hold keeps the watch —
+   * and with it the notification stream — warm); a no-op in
+   * state 'off'.
+   */
   ensureWatch(): Promise<void>;
   /** Stop the Gmail watch (revocation path). */
   stopWatch(): Promise<void>;
@@ -58,14 +69,18 @@ export interface AccountEngine {
    * Run one calendar sync over the account's selected calendars
    * (Phase 2, §3.2): incremental per calendar from its stored
    * syncToken, bounded window re-sync on 410. A no-op returning
-   * zeroes when the calendar feed is not enabled for the account
-   * (the bind's feed list governs, §4/§14.4).
+   * zeroes unless the calendar feed state is 'on' (the
+   * CM_CALENDAR_STATE var governs, §19) AND the account's
+   * recorded grant carries the calendar scope (§14.4).
    */
   syncCalendar(): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
   /**
    * Register/renew the calendar push channels if any is missing
    * or inside its renewal margin (§3.2). Runs in the hourly
-   * reconciliation leg, ungated. No-op when the feed is disabled.
+   * reconciliation leg, ungated. Runs in states 'on' and 'hold'
+   * (hold keeps the channels warm for an instant resume); a
+   * no-op in state 'off' or when the account never granted the
+   * calendar scope.
    */
   ensureCalendarChannels(): Promise<void>;
   /** Stop the calendar push channels and clear their state (revocation path). Never throws. */
@@ -141,18 +156,119 @@ export function buildAccountEngine(deps: {
   const ctx = { tenantId, accountId };
 
   /**
-   * Whether the calendar feed is enabled for this account. The
-   * bind's feed list governs (§4): a bind enables mail only, a
-   * re-consent enables nothing new, and the calendar feed is
-   * switched on per account by the /feeds/enable operator route
-   * (§14.4, §19) —
-   * until then every calendar entry point below is a no-op, so a
-   * deployment carrying this code changes nothing for accounts
-   * that have not been enabled.
+   * Whether this account's recorded grant carries the calendar
+   * scope. The CM_CALENDAR_STATE var is the operative switch
+   * (§19), but it is deployment-wide, so this per-account check
+   * is the fail-closed half (§14.4): an account whose bind never
+   * granted calendar.readonly — its recorded grantedScopes are
+   * the proof — skips every calendar entry point cleanly,
+   * whatever the var says, instead of failing every sync against
+   * an ungranted scope. The registry record's feeds list plays
+   * no part: it is informational only since the var landed.
    */
-  async function calendarEnabled(): Promise<boolean> {
+  async function calendarScopeGranted(): Promise<boolean> {
     const record = await stores.registry.getAccount(tenantId, accountId);
-    return record?.feeds.includes('calendar') ?? false;
+    const granted = record?.grantedScopes ?? [];
+    return CALENDAR_SCOPES.every((scope) => granted.includes(scope));
+  }
+
+  /** Run the calendar sync and audit-log its rebaselines (§8.3). */
+  async function runCalendarSync(): Promise<{
+    upserted: number;
+    deleted: number;
+    rebaselined: boolean;
+    tombstonedIds?: string[];
+  }> {
+    const outcome = await calendar.syncAccount(ctx);
+    // Every calendar re-baseline is audit-logged (§8.3), like
+    // every mail one: which calendar, and why it re-anchored.
+    for (const entry of outcome.perCalendar) {
+      if (!entry.rebaselined) continue;
+      await stores.audit.append({
+        type: 'rebaseline',
+        tenantId,
+        accountId,
+        at: Date.now(),
+        detail: {
+          feed: 'calendar',
+          calendarId: entry.calendarId,
+          ...(entry.rebaselineReason !== undefined ? { reason: entry.rebaselineReason } : {}),
+        },
+      });
+    }
+    return outcome.result;
+  }
+
+  /**
+   * Feed-state transitions (Dec 12, 2026, §19). Every engine
+   * entry point compares the configured state against the
+   * applied record first; a difference runs the transition
+   * actions ONCE and then updates the record. Detection is per
+   * cycle, not per deploy: a var flipped on the operator's
+   * dashboard is seen by the next cycle exactly like one
+   * carried by a deploy. An absent record reads as the feed's
+   * default state (mail 'on', calendar 'off') — the state every
+   * account was already running under before the record
+   * existed. If a transition action throws, the record is NOT
+   * updated and the error propagates to the caller's failure
+   * recording, so the next cycle retries the transition.
+   */
+  async function applyMailTransition(): Promise<void> {
+    const applied = (await coordinator.getAppliedFeedState('mail')) ?? 'on';
+    if (applied === cfg.mailState) return;
+    // Mail transitions carry no actions of their own: the
+    // steady-state behavior produces each state — hold and off
+    // stop pulls where they stand (notifications keep collating
+    // in the coordinator in hold; in 'off' the Object does not
+    // even stamp them), and a return to 'on' pulls through the
+    // module's cursor-cap precondition (§3.1), so a long pause
+    // never becomes a giant catch-up. The record IS the
+    // transition.
+    await coordinator.setAppliedFeedState('mail', cfg.mailState);
+  }
+
+  /**
+   * The calendar transition, if one is due. Returns the sync
+   * summary when the transition itself synced (a move into
+   * 'on'), so the detecting syncCalendar call can answer with
+   * it instead of syncing twice; null when no transition ran
+   * or the transition carried no sync.
+   */
+  async function applyCalendarTransition(): Promise<{
+    upserted: number;
+    deleted: number;
+    rebaselined: boolean;
+    tombstonedIds?: string[];
+  } | null> {
+    const applied = (await stores.calendarStateStore.getAppliedFeedState(tenantId, accountId)) ?? 'off';
+    const configured = cfg.calendarState;
+    if (applied === configured) return null;
+    let syncResult: Awaited<ReturnType<typeof runCalendarSync>> | null = null;
+    if (configured === 'on' && (await calendarScopeGranted())) {
+      // Into 'on' — from 'off' or from 'hold'. The module's sync
+      // IS the initial sync: a calendar with no stored syncToken
+      // window-syncs (±30 days, §3.2), one whose token survived
+      // syncs incrementally from it, and a 410 falls back to the
+      // window re-sync — so off→on gets its window sync and
+      // hold→on its incremental catch-up from the same call.
+      // Channels register once the sync lands.
+      syncResult = await runCalendarSync();
+      await calendar.ensureChannels(ctx, calendarWebhookAddress(cfg));
+    } else if (configured === 'off') {
+      // Into 'off': actively stop the channels, but keep the
+      // stored sync state — a later 'on' resumes from the kept
+      // tokens where Google still honors them. Cached events
+      // are untouched; the retention trim still applies.
+      await calendar.stopChannelsKeepingState(ctx);
+    }
+    // Into 'hold' carries no action: the steady-state gates stop
+    // the pulls, and the renewal leg keeps the channels warm. An
+    // 'on' whose account never granted the scope likewise
+    // carries no action: the account skips cleanly (§14.4), and
+    // the steady-state scope check starts its syncs on the
+    // cycle the grant lands.
+    await stores.calendarStateStore.putAppliedFeedState(tenantId, accountId, configured);
+    return syncResult;
   }
 
   /**
@@ -200,6 +316,16 @@ export function buildAccountEngine(deps: {
     accountId,
     coordinator,
     async syncMail() {
+      await applyMailTransition();
+      // Feed-state gate (§19): only 'on' pulls. In 'hold' the
+      // coordinator keeps collating this account's notifications
+      // (they accrue against the cursor, un-pulled), and in 'off'
+      // nothing accrues a pull either — both answer zeroes, and
+      // no success is recorded, so the collation window is left
+      // exactly as it was.
+      if (cfg.mailState !== 'on') {
+        return { upserted: 0, deleted: 0, rebaselined: false };
+      }
       const result = await mail.sync(ctx);
       if (result.rebaselined) {
         await stores.audit.append({
@@ -227,33 +353,37 @@ export function buildAccountEngine(deps: {
       await mail.stopWatch();
     },
     async ensureWatch() {
+      await applyMailTransition();
+      // Feed-state gate (§19): the watch renews in 'on' and in
+      // 'hold' — in hold it is what keeps the notification stream
+      // (and so the collation) alive. In 'off' the watch is left
+      // to expire with the feed fully stopped.
+      if (cfg.mailState === 'off') return;
       await mail.ensureWatch();
     },
     async syncCalendar() {
-      if (!(await calendarEnabled())) {
+      // A due transition runs first (§19); a move into 'on'
+      // already synced, and its summary is this call's answer.
+      const transitionSync = await applyCalendarTransition();
+      if (transitionSync) return transitionSync;
+      // Feed-state gate (§19): only 'on' syncs, and only for an
+      // account whose recorded grant carries the scope (§14.4).
+      if (cfg.calendarState !== 'on' || !(await calendarScopeGranted())) {
         return { upserted: 0, deleted: 0, rebaselined: false };
       }
-      const outcome = await calendar.syncAccount(ctx);
-      // Every calendar re-baseline is audit-logged (§8.3), like
-      // every mail one: which calendar, and why it re-anchored.
-      for (const entry of outcome.perCalendar) {
-        if (!entry.rebaselined) continue;
-        await stores.audit.append({
-          type: 'rebaseline',
-          tenantId,
-          accountId,
-          at: Date.now(),
-          detail: {
-            feed: 'calendar',
-            calendarId: entry.calendarId,
-            ...(entry.rebaselineReason !== undefined ? { reason: entry.rebaselineReason } : {}),
-          },
-        });
-      }
-      return outcome.result;
+      return runCalendarSync();
     },
     async ensureCalendarChannels() {
-      if (!(await calendarEnabled())) return;
+      // A due transition runs first (§19) — a move into 'on'
+      // registers the channels as part of its actions, and the
+      // steady-state pass below then simply keeps them.
+      await applyCalendarTransition();
+      // Feed-state gate (§19): channels renew in 'on' and in
+      // 'hold' — hold keeps the registrations warm so a return
+      // to 'on' resumes without re-registering. In 'off', and
+      // for an account that never granted the scope (§14.4),
+      // nothing is registered.
+      if (cfg.calendarState === 'off' || !(await calendarScopeGranted())) return;
       await calendar.ensureChannels(ctx, calendarWebhookAddress(cfg));
     },
     async stopCalendarChannels() {
@@ -263,8 +393,18 @@ export function buildAccountEngine(deps: {
       return coordinator.serialize(() => trimRetention());
     },
     async reconcile() {
-      await mail.ensureWatch();
-      const result = await mail.sync(ctx);
+      await applyMailTransition();
+      // Feed-state gate (§19), leg by leg as in the alarm: the
+      // watch leg runs unless the mail feed is 'off', the sync
+      // leg runs only in 'on', and the retention trim below runs
+      // in every state — it touches only the cache, and cached
+      // data must not outlive its retention because a feed is
+      // paused or stopped.
+      if (cfg.mailState !== 'off') await mail.ensureWatch();
+      const result: SyncResult =
+        cfg.mailState === 'on'
+          ? await mail.sync(ctx)
+          : { feed: 'mail', upserted: 0, deleted: 0, rebaselined: false };
       if (result.rebaselined) {
         await stores.audit.append({
           type: 'rebaseline',

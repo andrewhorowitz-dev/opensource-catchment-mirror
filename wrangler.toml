@@ -64,6 +64,14 @@ CM_HOSTNAME = "collector.invalid"
 # Fail-closed for a fresh deployment: flip to "true" only once the
 # deployment is fully registered and verified.
 CM_INGESTION_ENABLED = "false"
+# Per-feed run states (§19): on | hold | off. The defaults are the
+# pre-var behavior — mail runs, calendar does not — so a fresh
+# deployment caches no calendar data until the operator flips
+# CM_CALENDAR_STATE to "on" (and each account's grant carries the
+# calendar scope). "hold" pauses a feed's pulls while keeping its
+# watch/channels renewed.
+CM_MAIL_STATE = "on"
+CM_CALENDAR_STATE = "off"
 
 # Secrets — deposited at deploy time via `wrangler secret put`, NEVER
 # committed:

@@ -15,7 +15,15 @@ const NOW = Date.now();
 const oauthHttp: GoogleOAuthHttp = {
   async tokenRequest(params) {
     if (params.grant_type === 'refresh_token') return { access_token: 'at-live', expires_in: 3600 };
-    return { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600 };
+    // The grant as the Dec 1, 2026 re-consent left it: both data
+    // scopes on the bind's recorded grantedScopes (§14.4).
+    return {
+      access_token: 'at-1',
+      refresh_token: 'rt-1',
+      expires_in: 3600,
+      scope:
+        'openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.readonly',
+    };
   },
   async userinfo() {
     return { sub: SUB, email: EMAIL, email_verified: true };
@@ -158,7 +166,7 @@ function makeNamespace(env: CoordinatorEnv) {
 
 const OPERATOR_KEY = 'operator-secret';
 
-async function setup() {
+async function setup(extraEnv: Partial<CoordinatorEnv> = {}) {
   const stores: MemoryStores = createMemoryStores();
   const gmail = makeGmailFetch();
   const calendar = makeCalendarFetch();
@@ -178,6 +186,7 @@ async function setup() {
     // bind reconcile immediately. Pacing itself is covered by
     // test/collation.test.ts.
     CM_COLLATE_FLOOR_SECONDS: '0',
+    ...extraEnv,
     __test: { stores, oauthHttp, gmailFetch: gmail.fetchFn, calendarFetch: calendar.fetchFn },
   };
   const { namespace, fireAlarm } = makeNamespace(doEnv);
@@ -310,17 +319,20 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
   });
 
   it('calendar: a verified channel notification drives a gated pull and the reader serves the cached events', async () => {
-    const ctx = await setup();
+    const ctx = await setup({ CM_CALENDAR_STATE: 'on' });
     await bindAccount(ctx);
 
-    // Phase 2 enablement is a per-account deployment step (§19):
-    // the bind enabled mail only, so the test switches the
-    // calendar feed on in the registry record, exactly as the
-    // operator step will, and registers the channel the webhook
-    // will present (as ensureChannels would have stored it).
+    // Feed control is the operator's CM_CALENDAR_STATE var (§19):
+    // this run sets it 'on', and the bind's recorded grant carries
+    // the calendar scope, so the account's calendar legs run. The
+    // registry record's feeds list plays no part — it still says
+    // mail only, exactly as the bind left it. The test registers
+    // the channel the webhook will present (as ensureChannels
+    // would have stored it).
     const record = await ctx.stores.registry.getAccount(TENANT, SUB);
     expect(record).toBeDefined();
-    await ctx.stores.registry.putAccount({ ...record!, feeds: ['mail', 'calendar'] });
+    expect(record!.feeds).toEqual(['mail']);
+    expect(record!.grantedScopes).toContain('https://www.googleapis.com/auth/calendar.readonly');
     await ctx.stores.calendarStateStore.putCalendarState({
       tenantId: TENANT,
       accountId: SUB,

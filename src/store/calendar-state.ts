@@ -19,7 +19,7 @@
  * fields (§8.2).
  */
 
-import type { AccountId, TenantId } from '../core/types.js';
+import type { AccountId, FeedState, TenantId } from '../core/types.js';
 
 /** One calendar's push-channel registration (§3.2, §8.2). */
 export interface CalendarChannelRegistration {
@@ -64,6 +64,20 @@ export interface CalendarStateStore {
   deleteCalendarState(tenantId: TenantId, accountId: AccountId, calendarId: string): Promise<boolean>;
   /** Delete every calendar state held for one account (revocation purge, §9.4). */
   purgeAccount(tenantId: TenantId, accountId: AccountId): Promise<number>;
+  /**
+   * The last-applied calendar feed state for one account
+   * (Dec 12, 2026, §19): the engine compares it against the
+   * configured CM_CALENDAR_STATE var on every cycle and runs
+   * the difference's transition actions once, then updates the
+   * record. Absent means the feed has run under its default
+   * ('off') since before the record existed. The record lives
+   * in this store, alongside the per-calendar sync state — it
+   * is account-level, not per-calendar, and never appears in
+   * listCalendarStates.
+   */
+  getAppliedFeedState(tenantId: TenantId, accountId: AccountId): Promise<FeedState | undefined>;
+  /** Persist the last-applied calendar feed state (see getAppliedFeedState). */
+  putAppliedFeedState(tenantId: TenantId, accountId: AccountId, state: FeedState): Promise<void>;
 }
 
 /**
@@ -85,9 +99,22 @@ export function calendarStatePath(tenantId: TenantId, accountId: AccountId, cale
   return `tenants/${tenantId}/calendarStates/${calendarStateDocId(accountId, calendarId)}`;
 }
 
+/**
+ * The Firestore document path of an account's applied
+ * calendar feed-state record (§19). A sibling collection, not
+ * a pseudo-calendar inside calendarStates: the record is
+ * account-level, and listCalendarStates must never see it.
+ * The accountId (a Google `sub`) is the document ID, as in the
+ * sibling stores' account-keyed records.
+ */
+export function calendarFeedStatePath(tenantId: TenantId, accountId: AccountId): string {
+  return `tenants/${tenantId}/calendarFeedStates/${accountId}`;
+}
+
 /** In-memory CalendarStateStore, for tests and local development. */
 export class InMemoryCalendarStateStore implements CalendarStateStore {
   private readonly data = new Map<string, CalendarSyncState>();
+  private readonly appliedFeedStates = new Map<string, FeedState>();
 
   private key(tenantId: TenantId, accountId: AccountId, calendarId: string): string {
     return calendarStatePath(tenantId, accountId, calendarId);
@@ -133,6 +160,15 @@ export class InMemoryCalendarStateStore implements CalendarStateStore {
     for (const state of states) {
       await this.deleteCalendarState(tenantId, accountId, state.calendarId);
     }
+    this.appliedFeedStates.delete(calendarFeedStatePath(tenantId, accountId));
     return states.length;
+  }
+
+  async getAppliedFeedState(tenantId: TenantId, accountId: AccountId): Promise<FeedState | undefined> {
+    return this.appliedFeedStates.get(calendarFeedStatePath(tenantId, accountId));
+  }
+
+  async putAppliedFeedState(tenantId: TenantId, accountId: AccountId, state: FeedState): Promise<void> {
+    this.appliedFeedStates.set(calendarFeedStatePath(tenantId, accountId), state);
   }
 }
