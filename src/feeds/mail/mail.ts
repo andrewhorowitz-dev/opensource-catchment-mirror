@@ -136,10 +136,44 @@ export class MailModule implements FeedModule {
    * is more than an hour old (the one-hour pull cap).
    */
   async sync(ctx: FeedContext): Promise<SyncResult> {
-    const { coordinator, client } = this.deps;
+    const { client } = this.deps;
+    const cursor = await this.consumeCursor(ctx);
+    if (cursor.kind === 'rebaselined') return cursor.result;
+    let history;
+    try {
+      history = await client.historyList(cursor.historyId);
+    } catch (err) {
+      if (err instanceof HistoryNotFoundError) {
+        return this.rebaseline(ctx, cursor.historyId);
+      }
+      throw err;
+    }
+
+    return this.applyHistory(ctx, history, { rebaselined: false });
+  }
+
+  /**
+   * Consume the stored cursor for a pull — the one place a stored
+   * cursor is ever read in order to pull from it. The one-hour
+   * pull cap is a PRECONDITION of consumption, enforced here
+   * before the cursor is handed to any pull (§3.1): a cursor
+   * whose position is more than the cap behind is never pulled
+   * from — consumption re-anchors to one hour back instead, the
+   * skip is recorded on the returned result (the host audit-logs
+   * it, §8.3), and the caller pulls nothing this cycle. A missing
+   * cursor takes the same re-anchor path as a reset. Shaping the
+   * cap as this precondition — rather than a step a call path
+   * reaches only when everything before it succeeded — is what
+   * makes "no pull ever operates on a stale cursor" a property
+   * of the consumption point itself (Dec 11, 2026).
+   */
+  private async consumeCursor(
+    ctx: FeedContext,
+  ): Promise<{ kind: 'pull'; historyId: string } | { kind: 'rebaselined'; result: SyncResult }> {
+    const { coordinator } = this.deps;
     const cursors = await coordinator.getCursors();
     if (cursors.historyId === undefined) {
-      return this.rebaseline(ctx);
+      return { kind: 'rebaselined', result: await this.rebaseline(ctx) };
     }
     // The one-hour pull cap is enforced against the cursor's
     // as-of stamp (the coordinator stamps every cursor write).
@@ -154,19 +188,12 @@ export class MailModule implements FeedModule {
       cursorAt = this.now();
     }
     if (this.now() - cursorAt > this.maxPullWindowMs) {
-      return this.reanchor(ctx, 'stale-cursor', cursors.historyId);
+      return {
+        kind: 'rebaselined',
+        result: await this.reanchor(ctx, 'stale-cursor', cursors.historyId),
+      };
     }
-    let history;
-    try {
-      history = await client.historyList(cursors.historyId);
-    } catch (err) {
-      if (err instanceof HistoryNotFoundError) {
-        return this.rebaseline(ctx, cursors.historyId);
-      }
-      throw err;
-    }
-
-    return this.applyHistory(ctx, history, { rebaselined: false });
+    return { kind: 'pull', historyId: cursors.historyId };
   }
 
   /**

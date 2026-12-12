@@ -656,6 +656,27 @@ export class AccountSyncDO implements DurableObject {
     });
     const cfg = configFromEnv(this.env);
     let revoked = false;
+    // Record one failed step of this fire. Token death is a
+    // revocation trigger, not an ordinary failure (Compliance
+    // C-F4): freeze locally at once — the Worker completes the
+    // §9.4 path (token destroy + purge) when it next processes
+    // work for this account and observes the TOKEN_DEAD / revoked
+    // state. Returns true when the failure was token death, so
+    // the caller stops the fire there.
+    const recordFailure = async (
+      err: unknown,
+      opts: { collationStep?: boolean } = {},
+    ): Promise<boolean> => {
+      if (err instanceof TokenDeadError) {
+        await this.coordinator.revoke('token-death');
+        revoked = true;
+        return true;
+      }
+      const errorRecord = await this.coordinator.recordSyncFailure({ error: err, ...opts });
+      if (errorRecord) recordSpanSyncError(errorRecord);
+      await this.stashDebugError(err);
+      return false;
+    };
     try {
       if (!cfg.ingestionEnabled) return;
       if (await this.coordinator.isRevoked()) {
@@ -669,9 +690,40 @@ export class AccountSyncDO implements DurableObject {
       // only the cache — neither is a pull, so neither waits for
       // a notification. Only the sync leg obeys the gate below.
       if (await this.coordinator.reconcileDue()) {
-        await engine.ensureWatch();
-        await engine.trimRetention();
-        await this.coordinator.markReconciled();
+        // Each non-sync leg is ISOLATED: a failing leg is recorded
+        // exactly as a cycle failure has always been recorded, but
+        // it no longer aborts the fire — the sync leg below still
+        // runs, so the one-hour cursor cap (§3.1), a precondition
+        // of consuming the cursor, is evaluated on every admitted
+        // cycle even while a leg keeps failing. Before this, one
+        // try block covered both legs and the sync: a persistently
+        // failing leg preempted every pull for hours, its failure
+        // recorded indistinguishably as a sync failure, and —
+        // because markReconciled runs only after both legs — the
+        // reconciliation stayed due and stood in front of the
+        // sync leg on every subsequent fire (Dec 11, 2026: the
+        // fourpshot account, ~5 hours of pulls never reaching the
+        // cap). Reconciliation is marked only when both legs
+        // succeed, so a failing leg keeps its hourly retry. And a
+        // leg's recording does not step the collation window
+        // (collationStep: false): the window paces pulls, the leg
+        // is not a pull, and a step here would move nextPullAt
+        // past the gate check below and deny the pull this fire
+        // was admitted for — the same preemption, one level down.
+        let reconciled = true;
+        try {
+          await engine.ensureWatch();
+        } catch (err) {
+          reconciled = false;
+          if (await recordFailure(err, { collationStep: false })) return;
+        }
+        try {
+          await engine.trimRetention();
+        } catch (err) {
+          reconciled = false;
+          if (await recordFailure(err, { collationStep: false })) return;
+        }
+        if (reconciled) await this.coordinator.markReconciled();
       }
       // The collation gate (§10.5): before the window elapses the
       // notifications keep collecting; while manually held, no
@@ -682,18 +734,7 @@ export class AccountSyncDO implements DurableObject {
       if (!collation.allowed) return;
       await engine.syncMail();
     } catch (err) {
-      // Token death on the alarm path is a revocation trigger, not
-      // an ordinary failure (Compliance C-F4): freeze locally at
-      // once. The Worker completes the §9.4 path (token destroy +
-      // purge) when it next processes work for this account and
-      // observes the TOKEN_DEAD / revoked state.
-      if (err instanceof TokenDeadError) {
-        await this.coordinator.revoke('token-death');
-        revoked = true;
-      }
-      const errorRecord = await this.coordinator.recordSyncFailure({ error: err });
-      if (errorRecord) recordSpanSyncError(errorRecord);
-      await this.stashDebugError(err);
+      await recordFailure(err);
     } finally {
       try {
         if (!cfg.ingestionEnabled || revoked) {
