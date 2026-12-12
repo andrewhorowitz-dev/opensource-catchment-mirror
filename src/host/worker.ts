@@ -8,6 +8,7 @@
  *   GET  /oauth/callback    OAuth callback → confirmation page
  *   POST /connect/confirm   complete a pending bind
  *   POST /pubsub/push       Pub/Sub push webhook (OIDC-verified)
+ *   POST /calendar/notify   Calendar channel webhook (§3.2; verified against stored registrations)
  *   POST /read              the §11 reader API (reader-key auth)
  *   GET  /health            health surface (reader-key auth)
  *   POST /revoke            revoke an account (operator-key auth)
@@ -16,10 +17,11 @@
  *   POST /collation/release release an account's manual pull hold (operator-key auth)
  *   POST /collation/reset   reset an account's collation state to fresh (operator-key auth)
  *
- * Plus the daily scheduled watch-renewal sweep (§3.1), which
- * reaches each account's Object directly — there is no work queue
- * (removed Dec 11, 2026, §12). Sync execution itself lives in the
- * per-account Durable Objects.
+ * Plus the daily scheduled watch-renewal sweep (§3.1, extended to
+ * calendar channels in Phase 2), which reaches each account's
+ * Object directly — there is no work queue (removed Dec 11, 2026,
+ * §12). Sync execution itself lives in the per-account Durable
+ * Objects.
  *
  * Wiring is dependency-injected (createCollectorWorker) so the whole
  * surface is testable against in-memory stores and fake transports;
@@ -54,6 +56,7 @@ import { buildHealth, type AccountCollationHealth } from './health.js';
 import type { LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
+import { handleCalendarWebhook } from './calendar-webhook.js';
 import { handleRead } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
 
@@ -238,6 +241,33 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             notify: async (tenantId, accountId) => {
               const stub = w.accountStub(tenantId, accountId);
               await stub.fetch('https://do/notify', { method: 'POST' });
+            },
+          });
+        }
+        case '/calendar/notify': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Calendar channel notifications (§3.2): verification
+          // against the stored channel registrations happens in
+          // the handler; the reader bundle's state store is the
+          // lookup. A verified notification stamps the account
+          // exactly as a Pub/Sub push does; probing is audited
+          // with a HASH of the channel ID — channel IDs are
+          // bearer secrets and are never logged raw (§14.5).
+          return handleCalendarWebhook(request, {
+            tenantId: w.cfg.tenantId,
+            calendarStateStore: w.stores.reader.calendarStateStore,
+            notify: async (tenantId, accountId) => {
+              const stub = w.accountStub(tenantId, accountId);
+              await stub.fetch('https://do/notify', { method: 'POST' });
+            },
+            onProbing: async ({ channelId, accountId }) => {
+              await w.stores.writer.auditLog.append({
+                type: 'calendar-probe',
+                tenantId: w.cfg.tenantId,
+                ...(accountId !== undefined ? { accountId } : {}),
+                at: Date.now(),
+                detail: { channelIdHash: (await sha256Hex(channelId)).slice(0, 16) },
+              });
             },
           });
         }
@@ -504,7 +534,9 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
     // ensureWatch renews any registration inside its renewal margin.
     // Each bound account's Object is called directly (the Object
     // also renews inside its hourly reconciliation leg; this sweep
-    // is the daily backstop).
+    // is the daily backstop). Calendar channels ride the same sweep
+    // (Phase 2, §3.2): the DO call is a no-op for accounts whose
+    // calendar feed is not enabled.
     const w = wiring(env);
     const accounts = await w.stores.reader.registry.listAccounts(w.cfg.tenantId);
     for (const account of accounts) {
@@ -514,6 +546,11 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ kind: 'renew-watch' }),
+      });
+      await stub.fetch('https://do/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'renew-calendar-channels' }),
       });
     }
   }

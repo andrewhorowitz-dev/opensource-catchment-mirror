@@ -1,23 +1,61 @@
 /**
  * The calendar feed module (spec §3.2) — Phase 2's feed.
  *
- * Mechanics encoded here:
- *  - Push notifications are headers-only. The initial `sync` handshake
- *    is answered 200 with NO parsing of any body (§3.2).
- *  - Notifications are hints only (§8.1): a notification says THAT a
- *    resource changed, never what to fetch; truth is pulled with the
- *    stored syncToken.
- *  - Incremental sync uses the per-calendar syncToken. A stale token
- *    (HTTP 410 Gone) triggers a bounded re-sync over a time window,
- *    adopting the final nextSyncToken.
- *  - Channel IDs are high-entropy bearer secrets, verified against the
- *    stored registration before anything is enqueued (§8.2). Unknown
- *    channels are treated as probing.
+ * Mechanics implemented here:
+ *  - Push notifications are headers-only and go directly to the
+ *    webhook (no Pub/Sub). The initial `sync` handshake is answered
+ *    200 with NO parsing (§3.2).
+ *  - Notifications are hints only (§8.1): a notification says THAT
+ *    a resource changed, never what to fetch; truth is pulled with
+ *    the stored per-calendar syncToken.
+ *  - Channel IDs are high-entropy bearer secrets, verified against
+ *    the stored registration before anything is recorded (§8.2).
+ *    Unknown channels are treated as probing.
+ *  - Channels live at most ~30 days and are renewed on schedule:
+ *    ensureChannels runs in the reconciliation leg and re-registers
+ *    any channel inside its renewal margin (7 days), stopping the
+ *    old one — the same shape as the Gmail watch renewal (§3.1).
+ *  - Incremental sync uses the per-calendar syncToken, persisted
+ *    in the calendar state store. A stale token (HTTP 410 Gone)
+ *    triggers a bounded re-sync over a time window, adopting the
+ *    final nextSyncToken — the calendar form of the bounded
+ *    re-baseline (§9.3): never an unbounded full-history sync.
+ *  - Deletion propagation (§9.2): a cancelled event's CONTENT
+ *    leaves the cache on the sync that reports it. What remains is
+ *    a content-free tombstone — event ID, calendar ID, status, and
+ *    update time only; no title, description, location, or
+ *    attendees — so readers can see THAT the event was cancelled
+ *    without the cache becoming a shadow archive of deleted data
+ *    (§9.2, §13.3). Tombstones trim on the ordinary calendar
+ *    retention schedule (a week past the event's end, §13.2).
+ *  - Cached item IDs are composite (`calendarId:eventId`): event
+ *    IDs are unique only within their calendar, so keying the
+ *    cache by the bare event ID would let two calendars overwrite
+ *    — or cancel away — each other's events.
+ *  - Which calendars are cached is a selection, not a sweep: the
+ *    account's primary calendar, plus any calendar the host names
+ *    in its configuration (CM_CALENDAR_IDS). Nothing else is
+ *    watched or pulled.
+ *
+ * Recording discipline (§10.4): this module never records sync
+ * success or failure itself. The account's freshness signals and
+ * collation window are one recording per path, owned by the
+ * existing choke points (the Durable Object's sync/alarm/read
+ * paths, which the mail module's recordings also funnel through)
+ * — a second feed recording its own successes would reset the
+ * account's failure count and step the window down for pulls it
+ * did not pace. Calendar failures surface by throwing to those
+ * paths, exactly as a mail failure does.
  */
 
 import type { CachedItem } from '../../core/types.js';
 import type { AccountCoordinator } from '../../core/coordinator.js';
 import type { TenantStore } from '../../store/firestore.js';
+import type {
+  CalendarChannelRegistration,
+  CalendarStateStore,
+  CalendarSyncState,
+} from '../../store/calendar-state.js';
 import type { FeedContext, FeedModule, SyncResult } from '../types.js';
 
 export const CALENDAR_SCOPES = ['https://www.googleapis.com/auth/calendar.readonly'] as const;
@@ -30,60 +68,118 @@ export class SyncTokenGoneError extends Error {
 }
 
 export interface CalendarEvent {
+  /** The event's ID within its calendar (unique per calendar only). */
   id: string;
   calendarId: string;
   status: 'confirmed' | 'cancelled';
+  /** Source creation time, epoch ms, when Google reports one. */
+  created?: number;
+  /** Source last-update time, epoch ms. */
   updated: number;
   start: number;
   end: number;
+  /** The event resource as served by Google. Never logged. */
   payload: unknown;
 }
 
+export interface CalendarListEntry {
+  id: string;
+  primary: boolean;
+  summary?: string;
+}
+
 export interface CalendarClient {
-  /** One incremental page. Throws SyncTokenGoneError on 410. */
+  /** The account's calendars (reader access or better). */
+  calendarList(): Promise<CalendarListEntry[]>;
+  /** One full incremental pass for a calendar. Throws SyncTokenGoneError on 410. */
   eventsList(
     calendarId: string,
     syncToken: string,
   ): Promise<{ events: CalendarEvent[]; nextSyncToken: string }>;
-  /** Bounded full listing over a time window, for re-sync after 410. */
+  /** Bounded full listing over a time window, for the initial baseline and re-sync after 410. */
   eventsListWindow(
     calendarId: string,
     timeMin: number,
     timeMax: number,
   ): Promise<{ events: CalendarEvent[]; nextSyncToken: string }>;
+  /** Register a push channel for a calendar. Returns Google's resource ID and the channel expiry. */
+  watch(
+    calendarId: string,
+    channelId: string,
+    address: string,
+  ): Promise<{ resourceId: string; expiration: number }>;
+  /** Stop a push channel (renewal replacement, revocation). */
+  stopChannel(channelId: string, resourceId: string): Promise<void>;
 }
 
-export interface ChannelRegistration {
-  channelId: string;
-  resourceId: string;
-  calendarId: string;
-  /** Epoch ms when the channel expires (TTL at most ~30 days, §3.2). */
-  expiration: number;
-}
+export type ChannelRegistration = CalendarChannelRegistration;
 
 export type NotificationVerdict =
   | { action: 'ack-handshake' }
   | { action: 'enqueue-sync'; calendarId: string }
   | { action: 'reject-probing' };
 
-/** The bounded re-sync window after a 410: ±30 days around now. */
+/** The bounded re-sync window after a 410 (and for the initial baseline): ±30 days around now. */
 export const RESYNC_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Renew a channel when it has less than this long left to live (channels live at most ~30 days). */
+export const CHANNEL_RENEWAL_MARGIN_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The cache key for one event: event IDs are unique per calendar only, so the key is composite. */
+export function calendarItemId(calendarId: string, eventId: string): string {
+  return `${calendarId}:${eventId}`;
+}
+
+/**
+ * The content-free tombstone payload for a cancelled event: the
+ * fact of the cancellation and nothing else — no title,
+ * description, location, or attendees survive (§9.2, §13.3).
+ */
+export function tombstonePayload(ev: CalendarEvent): {
+  id: string;
+  calendarId: string;
+  status: 'cancelled';
+  updated: number;
+} {
+  return { id: ev.id, calendarId: ev.calendarId, status: 'cancelled', updated: ev.updated };
+}
+
+export interface CalendarModuleDeps {
+  client: CalendarClient;
+  store: TenantStore;
+  stateStore: CalendarStateStore;
+  coordinator: AccountCoordinator;
+  /** Additional calendar IDs to cache beyond the account's primary (host configuration). */
+  extraCalendarIds?: readonly string[];
+  now?: () => number;
+  /** Channel ID generator; injectable for tests. Defaults to crypto.randomUUID. */
+  newChannelId?: () => string;
+}
+
+export interface SingleCalendarSync {
+  result: SyncResult;
+  rebaselined: boolean;
+  /** Why the sync went through the window path, when it did. */
+  rebaselineReason?: 'initial' | 'sync-token-gone';
+}
+
+export interface CalendarSyncOutcome {
+  /** Aggregate over the account's selected calendars. */
+  result: SyncResult;
+  perCalendar: { calendarId: string; rebaselined: boolean; rebaselineReason?: 'initial' | 'sync-token-gone' }[];
+}
 
 export class CalendarModule implements FeedModule {
   readonly id = 'calendar' as const;
   readonly scopes = CALENDAR_SCOPES;
+  private readonly now: () => number;
+  private readonly newChannelId: () => string;
 
-  constructor(
-    private readonly deps: {
-      client: CalendarClient;
-      store: TenantStore;
-      coordinator: AccountCoordinator;
-      now?: () => number;
-    },
-  ) {}
-
-  private now(): number {
-    return this.deps.now?.() ?? Date.now();
+  constructor(private readonly deps: CalendarModuleDeps) {
+    this.now = deps.now ?? Date.now;
+    this.newChannelId =
+      deps.newChannelId ??
+      (() => (globalThis as unknown as { crypto: Crypto }).crypto.randomUUID());
   }
 
   /**
@@ -108,48 +204,250 @@ export class CalendarModule implements FeedModule {
     return { action: 'enqueue-sync', calendarId: registration.calendarId };
   }
 
+  /** The calendars this host caches for an account: the primary, plus configured extras. */
+  selectCalendars(entries: readonly CalendarListEntry[]): CalendarListEntry[] {
+    const extra = new Set(this.deps.extraCalendarIds ?? []);
+    return entries.filter((entry) => entry.primary || extra.has(entry.id));
+  }
+
   private toCachedItem(ctx: FeedContext, ev: CalendarEvent): CachedItem {
     return {
-      id: ev.id,
+      id: calendarItemId(ev.calendarId, ev.id),
       tenantId: ctx.tenantId,
       accountId: ctx.accountId,
       feed: 'calendar',
       ingestionClass: 'google',
-      sourceCreatedAt: ev.start,
+      sourceCreatedAt: ev.created ?? ev.start,
       sourceUpdatedAt: ev.updated,
       sourceEndAt: ev.end,
       payload: ev.payload,
     };
   }
 
-  /** Sync one calendar for one account, handling 410 via bounded re-sync. */
-  async syncCalendar(ctx: FeedContext, calendarId: string, syncToken: string): Promise<SyncResult> {
-    const { client, store, coordinator } = this.deps;
+  private toTombstoneItem(ctx: FeedContext, ev: CalendarEvent): CachedItem {
+    return {
+      id: calendarItemId(ev.calendarId, ev.id),
+      tenantId: ctx.tenantId,
+      accountId: ctx.accountId,
+      feed: 'calendar',
+      ingestionClass: 'google',
+      sourceCreatedAt: ev.created ?? ev.start,
+      sourceUpdatedAt: ev.updated,
+      sourceEndAt: ev.end,
+      payload: tombstonePayload(ev),
+    };
+  }
+
+  /**
+   * Sync one calendar for one account. With a stored syncToken the
+   * sync is incremental; a 410 (or no stored token) takes the
+   * bounded window path and adopts its final token. The token is
+   * persisted through the state store inside the coordinator's
+   * serialization, so a token write can never interleave with
+   * another sync for the account (§7, §8.3).
+   */
+  async syncCalendar(ctx: FeedContext, calendarId: string): Promise<SingleCalendarSync> {
+    const { client, stateStore } = this.deps;
+    const state = await stateStore.getCalendarState(ctx.tenantId, ctx.accountId, calendarId);
     let page: { events: CalendarEvent[]; nextSyncToken: string };
     let rebaselined = false;
-    try {
-      page = await client.eventsList(calendarId, syncToken);
-    } catch (err) {
-      if (!(err instanceof SyncTokenGoneError)) throw err;
-      const now = this.now();
-      page = await client.eventsListWindow(calendarId, now - RESYNC_WINDOW_MS, now + RESYNC_WINDOW_MS);
-      rebaselined = true;
-    }
-
-    let upserted = 0;
-    let deleted = 0;
-    for (const ev of page.events) {
-      if (ev.status === 'cancelled') {
-        // Deletion propagation (§9.2): cancelled events leave the cache.
-        if (await store.deleteItem(ctx.tenantId, 'calendar', ev.id)) deleted++;
-        continue;
+    let rebaselineReason: SingleCalendarSync['rebaselineReason'];
+    if (state?.syncToken !== undefined) {
+      try {
+        page = await client.eventsList(calendarId, state.syncToken);
+      } catch (err) {
+        if (!(err instanceof SyncTokenGoneError)) throw err;
+        page = await this.windowSync(calendarId);
+        rebaselined = true;
+        rebaselineReason = 'sync-token-gone';
       }
-      const item = this.toCachedItem(ctx, ev);
-      await store.putItem(ctx.tenantId, item);
-      upserted++;
+    } else {
+      page = await this.windowSync(calendarId);
+      rebaselined = true;
+      rebaselineReason = 'initial';
     }
-    await coordinator.advanceCursors('calendar', { syncToken: page.nextSyncToken }, { rebaseline: rebaselined });
-    await coordinator.recordSyncSuccess();
-    return { feed: 'calendar', upserted, deleted, rebaselined };
+    const result = await this.applyEvents(ctx, calendarId, page, state);
+    return {
+      result: { ...result, rebaselined },
+      rebaselined,
+      ...(rebaselineReason !== undefined ? { rebaselineReason } : {}),
+    };
+  }
+
+  /** The bounded window listing: ±RESYNC_WINDOW_MS around now, never a full-history sync. */
+  private async windowSync(calendarId: string): Promise<{ events: CalendarEvent[]; nextSyncToken: string }> {
+    const now = this.now();
+    return this.deps.client.eventsListWindow(calendarId, now - RESYNC_WINDOW_MS, now + RESYNC_WINDOW_MS);
+  }
+
+  /** Apply one calendar page under the single-writer chain, then persist the adopted token. */
+  private async applyEvents(
+    ctx: FeedContext,
+    calendarId: string,
+    page: { events: CalendarEvent[]; nextSyncToken: string },
+    priorState: CalendarSyncState | undefined,
+  ): Promise<SyncResult> {
+    const { store, stateStore, coordinator } = this.deps;
+    return coordinator.serialize(async () => {
+      let upserted = 0;
+      const tombstonedIds: string[] = [];
+      for (const ev of page.events) {
+        if (ev.status === 'cancelled') {
+          // Deletion propagation (§9.2): the event's content leaves
+          // the cache; a content-free tombstone records the fact.
+          const tombstone = this.toTombstoneItem(ctx, ev);
+          await store.putItem(ctx.tenantId, tombstone);
+          await coordinator.applyChangeLocked({ kind: 'update', item: tombstone });
+          tombstonedIds.push(ev.id);
+          continue;
+        }
+        const item = this.toCachedItem(ctx, ev);
+        await store.putItem(ctx.tenantId, item);
+        await coordinator.applyChangeLocked({ kind: 'update', item });
+        upserted++;
+      }
+      await coordinator.recordTombstonesLocked(tombstonedIds);
+      await stateStore.putCalendarState({
+        tenantId: ctx.tenantId,
+        accountId: ctx.accountId,
+        calendarId,
+        ...(priorState?.channel !== undefined ? { channel: priorState.channel } : {}),
+        syncToken: page.nextSyncToken,
+      });
+      return {
+        feed: 'calendar' as const,
+        upserted,
+        deleted: 0,
+        rebaselined: false,
+        ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+      };
+    });
+  }
+
+  /**
+   * Sync every selected calendar for the account. Calendars are
+   * isolated from each other: one calendar's failure (an unshare
+   * mid-flight, a per-calendar refusal) does not block the others —
+   * their results still land — and the first failure is thrown
+   * after the loop so the caller's failure recording sees the
+   * pull as failed (§10.4, and the Dec 11, 2026 leg-isolation
+   * pattern). The aggregate result's `rebaselined` is true when
+   * any calendar re-baselined; the engine audit-logs each one
+   * from perCalendar (§8.3).
+   */
+  async syncAccount(ctx: FeedContext): Promise<CalendarSyncOutcome> {
+    const calendars = this.selectCalendars(await this.deps.client.calendarList());
+    const perCalendar: CalendarSyncOutcome['perCalendar'] = [];
+    let upserted = 0;
+    const tombstonedIds: string[] = [];
+    let firstError: unknown;
+    let failed = false;
+    for (const calendar of calendars) {
+      try {
+        const single = await this.syncCalendar(ctx, calendar.id);
+        upserted += single.result.upserted;
+        if (single.result.tombstonedIds) tombstonedIds.push(...single.result.tombstonedIds);
+        perCalendar.push({
+          calendarId: calendar.id,
+          rebaselined: single.rebaselined,
+          ...(single.rebaselineReason !== undefined
+            ? { rebaselineReason: single.rebaselineReason }
+            : {}),
+        });
+      } catch (err) {
+        if (!failed) {
+          firstError = err;
+          failed = true;
+        }
+      }
+    }
+    if (failed) throw firstError;
+    return {
+      result: {
+        feed: 'calendar',
+        upserted,
+        deleted: 0,
+        rebaselined: perCalendar.some((c) => c.rebaselined),
+        ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+      },
+      perCalendar,
+    };
+  }
+
+  /**
+   * Register or renew the push channel for every selected
+   * calendar. Runs in the reconciliation leg (hourly, ungated —
+   * channels must not expire, §10.5): a channel inside its
+   * renewal margin is replaced (old channel stopped best-effort,
+   * new one registered and persisted); a healthy channel is left
+   * alone. Per-calendar isolation matches syncAccount: one
+   * calendar's failure does not block the others, and the first
+   * failure is thrown after the loop for the caller's recording.
+   */
+  async ensureChannels(
+    ctx: FeedContext,
+    webhookAddress: string,
+  ): Promise<{ registered: string[]; renewed: string[]; kept: string[] }> {
+    const { client, stateStore } = this.deps;
+    const calendars = this.selectCalendars(await client.calendarList());
+    const registered: string[] = [];
+    const renewed: string[] = [];
+    const kept: string[] = [];
+    let firstError: unknown;
+    let failed = false;
+    for (const calendar of calendars) {
+      try {
+        const state = await stateStore.getCalendarState(ctx.tenantId, ctx.accountId, calendar.id);
+        const channel = state?.channel;
+        if (channel !== undefined && channel.expiration - this.now() > CHANNEL_RENEWAL_MARGIN_MS) {
+          kept.push(calendar.id);
+          continue;
+        }
+        if (channel !== undefined) {
+          // Best effort: a stop failure must not block the
+          // replacement — the old channel expires on its own.
+          await client.stopChannel(channel.channelId, channel.resourceId).catch(() => undefined);
+        }
+        const channelId = this.newChannelId();
+        const watch = await client.watch(calendar.id, channelId, webhookAddress);
+        await stateStore.putCalendarState({
+          tenantId: ctx.tenantId,
+          accountId: ctx.accountId,
+          calendarId: calendar.id,
+          ...(state?.syncToken !== undefined ? { syncToken: state.syncToken } : {}),
+          channel: {
+            channelId,
+            resourceId: watch.resourceId,
+            calendarId: calendar.id,
+            expiration: watch.expiration,
+          },
+        });
+        (channel !== undefined ? renewed : registered).push(calendar.id);
+      } catch (err) {
+        if (!failed) {
+          firstError = err;
+          failed = true;
+        }
+      }
+    }
+    if (failed) throw firstError;
+    return { registered, renewed, kept };
+  }
+
+  /**
+   * Stop every channel held for the account and clear the stored
+   * calendar state (revocation path, §9.4). Best effort by
+   * construction: revocation proceeds regardless of any single
+   * channel's stop outcome, so this never throws.
+   */
+  async stopChannels(ctx: FeedContext): Promise<void> {
+    const { client, stateStore } = this.deps;
+    const states = await stateStore.listCalendarStates(ctx.tenantId, ctx.accountId);
+    for (const state of states) {
+      if (state.channel !== undefined) {
+        await client.stopChannel(state.channel.channelId, state.channel.resourceId).catch(() => undefined);
+      }
+      await stateStore.deleteCalendarState(ctx.tenantId, ctx.accountId, state.calendarId);
+    }
   }
 }

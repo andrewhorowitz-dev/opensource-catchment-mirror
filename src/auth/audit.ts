@@ -21,6 +21,7 @@ export type AuditEventType =
   | 'collation-reset'
   | 'purge-complete'
   | 'rebaseline'
+  | 'calendar-probe'
   | 'unknown-user-detected';
 
 export interface AuditEvent {

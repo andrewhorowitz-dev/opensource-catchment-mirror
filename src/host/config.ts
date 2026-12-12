@@ -21,7 +21,7 @@
 
 import type { TenantId } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
-import { DAY_MS, MAIL_RETENTION_DEFAULT_MS } from '../core/retention.js';
+import { DAY_MS, MAIL_RETENTION_DEFAULT_MS, RETENTION_DEFAULTS_MS } from '../core/retention.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
 import {
@@ -116,6 +116,23 @@ export interface CollectorConfig {
    * 3-day ruling.
    */
   mailRetentionMs: number;
+  /**
+   * Calendar retention (spec §13.2) in milliseconds: cached
+   * calendar events — tombstones included — are trimmed once they
+   * are this far past their end. From CM_CALENDAR_RETENTION_DAYS
+   * (whole days); falls back to the §13.2 default (7 days, which
+   * is also the system-max ceiling: a host may configure lower,
+   * never higher, and an over-ceiling value fails loudly at
+   * engine construction like any invalid policy, §13.1).
+   */
+  calendarRetentionMs: number;
+  /**
+   * Additional calendar IDs to cache beyond each account's
+   * primary calendar (Phase 2): the calendar selection is the
+   * primary plus this list, never a sweep of every calendar the
+   * account can see. From CM_CALENDAR_IDS (comma-separated).
+   */
+  calendarIds: readonly string[];
 }
 
 /** Secret slots (names only — values are deposited at deploy time). */
@@ -191,6 +208,18 @@ export interface CollectorEnv extends Record<string, unknown> {
    * or unparseable; parsing never throws.
    */
   CM_MAIL_RETENTION_DAYS?: string;
+  /**
+   * Calendar retention in whole DAYS (spec §13.2) — a plain var,
+   * never a secret. Falls back to the §13.2 default (7 days)
+   * when absent or unparseable; parsing never throws.
+   */
+  CM_CALENDAR_RETENTION_DAYS?: string;
+  /**
+   * Additional calendar IDs to cache beyond each account's
+   * primary calendar (Phase 2) — a comma-separated plain var,
+   * never a secret. Absent means primary only.
+   */
+  CM_CALENDAR_IDS?: string;
   CM_OAUTH_CLIENT_SECRET?: string;
   CM_TOKEN_KEK?: string;
   CM_INGEST_SA_KEY?: string;
@@ -312,6 +341,13 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     httpTimeoutMs: secondsVar(env.CM_HTTP_TIMEOUT_SECONDS, DEFAULT_HTTP_TIMEOUT_MS, 1),
     mailRetentionMs:
       parseBoundedInt(env.CM_MAIL_RETENTION_DAYS, MAIL_RETENTION_DEFAULT_MS / DAY_MS, 1) * DAY_MS,
+    calendarRetentionMs:
+      parseBoundedInt(env.CM_CALENDAR_RETENTION_DAYS, RETENTION_DEFAULTS_MS.calendar / DAY_MS, 1) *
+      DAY_MS,
+    calendarIds: (env.CM_CALENDAR_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0),
   };
 }
 
@@ -338,6 +374,11 @@ export function redirectUri(cfg: CollectorConfig): string {
 /** Pub/Sub push endpoint URL (derived from the configured hostname). */
 export function pushEndpoint(cfg: CollectorConfig): string {
   return `https://${cfg.hostname}/pubsub/push`;
+}
+
+/** Calendar channel webhook address (derived from the configured hostname, never stored). */
+export function calendarWebhookAddress(cfg: CollectorConfig): string {
+  return `https://${cfg.hostname}/calendar/notify`;
 }
 
 /** True while the hostname is still the fallback placeholder (CM_HOSTNAME unset). */

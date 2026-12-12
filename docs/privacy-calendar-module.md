@@ -6,20 +6,26 @@ data handling. It describes the mechanism as designed in spec
 §3.2; each host remains responsible for its own policy page and
 its own verification.
 
-**Status (Nov 30, 2026).** The permission step was pulled forward
-at Andrew's direction: the collector's connect flow requests the
-calendar scope now (§14.4), ahead of the module wiring. No
-calendar data is cached until the calendar feed is enabled for an
-account, which happens in the Phase 2 build — sequenced behind
-the Phase 1 mail functional proof — after the operator console
-steps (Calendar API enabled; scope added to the consent screen)
-and a fresh consent by each connected account.
+**Status (updated Dec 11, 2026).** The permission step was
+pulled forward at Andrew's direction: the collector's connect
+flow requests the calendar scope now (§14.4), ahead of the
+module wiring. The module itself is now built and wired into
+the collector (Phase 2): per-calendar sync state, push channels,
+the gated pull, retention, and the reader API all run through
+the same machinery as mail. No calendar data is cached until
+the updated Worker is deployed AND the calendar feed is enabled
+for an account — enablement is a per-account deployment step,
+sequenced after the operator console steps (Calendar API
+enabled; scope added to the consent screen) and the fresh
+consent each connected account already granted (Dec 1, 2026).
 
-## What will be cached
+## What is cached
 
 For each connected Google account with the calendar feed enabled,
-the collector caches the account's calendar events as delivered
-by the Google Calendar API under the read-only scope
+the collector caches events from the account's **primary calendar
+plus any additional calendars the operator has configured by ID**
+— never a sweep of every calendar the account can see — as
+delivered by the Google Calendar API under the read-only scope
 `https://www.googleapis.com/auth/calendar.readonly`:
 
 - Event titles, descriptions, start/end times, locations,
@@ -63,15 +69,23 @@ access is revoked or the source item is deleted.
 Retention is module configuration (§13.1) under the §13.2
 system-max ceiling for calendar events: cached events are
 **trimmed once they are more than a week past their end**. The
-default equals the ceiling; a host may configure a lower limit.
-(This differs from mail's 3-day rule, which applies to mail only.)
+default equals the ceiling; a host may configure a lower limit
+(`CM_CALENDAR_RETENTION_DAYS`, in days). Cancelled-event
+tombstones (below) trim on the same schedule. (This differs
+from mail's 30-day rule, which applies to mail only.)
 
 ## Deletion and revocation (§9)
 
-- Deleting or modifying an event in Google Calendar deletes or
-  updates the cached copy on the next sync (sync-token delta
-  propagation, verified by reconciliation). A calendar being
-  unshared triggers a purge of that calendar's cached events.
+- Modifying an event in Google Calendar updates the cached copy
+  on the next sync (sync-token delta propagation, verified by
+  reconciliation). Deleting (cancelling) an event replaces the
+  cached copy with a **content-free tombstone** — event ID,
+  calendar ID, status, and timestamps only; no title,
+  description, location, or attendees survive — so the deletion
+  is recorded and reader apps stop serving the event, and the
+  tombstone itself is trimmed on the retention schedule above.
+  A calendar being unshared triggers a purge of that calendar's
+  cached events.
 - Revoking access — in the collector or at Google — freezes the
   account immediately: nothing new is ingested. The stored refresh
   token is destroyed, and the cached data is purged as
@@ -109,26 +123,29 @@ before anything syncs.
 ## Website disclosure addition — DRAFT for review, not published
 
 The block below is the proposed addition to the Catchment Mirror
-section of https://andrewdhorowitz.com/privacy. Per §16 it is
+section of the operator's published privacy page. Per §16 it is
 published in the same pass as the Phase 2 deployment — when
 calendar collection begins — not before. It has **not** been
 published by the change that introduced this file.
 
 > **Calendar.** With your permission (the Google Calendar
 > read-only scope), Catchment Mirror also mirrors calendar
-> events from connected accounts — event titles, descriptions,
-> times, locations, and attendee email addresses — into the
-> same cache, so reader apps can read the cache instead of
-> Google Calendar. Catchment Mirror never changes anything in
-> your Google Calendar. Cached events are kept until a week
-> after the event has ended, and then trimmed. Deleting an
-> event in Google Calendar deletes the cached copy, and
-> revoking access freezes the account at once and purges the
-> cached calendar data and the stored token. Calendar data is
-> used only to provide these caching and sync features; it is
-> not sold, not used for advertising, and not transferred to
-> third parties other than the storage providers named above,
-> as necessary to operate the service. Catchment Mirror's use
-> of information received from Google APIs adheres to the
-> Google API Services User Data Policy, including the Limited
-> Use requirements.
+> events from connected accounts — from the primary calendar
+> and any additional calendars the operator has configured —
+> including event titles, descriptions, times, locations, and
+> attendee email addresses, into the same cache, so reader
+> apps can read the cache instead of Google Calendar.
+> Catchment Mirror never changes anything in your Google
+> Calendar. Cached events are kept until a week after the
+> event has ended, and then trimmed. Deleting an event in
+> Google Calendar replaces the cached copy with a content-free
+> record of the deletion (no title or details), which is
+> trimmed on the same schedule, and revoking access freezes
+> the account at once and purges the cached calendar data and
+> the stored token. Calendar data is used only to provide
+> these caching and sync features; it is not sold, not used
+> for advertising, and not transferred to third parties other
+> than the storage providers named above, as necessary to
+> operate the service. Catchment Mirror's use of information
+> received from Google APIs adheres to the Google API Services
+> User Data Policy, including the Limited Use requirements.

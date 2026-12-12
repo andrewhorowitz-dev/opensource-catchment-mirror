@@ -28,6 +28,8 @@ function cfg(ingestionEnabled = true): CollectorConfig {
     pullSubBatchPauseMs: 1000,
     httpTimeoutMs: 10_000,
     mailRetentionMs: 30 * 24 * 60 * 60 * 1000,
+    calendarRetentionMs: 7 * 24 * 60 * 60 * 1000,
+    calendarIds: [],
   };
 }
 

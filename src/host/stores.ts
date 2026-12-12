@@ -9,6 +9,7 @@ import type { AuditLog } from '../auth/audit.js';
 import type { AccountRegistry, StateStore } from '../auth/oauth.js';
 import type { TokenRecordStore } from '../auth/token-vault.js';
 import type { TenantStore } from '../store/firestore.js';
+import type { CalendarStateStore } from '../store/calendar-state.js';
 import type { ReaderKeyStore } from './reader-keys.js';
 
 export interface StoreBundle {
@@ -18,4 +19,6 @@ export interface StoreBundle {
   registry: AccountRegistry;
   auditLog: AuditLog;
   readerKeyStore: ReaderKeyStore;
+  /** Per-calendar sync state (syncTokens + channel registrations), Phase 2. */
+  calendarStateStore: CalendarStateStore;
 }
