@@ -129,7 +129,6 @@ export interface CollectorSecrets {
 /** The Worker env: bindings + vars + secret slots. */
 export interface CollectorEnv extends Record<string, unknown> {
   ACCOUNT_SYNC?: DurableObjectNamespace;
-  CM_QUEUE?: Queue;
   CM_TENANT_ID?: string;
   CM_PROJECT_NUMBER?: string;
   CM_PROJECT_ID?: string;

@@ -9,8 +9,8 @@
  *    key-encryption key (KEK), which lives OUTSIDE the store as the
  *    operator-side Worker secret CM_TOKEN_KEK. The store only ever
  *    holds wrapped DEKs and ciphertext.
- *  - Tokens never appear in logs, error messages, health output, or
- *    queue payloads. Error messages name the failure, never the token.
+ *  - Tokens never appear in logs, error messages, or health output.
+ *    Error messages name the failure, never the token.
  *  - The vault is the narrow interface of §14.3: callers outside the
  *    sync engine get short-lived ACCESS tokens via getAccessToken.
  *    getRefreshToken exists for the vault's own refresh path and the

@@ -104,7 +104,7 @@ async function seedFailures(storage: FakeStorage, count: number) {
   });
 }
 
-describe('DO sync gate — queue path (/sync)', () => {
+describe('DO sync gate — /sync route', () => {
   it('a first failure is a real attempt (500); the immediate retry is a collation skip (200), not an attempt', async () => {
     const { instance } = makeFailingDO();
     const first = await postSync(instance);
@@ -120,7 +120,7 @@ describe('DO sync gate — queue path (/sync)', () => {
     expect(health.collation.windowMs).toBe(40_000);
   });
 
-  it('the ingestion switch gates the queue path', async () => {
+  it('the ingestion switch gates the /sync route', async () => {
     const { instance } = makeFailingDO({ CM_INGESTION_ENABLED: 'false' });
     const res = await postSync(instance);
     expect(res.status).toBe(200);
@@ -239,7 +239,6 @@ describe('worker surface — the reset route is gone', () => {
       CM_HOSTNAME: 'collector.example.com',
       CM_OPERATOR_KEY: OPERATOR_KEY,
       ACCOUNT_SYNC: namespace as never,
-      CM_QUEUE: { async send() {} } as never,
     };
     const handlers = createCollectorWorker({ stores: { writer: stores, reader: stores }, oauthHttp });
     return { env, handlers };

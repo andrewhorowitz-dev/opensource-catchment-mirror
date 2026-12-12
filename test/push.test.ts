@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryAccountRegistry } from '../src/auth/oauth.js';
 import { handlePubSubPush, type PushVerifier } from '../src/host/push.js';
-import type { WorkMessage } from '../src/host/work.js';
 
 const TENANT = 'andrew';
 
@@ -23,41 +22,25 @@ async function setup(verifier: PushVerifier) {
     status: 'bound',
     feeds: ['mail'],
   });
-  const sent: WorkMessage[] = [];
-  const queue = { async send(m: WorkMessage) { sent.push(m); } };
-  return { registry, queue, sent, verifier, tenantId: TENANT };
+  const notified: string[] = [];
+  const notify = async (_tenantId: string, accountId: string) => {
+    notified.push(accountId);
+  };
+  return { registry, notify, notified, verifier, tenantId: TENANT };
 }
 
 const goodVerifier: PushVerifier = { async verify() { return { email: 'cm-pubsub-push@p.iam.gserviceaccount.com' }; } };
 const badVerifier: PushVerifier = { async verify() { throw new Error('bad token'); } };
 
 describe('handlePubSubPush (§8.2)', () => {
-  it('verified push for a bound account enqueues an opaque sync', async () => {
+  it('verified push for a bound account stamps the notification on the account Object', async () => {
     const deps = await setup(goodVerifier);
     const res = await handlePubSubPush(envelope('fourpshot@gmail.com'), deps);
     expect(res.status).toBe(200);
-    expect(deps.sent).toHaveLength(1);
-    expect(deps.sent[0]).toMatchObject({ kind: 'sync', accountId: 'sub-1', feed: 'mail' });
-    expect(deps.sent[0]?.idempotencyKey).toBe('push:m-1');
-    // The queue payload carries no mail content and no tokens.
-    expect(JSON.stringify(deps.sent[0])).not.toContain('historyId');
+    expect(deps.notified).toEqual(['sub-1']);
   });
 
-  it('verified push stamps the notification on the account Object', async () => {
-    const deps = await setup(goodVerifier);
-    const notified: string[] = [];
-    const res = await handlePubSubPush(envelope('fourpshot@gmail.com'), {
-      ...deps,
-      notify: async (_tenantId: string, accountId: string) => {
-        notified.push(accountId);
-      },
-    });
-    expect(res.status).toBe(200);
-    expect(notified).toEqual(['sub-1']);
-    expect(deps.sent).toHaveLength(1);
-  });
-
-  it('a failing notification stamp never fails the push (the queue message re-stamps on drain)', async () => {
+  it('a failing notification stamp never fails the push (the hourly probe is the backstop)', async () => {
     const deps = await setup(goodVerifier);
     const res = await handlePubSubPush(envelope('fourpshot@gmail.com'), {
       ...deps,
@@ -66,24 +49,23 @@ describe('handlePubSubPush (§8.2)', () => {
       },
     });
     expect(res.status).toBe(200);
-    expect(deps.sent).toHaveLength(1);
   });
 
-  it('failed OIDC verification → identical 401, nothing enqueued', async () => {
+  it('failed OIDC verification → identical 401, nothing stamped', async () => {
     const deps = await setup(badVerifier);
     const res = await handlePubSubPush(envelope('fourpshot@gmail.com'), deps);
     expect(res.status).toBe(401);
-    expect(deps.sent).toHaveLength(0);
+    expect(deps.notified).toHaveLength(0);
   });
 
-  it('unknown mailbox → 200 with nothing enqueued (no account oracle)', async () => {
+  it('unknown mailbox → 200 with nothing stamped (no account oracle)', async () => {
     const deps = await setup(goodVerifier);
     const res = await handlePubSubPush(envelope('nobody@example.com'), deps);
     expect(res.status).toBe(200);
-    expect(deps.sent).toHaveLength(0);
+    expect(deps.notified).toHaveLength(0);
   });
 
-  it('malformed body → 200, nothing enqueued', async () => {
+  it('malformed body → 200, nothing stamped', async () => {
     const deps = await setup(goodVerifier);
     const res = await handlePubSubPush(
       new Request('https://collector.invalid/pubsub/push', {
@@ -94,6 +76,6 @@ describe('handlePubSubPush (§8.2)', () => {
       deps,
     );
     expect(res.status).toBe(200);
-    expect(deps.sent).toHaveLength(0);
+    expect(deps.notified).toHaveLength(0);
   });
 });

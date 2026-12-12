@@ -392,8 +392,9 @@ export class AccountCoordinator {
 
   /**
    * Revoke the account: issue the notice and freeze immediately.
-   * The physical purge is separate, lowest-tier queued work (§9.4);
-   * this method performs only the freeze and the notice.
+   * The physical purge is separate work the host runs directly
+   * after the freeze (§9.4); this method performs only the freeze
+   * and the notice.
    */
   async revoke(reason: RevocationNotice['reason']): Promise<RevocationNotice> {
     await this.storage.put(REVOKED_KEY, true);

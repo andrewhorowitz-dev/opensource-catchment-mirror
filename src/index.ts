@@ -43,7 +43,6 @@ export type { MemoryStores } from './store/memory.js';
 export * from './host/config.js';
 export type { StoreBundle } from './host/stores.js';
 export * from './host/reader-keys.js';
-export * from './host/work.js';
 export * from './host/push.js';
 export * from './host/reader.js';
 export * from './host/health.js';

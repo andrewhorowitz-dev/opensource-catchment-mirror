@@ -272,7 +272,6 @@ describe('worker /cursors/rebaseline route', () => {
       CM_INGESTION_ENABLED: 'false',
       ...(operatorKey ? { CM_OPERATOR_KEY: operatorKey } : {}),
       ACCOUNT_SYNC: namespace as never,
-      CM_QUEUE: { async send() {} } as never,
     };
     const handlers = createCollectorWorker({ stores: { writer: stores, reader: stores }, oauthHttp });
     return { stores, env, handlers, storages, gmailCalls: gmail.calls };

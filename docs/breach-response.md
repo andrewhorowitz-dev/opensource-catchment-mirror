@@ -53,6 +53,6 @@ with the ciphertext exposes the tokens themselves.
   per-account Durable Object's internal read service runs under the
   ingest identity — a tracked hardening item, not a property this
   note claims.)
-- Tokens never appear in logs, error messages, health output, or
-  queue payloads — so log compromise is not token compromise.
+- Tokens never appear in logs, error messages, or health output —
+  so log compromise is not token compromise.
 - Reader keys are stored as hashes and are revocable per key.

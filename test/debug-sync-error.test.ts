@@ -45,10 +45,10 @@ describe('sanitizeErrorMessage', () => {
   });
 
   it('strips sensitive key=value pairs, plain and JSON-quoted', () => {
-    const plain = sanitizeErrorMessage('refresh failed: refresh_token=rt-abcdef0123456789 code=4/0AfJohndoe');
+    const plain = sanitizeErrorMessage('refresh failed: refresh_token=rt-abcdef0123456789 code=4/0AfJohndoe'); // gitleaks:allow — synthetic fixture value, planted to prove the sanitizer strips it
     expect(plain).not.toContain('rt-abcdef0123456789');
     expect(plain).not.toContain('4/0AfJohndoe');
-    const json = sanitizeErrorMessage('{"error": "invalid_grant", "client_secret": "GOCSPX-abcdef0123456789"}');
+    const json = sanitizeErrorMessage('{"error": "invalid_grant", "client_secret": "GOCSPX-abcdef0123456789"}'); // gitleaks:allow — synthetic fixture value, planted to prove the sanitizer strips it
     expect(json).not.toContain('GOCSPX');
     expect(json).toContain('invalid_grant');
   });
@@ -240,7 +240,7 @@ describe('reader API debug passthrough', () => {
   });
 });
 
-describe('DO health stash (diagnostic extension: alarm/queue paths)', () => {
+describe('DO health stash (diagnostic extension: alarm/direct-call paths)', () => {
   it('a failing alarm stashes the error and /health surfaces it while the gate is on', async () => {
     const instance = makeFailingDO('1');
     await instance.alarm();

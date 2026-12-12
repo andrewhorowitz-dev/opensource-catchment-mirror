@@ -35,9 +35,9 @@ It is built from:
 - **Deletion and modification propagation for every data class**, and
   revocation semantics on top: on revocation a notice issues, the
   account freezes at once — nothing new, no updates — except deletions,
-  which always continue. The purge itself is the lowest-priority work in
-  the queue, behind active users' work and new-user backfill, and bulk
-  bursts are chunked so they can never starve ordinary work.
+  which always continue. The purge itself is direct revocation work
+  that runs in the revocation's own request path, and bulk bursts are
+  chunked so a mass change can never land as one unbounded operation.
 
 The design document is [docs/spec-v2.md](docs/spec-v2.md).
 
@@ -70,7 +70,7 @@ Google OAuth consent; account identity is keyed by the Google `sub` ID.
 ## Layout
 
 - `src/core/` — coordinator, read contract, freshness, retention,
-  queue tiers and burst chunking, jitter.
+  burst chunking, jitter.
 - `src/feeds/` — `mail/` (Phase 1), `calendar/`, `tasks/`, `notes/`
   (interfaces and module mechanics for the later phases).
 - `src/store/` — the tenant-scoped durable-store interface, with an
@@ -80,7 +80,7 @@ Google OAuth consent; account identity is keyed by the Google `sub` ID.
   envelope-encrypted token vault.
 - `src/google/` — the Gmail REST client and the Pub/Sub OIDC verifier.
 - `src/host/` — the collector Worker: configuration, per-account
-  engine, push webhook, reader API, health surface, work queue.
+  engine, push webhook, reader API, health surface.
 - `src/readers/` — reader adapters (the daily digest is the first).
 - `tools/` — operator tooling (the worksheet Step 9 verification
   harness).

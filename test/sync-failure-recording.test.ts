@@ -7,8 +7,9 @@ import { resetStubTracing, stubActiveSpan } from './stubs/cloudflare-workers.js'
 /**
  * Failure recording on the non-alarm sync paths (Nov 30, 2026 sync
  * fault): recordSyncFailure() was called ONLY in the DO alarm()
- * handler, so failures on the /sync route (which is also how queued
- * work reaches the engine) and on the read-fill path never reached
+ * handler, so failures on the /sync route (which is also how
+ * host-called work reaches the engine) and on the read-fill path
+ * never reached
  * the health signals — /health showed a merely "stale", never-synced
  * account while every sync threw. These tests pin the recording on
  * both paths.
