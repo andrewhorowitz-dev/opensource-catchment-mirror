@@ -174,12 +174,13 @@ export class AccountSyncDO implements DurableObject {
         projectId: cfg.projectId,
         saKeyJson: secrets.ingestSaKeyJson,
         slotName: 'CM_INGEST_SA_KEY',
+        timeoutMs: cfg.httpTimeoutMs,
       });
     const oauth = new GoogleOAuthClient({
       clientId: cfg.oauthClientId,
       ...(secrets.oauthClientSecret ? { clientSecret: secrets.oauthClientSecret } : {}),
       redirectUri: redirectUri(cfg),
-      http: this.env.__test?.oauthHttp ?? fetchGoogleOAuthHttp(),
+      http: this.env.__test?.oauthHttp ?? fetchGoogleOAuthHttp(fetch, cfg.httpTimeoutMs),
     });
     const vault = new TokenVault({
       store: stores.tokenStore,

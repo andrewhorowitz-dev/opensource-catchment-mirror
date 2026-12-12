@@ -22,6 +22,7 @@
 import type { TenantId } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
 import { DAY_MS, MAIL_RETENTION_DEFAULT_MS } from '../core/retention.js';
+import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
 import {
   DEFAULT_PULL_BATCH_SIZE,
@@ -98,6 +99,14 @@ export interface CollectorConfig {
   pullMaxRecords: number;
   pullSubBatchPauseMs: number;
   /**
+   * The per-call timeout (spec §7) in milliseconds for every
+   * external fetch the collector makes — Gmail, Firestore
+   * (documents and the service-account token exchange), and the
+   * OAuth transport. From CM_HTTP_TIMEOUT_SECONDS; the signal
+   * covers the fetch only, never pacer or backoff waits.
+   */
+  httpTimeoutMs: number;
+  /**
    * Mail retention (spec §13.2) in milliseconds: cached mail is
    * trimmed once it is this old. From CM_MAIL_RETENTION_DAYS
    * (whole days); falls back to the ruled 30-day module default
@@ -169,6 +178,12 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_PULL_BATCH_SIZE?: string;
   CM_PULL_MAX_RECORDS?: string;
   CM_PULL_SUBBATCH_PAUSE_SECONDS?: string;
+  /**
+   * Per-call HTTP timeout in SECONDS (spec §7) — a plain var,
+   * never a secret. Falls back to the designed 10-second
+   * default when absent or unparseable; parsing never throws.
+   */
+  CM_HTTP_TIMEOUT_SECONDS?: string;
   /**
    * Mail retention in whole DAYS (spec §13.2) — a plain var, never
    * a secret. Falls back to the ruled 30-day default when absent
@@ -276,6 +291,7 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),
     pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),
     pullSubBatchPauseMs: secondsVar(env.CM_PULL_SUBBATCH_PAUSE_SECONDS, DEFAULT_PULL_SUBBATCH_PAUSE_MS),
+    httpTimeoutMs: secondsVar(env.CM_HTTP_TIMEOUT_SECONDS, DEFAULT_HTTP_TIMEOUT_MS, 1),
     mailRetentionMs:
       parseBoundedInt(env.CM_MAIL_RETENTION_DAYS, MAIL_RETENTION_DEFAULT_MS / DAY_MS, 1) * DAY_MS,
   };
