@@ -152,6 +152,8 @@ export function buildAccountEngine(deps: {
     stateStore: stores.calendarStateStore,
     coordinator,
     extraCalendarIds: cfg.calendarIds,
+    windowBackMs: cfg.calendarWindowBackMs,
+    windowForwardMs: cfg.calendarWindowForwardMs,
   });
   const ctx = { tenantId, accountId };
 

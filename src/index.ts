@@ -31,6 +31,7 @@ export {
   CALENDAR_SCOPES,
   SyncTokenGoneError,
   RESYNC_WINDOW_MS,
+  CALENDAR_WINDOW_EDGE_DEFAULT_MS,
   CHANNEL_RENEWAL_MARGIN_MS,
   calendarItemId,
   tombstonePayload,

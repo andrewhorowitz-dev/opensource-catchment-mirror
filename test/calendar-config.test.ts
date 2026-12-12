@@ -1,8 +1,9 @@
 /**
- * Calendar configuration (Phase 2): CM_CALENDAR_RETENTION_DAYS and
- * CM_CALENDAR_IDS follow the same never-throws parsing discipline
- * as the mail variables, and the webhook address derives from the
- * configured hostname.
+ * Calendar configuration (Phase 2): CM_CALENDAR_RETENTION_DAYS,
+ * CM_CALENDAR_WINDOW_BACK_DAYS / CM_CALENDAR_WINDOW_FORWARD_DAYS,
+ * and CM_CALENDAR_IDS follow the same never-throws parsing
+ * discipline as the mail variables, and the webhook address
+ * derives from the configured hostname.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -19,6 +20,39 @@ describe('calendar config', () => {
   it('an unparseable retention value falls back to the default', () => {
     expect(configFromEnv({ CM_CALENDAR_RETENTION_DAYS: 'abc' }).calendarRetentionMs).toBe(7 * DAY);
     expect(configFromEnv({ CM_CALENDAR_RETENTION_DAYS: '0' }).calendarRetentionMs).toBe(7 * DAY);
+  });
+
+  it('CM_CALENDAR_WINDOW_BACK_DAYS and CM_CALENDAR_WINDOW_FORWARD_DAYS parse to milliseconds and default to 30 days each', () => {
+    const dflt = configFromEnv({});
+    expect(dflt.calendarWindowBackMs).toBe(30 * DAY);
+    expect(dflt.calendarWindowForwardMs).toBe(30 * DAY);
+    const cfg = configFromEnv({
+      CM_CALENDAR_WINDOW_BACK_DAYS: '14',
+      CM_CALENDAR_WINDOW_FORWARD_DAYS: '365',
+    });
+    expect(cfg.calendarWindowBackMs).toBe(14 * DAY);
+    expect(cfg.calendarWindowForwardMs).toBe(365 * DAY);
+  });
+
+  it('unparseable or non-positive window edges fall back to the 30-day defaults', () => {
+    for (const bad of ['abc', '0', '-5', '1.5']) {
+      const cfg = configFromEnv({
+        CM_CALENDAR_WINDOW_BACK_DAYS: bad,
+        CM_CALENDAR_WINDOW_FORWARD_DAYS: bad,
+      });
+      expect(cfg.calendarWindowBackMs).toBe(30 * DAY);
+      expect(cfg.calendarWindowForwardMs).toBe(30 * DAY);
+    }
+  });
+
+  it('the window edges and the retention are independent knobs', () => {
+    const widened = configFromEnv({ CM_CALENDAR_WINDOW_FORWARD_DAYS: '365' });
+    expect(widened.calendarWindowForwardMs).toBe(365 * DAY);
+    expect(widened.calendarRetentionMs).toBe(7 * DAY);
+    const retained = configFromEnv({ CM_CALENDAR_RETENTION_DAYS: '30' });
+    expect(retained.calendarRetentionMs).toBe(30 * DAY);
+    expect(retained.calendarWindowBackMs).toBe(30 * DAY);
+    expect(retained.calendarWindowForwardMs).toBe(30 * DAY);
   });
 
   it('CM_CALENDAR_IDS parses a comma list and is empty when absent', () => {
