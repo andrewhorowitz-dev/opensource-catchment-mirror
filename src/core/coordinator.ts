@@ -340,7 +340,7 @@ export class AccountCoordinator {
   }
 
   async recordSyncFailure(
-    opts: { apiHealthy?: boolean; error?: unknown } = {},
+    opts: { apiHealthy?: boolean; error?: unknown; collationStep?: boolean } = {},
   ): Promise<LastSyncError | null> {
     const signals = await this.getSignals();
     const consecutiveFailures = signals.consecutiveFailures + 1;
@@ -371,8 +371,19 @@ export class AccountCoordinator {
     // the window steps up geometrically per failed pull, capped
     // at the max window — the capped window is the pause. Same
     // choke point, same per-account, path-independent recording.
-    const collation = applyPullFailure(await this.getCollationState(), this.now(), this.collationPolicy);
-    await this.persistCollation(collation.state, collation.entries);
+    // The step is a FAILED PULL's penalty, so a caller recording
+    // a non-pull step's failure (the reconciliation's watch or
+    // trim leg) passes collationStep: false — the failure still
+    // lands in the signals and the error record above, but it
+    // must not pace pulls: stepping the window would move
+    // nextPullAt past the gate check of the very fire the leg
+    // failed in, denying the pull that fire was admitted for
+    // and re-creating, one level down, the preemption the leg
+    // isolation exists to remove (Dec 11, 2026).
+    if (opts.collationStep !== false) {
+      const collation = applyPullFailure(await this.getCollationState(), this.now(), this.collationPolicy);
+      await this.persistCollation(collation.state, collation.entries);
+    }
     return errorRecord ?? (await this.getLastSyncError());
   }
 

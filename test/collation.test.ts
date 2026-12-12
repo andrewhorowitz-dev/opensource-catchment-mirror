@@ -899,6 +899,115 @@ describe('Durable Object notification gate', () => {
   });
 });
 
+describe('Durable Object cursor cap under a failing reconciliation leg', () => {
+  /** Gmail transport whose watch registration always throws a plain Error. */
+  const watchFailingGmailFetch = (async (input: unknown) => {
+    if (String(input).endsWith('/users/me/watch')) {
+      throw new Error('watch registration failed');
+    }
+    return emptyGmailFetch(input as string);
+  }) as typeof fetch;
+
+  /**
+   * A DO holding a stored cursor two hours old — beyond the
+   * one-hour cap — with the reconciliation due and the probe
+   * due, so one timer fire runs the reconciliation legs and
+   * admits a pull.
+   */
+  async function makeStaleCursorDO(gmailFetch: typeof fetch, breakTrim = false) {
+    const stores = createMemoryStores();
+    if (breakTrim) {
+      const tenantStore = stores.tenantStore as unknown as Record<string, unknown>;
+      tenantStore['listByAccount'] = async () => {
+        throw new Error('firestore runQuery failed: 503');
+      };
+    }
+    const vault = new TokenVault({
+      store: stores.tokenStore,
+      kekBase64: KEK,
+      exchanger: {
+        async refresh() {
+          return { accessToken: 'x', expiresAt: Date.now() + 3600_000 };
+        },
+      },
+    });
+    await vault.putRefreshToken('tenant-1', 'sub-123', 'rt-seed');
+    const storage = new RecordingStorage();
+    const env: CoordinatorEnv = {
+      CM_TENANT_ID: 'tenant-1',
+      CM_PROJECT_ID: 'catchment-mirror-test',
+      CM_OAUTH_CLIENT_ID: 'client-1',
+      CM_OAUTH_CLIENT_SECRET: 'test-secret',
+      CM_TOKEN_KEK: KEK,
+      CM_HOSTNAME: 'collector.example.com',
+      CM_INGESTION_ENABLED: 'true',
+      __test: { stores, oauthHttp, gmailFetch },
+    };
+    const state = { id: { name: 'tenant-1:sub-123' }, storage } as never;
+    const instance = new AccountSyncDO(state, env);
+    const now = Date.now();
+    await storage.put('cursors', { historyId: '50' });
+    await storage.put('cursor-stamps', { historyIdAt: now - 2 * HOUR });
+    await storage.put('collation', {
+      windowMs: 10 * SECOND,
+      nextPullAt: 0,
+      manualHold: false,
+      lastReconcileAt: now - 2 * HOUR,
+      pendingNotificationAt: null,
+      lastNotificationAt: null,
+      lastPullAt: now - 2 * HOUR,
+    } satisfies CollationState);
+    return { instance, storage, stores };
+  }
+
+  async function expectCapRebaseline(
+    instance: AccountSyncDO,
+    storage: RecordingStorage,
+    stores: ReturnType<typeof createMemoryStores>,
+  ) {
+    // The stale cursor was never pulled from: consuming it
+    // re-anchored to the one-hour-back position (the fake
+    // mailbox's last hour is empty, so the anchor is the current
+    // profile historyId).
+    await expect(storage.get('cursors')).resolves.toEqual({ historyId: '100' });
+    // The skip is recorded in the §8.3 audit log.
+    const audit = await stores.auditLog.list('tenant-1' as never);
+    const rebaseline = audit.find((e) => e.type === 'rebaseline');
+    expect(rebaseline?.detail).toMatchObject({
+      reason: 'stale-cursor',
+      oldHistoryId: '50',
+      newHistoryId: '100',
+    });
+    // The pull ran and succeeded despite the failed leg, and the
+    // leg failure is still on the health surface (the §10.6
+    // record survives later successes).
+    const res = await instance.fetch(new Request('https://do/health'));
+    expect(res.status).toBe(200);
+    const health = (await res.json()) as {
+      lastSuccessfulSyncAt: number | null;
+      lastSyncError?: { class: string };
+    };
+    expect(health.lastSuccessfulSyncAt).toBeGreaterThan(Date.now() - MINUTE);
+    expect(health.lastSyncError?.class).toBe('Error');
+  }
+
+  it('a failing watch-renewal leg does not preempt the stale-cursor rebaseline', async () => {
+    const { instance, storage, stores } = await makeStaleCursorDO(watchFailingGmailFetch);
+
+    await instance.alarm();
+
+    await expectCapRebaseline(instance, storage, stores);
+  });
+
+  it('a failing retention-trim leg does not preempt the stale-cursor rebaseline', async () => {
+    const { instance, storage, stores } = await makeStaleCursorDO(emptyGmailFetch, true);
+
+    await instance.alarm();
+
+    await expectCapRebaseline(instance, storage, stores);
+  });
+});
+
 describe('Durable Object collation timer arming', () => {
   it('an alarm tick re-arms after an empty pull', async () => {
     const { instance, storage } = await makeEmptyDO();
