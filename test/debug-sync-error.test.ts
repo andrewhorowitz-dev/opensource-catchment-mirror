@@ -247,7 +247,12 @@ describe('DO health stash (diagnostic extension: alarm/direct-call paths)', () =
     const res = await instance.fetch(new Request('https://do/health'));
     expect(res.status).toBe(200);
     const body = (await res.json()) as { consecutiveFailures: number; debug?: string };
-    expect(body.consecutiveFailures).toBe(1);
+    // Two failures, not one: since the Dec 11, 2026 leg
+    // isolation, the watch-renewal leg's failure no longer
+    // aborts the fire — the sync leg runs too, fails on the
+    // same missing token record, and each failure records.
+    // (Before isolation the first throw ended the fire at 1.)
+    expect(body.consecutiveFailures).toBe(2);
     expect(body.debug).toBeDefined();
     expect(body.debug).toContain('no token record for account');
   });
@@ -257,7 +262,9 @@ describe('DO health stash (diagnostic extension: alarm/direct-call paths)', () =
     await instance.alarm();
     const res = await instance.fetch(new Request('https://do/health'));
     const body = (await res.json()) as { consecutiveFailures: number; debug?: string };
-    expect(body.consecutiveFailures).toBe(1);
+    // 2, not 1 — the leg-isolation counting explained in the
+    // test above applies with the gate off too.
+    expect(body.consecutiveFailures).toBe(2);
     expect(body.debug).toBeUndefined();
   });
 });
