@@ -240,7 +240,7 @@ describe('reader API debug passthrough', () => {
   });
 });
 
-describe('DO health stash (diagnostic extension: alarm/queue paths)', () => {
+describe('DO health stash (diagnostic extension: alarm/direct-call paths)', () => {
   it('a failing alarm stashes the error and /health surfaces it while the gate is on', async () => {
     const instance = makeFailingDO('1');
     await instance.alarm();

@@ -25,7 +25,7 @@
  *   POST /schedule-reconciliation arm the next collation timer fire
  *
  * Failure discipline (§10.4): every AUTOMATIC sync attempt —
- * queue-driven /sync, the collation alarm, and read fills — passes
+ * direct-call /sync, the collation alarm, and read fills — passes
  * the sync gate (the operator's ingestion switch, then the
  * collation gate) before any engine work runs. The circuit
  * breaker that also gated these paths was removed on Dec 11,
@@ -52,8 +52,7 @@
  * (watches must not expire), only its sync leg obeys the gate.
  * The arm is self-healing: any fetch re-arms a missing or
  * legacy-scheduled alarm, so the cadence never depends on a
- * notification, a queue delivery, or an operator action to
- * (re)start.
+ * notification or an operator action to (re)start.
  */
 
 import { AccountCoordinator, RECONCILE_INTERVAL_MS, type KeyValueStorage } from './coordinator.js';
@@ -129,8 +128,8 @@ export class AccountSyncDO implements DurableObject {
    * TEMPORARY diagnostic extension (Nov 30, 2026): the same
    * sanitized description, persisted in DO storage so the /health
    * probe can surface the most recent failure from ANY sync path —
-   * including the alarm and queue paths, whose errors no response
-   * ever carries. Written only while the gate is on; read only
+   * including the alarm and direct-call paths, whose errors no
+   * response ever carries. Written only while the gate is on; read only
    * while the gate is on. Removed with the diagnostic.
    */
   private async stashDebugError(err: unknown): Promise<void> {
@@ -239,14 +238,14 @@ export class AccountSyncDO implements DurableObject {
 
   /**
    * The single choke point for automatic sync attempts. Every
-   * trigger path — queue-driven /sync, the collation alarm, read
+   * trigger path — direct-call /sync, the collation alarm, read
    * fills — consults this gate before any engine work. Two checks
    * live here, in order: the operator's ingestion switch, and the
    * collation gate (§10.5: manual hold, then the window, then the
    * notification gate — a pending notification or a due probe)
    * — so no path can hammer the upstream API around either of
    * them: before the gate, the ingestion switch alone did NOT
-   * gate the queue path, and nothing gated retries at all
+   * gate the direct-call path, and nothing gated retries at all
    * (Dec 2–8, 2026: ~150 hours of unbounded retries per
    * account); before collation, every push hint pulled
    * immediately, however close together they arrived; before
@@ -317,8 +316,7 @@ export class AccountSyncDO implements DurableObject {
    * pending (bound before the scheduler shipped, or an alarm
    * lost to any one-off) sits dormant forever while health and
    * reads keep answering: nothing in those paths ever re-arms
-   * it, and the queue — its other would-be trigger — may be
-   * paused by design. Every fetch therefore checks the actual
+   * it. Every fetch therefore checks the actual
    * alarm: when none is set, or the one set is later than the
    * collation schedule allows (a legacy hourly arm from before
    * the scheduler), the timer is (re)armed at the collation
@@ -380,7 +378,7 @@ export class AccountSyncDO implements DurableObject {
     // First contact re-arms a dormant collation timer (see
     // ensureCollationAlarm): the heal rides every route, health
     // included, so a dormant account rejoins the cadence as soon
-    // as anything — an operator probe, a read, a queue hint —
+    // as anything — an operator probe, a read, a push stamp —
     // touches its Object.
     await this.ensureCollationAlarm();
     try {
@@ -465,8 +463,7 @@ export class AccountSyncDO implements DurableObject {
           // makes the account pullable at the window, through the
           // same gate as every other path. The arm is re-checked
           // by the fetch-level heal, so a pending notification is
-          // picked up at the window's end even if the queue (the
-          // other carrier) is paused.
+          // picked up at the window's end.
           await this.coordinator.noteNotification();
           return Response.json({ kind: 'notification' });
         }
@@ -474,23 +471,22 @@ export class AccountSyncDO implements DurableObject {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           const body = (await request.json().catch(() => ({}))) as { kind?: string };
           setSpanAttributes({ 'trigger.kind': 'sync', 'sync.kind': body.kind ?? 'sync' });
-          // A 'sync' work item exists only because a push arrived
-          // (src/host/push.ts is its sole producer): the drained
-          // hint re-stamps its own notification arrival before the
-          // gate, so the queue path carries the same signal the
-          // /notify stamp recorded when the push landed — a notify
-          // lost in transit can never strand the hint at a gate
+          // A 'sync' call asserts a change arrived for this
+          // account: the route re-stamps the notification arrival
+          // before the gate, so the call carries the same signal
+          // the /notify stamp records when a push lands — a notify
+          // lost in transit can never strand a caller at a gate
           // that denies the very notification it embodies.
           if (body.kind === undefined || body.kind === 'sync') {
             await this.coordinator.noteNotification();
           }
-          // Automatic work passes the sync gate first (queue path —
-          // the path the ingestion switch alone never gated).
-          // A skip is a SUCCESS outcome, answered 200: the queue
-          // consumer must ack the message, not retry it — retrying
-          // a gated message would recreate the hammering the gate
-          // exists to stop. stop-watch and purge are exempt:
-          // revocation work always continues.
+          // Automatic work passes the sync gate first (direct-call
+          // path — the path the ingestion switch alone never
+          // gated). A skip is a SUCCESS outcome, answered 200: the
+          // caller treats it as done, not as a retry signal —
+          // retrying a gated call would recreate the hammering
+          // the gate exists to stop. stop-watch and purge are
+          // exempt: revocation work always continues.
           if (body.kind !== 'stop-watch' && body.kind !== 'purge') {
             const gate = await this.syncGate();
             if (!gate.allowed) {
@@ -531,9 +527,10 @@ export class AccountSyncDO implements DurableObject {
           } catch (err) {
             // Record the failure in the health signals before it
             // propagates — the same recording the alarm path has
-            // always made. This route is also how queued work reaches
-            // the engine, so before this, queue-driven failures were
-            // invisible to /health too (Nov 30, 2026 sync fault).
+            // always made. This route is also how host-called work
+            // reaches the engine, so before this, direct-call
+            // failures were invisible to /health too (Nov 30, 2026
+            // sync fault).
             // Token death additionally freezes the account at once,
             // mirroring alarm() (Compliance C-F4); the outer catch
             // still turns it into the 409 TOKEN_DEAD response.
@@ -624,7 +621,7 @@ export class AccountSyncDO implements DurableObject {
         recordSpanSyncError(classifySyncError(err));
       }
       // TEMPORARY diagnostic: stash for the /health probe (covers
-      // the queue-driven /sync path, whose response nobody reads).
+      // the direct-call /sync path, whose response nobody reads).
       await this.stashDebugError(err);
       // A dead refresh token is a first-class signal, not a generic
       // failure: the Worker turns it into the §9.4 revocation path.

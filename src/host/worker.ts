@@ -16,8 +16,9 @@
  *   POST /collation/release release an account's manual pull hold (operator-key auth)
  *   POST /collation/reset   reset an account's collation state to fresh (operator-key auth)
  *
- * Plus the queue consumer (work drain, §12) and the daily scheduled
- * watch-renewal sweep (§3.1). Sync execution itself lives in the
+ * Plus the daily scheduled watch-renewal sweep (§3.1), which
+ * reaches each account's Object directly — there is no work queue
+ * (removed Dec 11, 2026, §12). Sync execution itself lives in the
  * per-account Durable Objects.
  *
  * Wiring is dependency-injected (createCollectorWorker) so the whole
@@ -55,7 +56,6 @@ import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
 import { handleRead } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
-import { drainBatch, makeWorkMessage, type WorkMessage } from './work.js';
 
 export interface CollectorWorkerDeps {
   /** Store bundles; default: Firestore (writer = ingest SA, reader = reader SA). */
@@ -144,13 +144,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       const stub = env.ACCOUNT_SYNC.get(env.ACCOUNT_SYNC.idFromName(`${tenantId}:${accountId}`));
       return { fetch: (input: string, init?: RequestInit) => stub.fetch(input, init) };
     };
-    const queue = {
-      send: async (message: WorkMessage) => {
-        if (!env.CM_QUEUE) throw new Error('CM_QUEUE binding is not configured');
-        await env.CM_QUEUE.send(message);
-      },
-    };
-    return { cfg, secrets, stores, oauth, vault, flow, verifier, accountStub, queue };
+    return { cfg, secrets, stores, oauth, vault, flow, verifier, accountStub };
   }
 
   async function fetchHandler(request: Request, env: CollectorEnv): Promise<Response> {
@@ -218,13 +212,12 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           const confirmToken = String(form.get('confirmToken') ?? '');
           const sharedAccount = String(form.get('sharedAccount') ?? 'no') === 'yes';
           const bound = await w.flow.confirm(accountId, w.cfg.tenantId, sharedAccount, confirmToken);
-          // Arm the account: schedule reconciliation and queue the
-          // initial backfill (tier 2 — it never displaces active work).
+          // Arm the account: schedule reconciliation — the
+          // collation timer's first fire runs the reconciliation
+          // legs and the initial backfill pull (a fresh account is
+          // probe-due immediately, §10.5).
           const stub = w.accountStub(w.cfg.tenantId, bound.accountId);
           await stub.fetch('https://do/schedule-reconciliation', { method: 'POST' });
-          await w.queue.send(
-            makeWorkMessage('reconcile', w.cfg.tenantId, bound.accountId, 'mail', `bind:${bound.accountId}`),
-          );
           return htmlPage(
             'Account bound',
             `<p><strong>${esc(bound.email)}</strong> is connected. Mail sync will begin shortly.</p>`,
@@ -236,10 +229,10 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             verifier: w.verifier,
             registry: w.stores.reader.registry,
             tenantId: w.cfg.tenantId,
-            queue: w.queue,
             // Stamp the arrival on the account's Object (§10.5):
-            // pulls are notification-gated, and the stamp must
-            // land even while queue delivery is paused.
+            // pulls are notification-gated, and the stamp is the
+            // gate's only arrival signal — the handler reaches
+            // the Object directly.
             notify: async (tenantId, accountId) => {
               const stub = w.accountStub(tenantId, accountId);
               await stub.fetch('https://do/notify', { method: 'POST' });
@@ -452,7 +445,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
     }
   }
 
-  /** The §9.4 revocation path: freeze at once, purge as tier-3 work. */
+  /** The §9.4 revocation path: freeze at once, then purge directly. */
   async function revokeAccount(
     w: ReturnType<typeof wiring>,
     accountId: AccountId,
@@ -462,8 +455,11 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
     const record = await w.stores.writer.registry.getAccount(tenantId, accountId);
     // Stop the Gmail watch first (best effort — the token may already
     // be dead, which is one of the reasons we are here), then freeze
-    // (DO), mark the registry, destroy the token, audit, and queue
-    // the physical purge at the lowest tier (Compliance C-F4).
+    // (DO), mark the registry, destroy the token, audit, and run
+    // the physical purge by calling the account's Object directly
+    // (Compliance C-F4). The purge used to ride the work queue at
+    // the lowest tier; with the queue removed (Dec 11, 2026) the
+    // direct call is what guarantees it executes at all.
     const stub = w.accountStub(tenantId, accountId);
     try {
       await stub.fetch('https://do/sync', {
@@ -486,80 +482,46 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       at: Date.now(),
       detail: { reason },
     });
-    await w.queue.send(makeWorkMessage('purge', tenantId, accountId, 'mail', `purge:${accountId}:${Date.now()}`));
-  }
-
-  async function queueHandler(batch: MessageBatch<WorkMessage>, env: CollectorEnv): Promise<void> {
-    const w = wiring(env);
-    await drainBatch(batch.messages, {
-      async execute(message) {
-        // Tracing context (§10.6): queue work is the push-derived
-        // trigger path; the account Object adds its own context
-        // when the work reaches it.
-        setSpanAttributes({
-          'tenant.id': message.tenantId,
-          'account.id': message.accountId,
-          'trigger.kind': 'push',
-          'sync.kind': message.kind,
-        });
-        const record = await w.stores.reader.registry.getAccount(message.tenantId, message.accountId);
-        if (message.kind === 'purge') {
-          const stub = w.accountStub(message.tenantId, message.accountId);
-          const res = await stub.fetch('https://do/sync', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ kind: 'purge' }),
-          });
-          if (res.ok) {
-            await w.stores.writer.auditLog.append({
-              type: 'purge-complete',
-              tenantId: message.tenantId,
-              accountId: message.accountId,
-              at: Date.now(),
-            });
-          }
-          return;
-        }
-        // Frozen accounts accept no new work except deletions/purge (§9.4).
-        if (!record || record.status !== 'bound') return;
-        const stub = w.accountStub(message.tenantId, message.accountId);
-        const res = await stub.fetch('https://do/sync', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ kind: message.kind }),
-        });
-        if (res.status === 409) {
-          const payload = (await res.json().catch(() => ({}))) as { code?: string };
-          if (payload.code === 'TOKEN_DEAD') {
-            await revokeAccount(w, message.accountId, 'token-death');
-            return;
-          }
-        }
-        if (!res.ok) throw new Error(`account sync failed (${res.status})`);
-      },
+    const res = await stub.fetch('https://do/sync', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'purge' }),
     });
+    if (res.ok) {
+      await w.stores.writer.auditLog.append({
+        type: 'purge-complete',
+        tenantId,
+        accountId,
+        at: Date.now(),
+      });
+    }
   }
 
   async function scheduledHandler(_event: ScheduledEvent, env: CollectorEnv): Promise<void> {
     // Daily watch renewal sweep (§3.1): watches expire after 7 days;
     // ensureWatch renews any registration inside its renewal margin.
+    // Each bound account's Object is called directly (the Object
+    // also renews inside its hourly reconciliation leg; this sweep
+    // is the daily backstop).
     const w = wiring(env);
     const accounts = await w.stores.reader.registry.listAccounts(w.cfg.tenantId);
     for (const account of accounts) {
       if (account.status !== 'bound') continue;
-      await w.queue.send(
-        makeWorkMessage('renew-watch', w.cfg.tenantId, account.accountId, 'mail', `renew:${account.accountId}:${new Date().toISOString().slice(0, 10)}`),
-      );
+      const stub = w.accountStub(w.cfg.tenantId, account.accountId);
+      await stub.fetch('https://do/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'renew-watch' }),
+      });
     }
   }
 
-  return { fetch: fetchHandler, queue: queueHandler, scheduled: scheduledHandler };
+  return { fetch: fetchHandler, scheduled: scheduledHandler };
 }
 
 const handlers = createCollectorWorker();
 
 export default {
   fetch: (request: Request, env: CollectorEnv) => handlers.fetch(request, env),
-  queue: (batch: MessageBatch<WorkMessage>, env: CollectorEnv) => handlers.queue(batch, env),
   scheduled: (event: ScheduledEvent, env: CollectorEnv) => handlers.scheduled(event, env),
 };

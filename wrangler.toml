@@ -39,16 +39,9 @@ bindings = [{ name = "ACCOUNT_SYNC", class_name = "AccountSyncDO" }]
 tag = "v1"
 new_sqlite_classes = ["AccountSyncDO"]
 
-# Work queue (§12): sync / reconcile / renew-watch / purge, drained in
-# priority order inside the consumer (active > backfill > purge).
-[[queues.producers]]
-binding = "CM_QUEUE"
-queue = "cm-work"
-
-[[queues.consumers]]
-queue = "cm-work"
-max_batch_size = 10
-max_retries = 5
+# No work queue (Dec 11, 2026): handlers reach the per-account
+# Durable Objects directly; the collation alarm inside each Object
+# owns scheduling, backoff, and retries (§10.5, §12).
 
 # Daily watch-renewal sweep (§3.1); hourly reconciliation is armed
 # per-account by Durable Object alarms, not by cron.

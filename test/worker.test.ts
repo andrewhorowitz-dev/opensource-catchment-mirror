@@ -4,7 +4,6 @@ import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.j
 import type { CollectorEnv } from '../src/host/config.js';
 import { issueReaderKey } from '../src/host/reader-keys.js';
 import { createCollectorWorker } from '../src/host/worker.js';
-import type { WorkMessage } from '../src/host/work.js';
 import { createMemoryStores, type MemoryStores } from '../src/store/memory.js';
 
 const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
@@ -92,7 +91,7 @@ class FakeStorage {
 
 function makeNamespace(env: CoordinatorEnv) {
   const instances = new Map<string, AccountSyncDO>();
-  return {
+  const namespace = {
     idFromName(name: string) {
       return { name };
     },
@@ -111,13 +110,19 @@ function makeNamespace(env: CoordinatorEnv) {
       };
     },
   };
+  /** Fire the collation timer of the named account's Object. */
+  const fireAlarm = async (name: string) => {
+    const instance = instances.get(name);
+    if (!instance) throw new Error(`no DO instance for ${name}`);
+    await instance.alarm();
+  };
+  return { namespace, fireAlarm };
 }
 
 const OPERATOR_KEY = 'operator-secret';
 
 async function setup() {
   const stores: MemoryStores = createMemoryStores();
-  const queueMessages: WorkMessage[] = [];
   const gmail = makeGmailFetch();
   const doEnv: CoordinatorEnv = {
     CM_TENANT_ID: TENANT,
@@ -137,14 +142,10 @@ async function setup() {
     CM_COLLATE_FLOOR_SECONDS: '0',
     __test: { stores, oauthHttp, gmailFetch: gmail.fetchFn },
   };
+  const { namespace, fireAlarm } = makeNamespace(doEnv);
   const env: CollectorEnv = {
     ...doEnv,
-    ACCOUNT_SYNC: makeNamespace(doEnv) as never,
-    CM_QUEUE: {
-      async send(message: WorkMessage) {
-        queueMessages.push(message);
-      },
-    } as never,
+    ACCOUNT_SYNC: namespace as never,
   };
   const handlers = createCollectorWorker({
     stores: { writer: stores, reader: stores },
@@ -157,17 +158,10 @@ async function setup() {
       },
     },
   });
-  const drainQueue = async () => {
-    const pending = queueMessages.splice(0, queueMessages.length);
-    await handlers.queue(
-      {
-        messages: pending.map((body) => ({ body, ack() {}, retry() { throw new Error('unexpected retry'); } })),
-      } as never,
-      env,
-    );
-  };
+  /** Fire the account Object's collation timer (the pull trigger). */
+  const runAlarm = () => fireAlarm(`${TENANT}:${SUB}`);
   const { key: readerKey } = await issueReaderKey(stores.readerKeyStore, TENANT, 'test-reader');
-  return { stores, env, handlers, drainQueue, queueMessages, readerKey, gmailCalls: gmail.calls };
+  return { stores, env, handlers, runAlarm, readerKey, gmailCalls: gmail.calls };
 }
 
 async function bindAccount(ctx: Awaited<ReturnType<typeof setup>>) {
@@ -206,8 +200,10 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     const ctx = await setup();
     await bindAccount(ctx);
 
-    // The bind queued a reconcile; draining it runs the DO backfill.
-    await ctx.drainQueue();
+    // The bind armed the collation timer; its first fire runs the
+    // reconciliation legs and the initial backfill pull (a fresh
+    // account is probe-due immediately).
+    await ctx.runAlarm();
     const read = () =>
       ctx.handlers.fetch(
         new Request('https://collector.example.com/read', {
@@ -223,7 +219,8 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     expect(firstBody.kind).toBe('answer');
     expect(firstBody.items.map((i) => i.id)).toEqual(['msg-1']);
 
-    // A verified push enqueues a sync; draining applies the history delta.
+    // A verified push stamps a notification on the Object; the
+    // next timer fire pulls the history delta.
     const data = btoa(JSON.stringify({ emailAddress: EMAIL, historyId: '101' }));
     const push = await ctx.handlers.fetch(
       new Request('https://collector.example.com/pubsub/push', {
@@ -234,7 +231,7 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
       ctx.env,
     );
     expect(push.status).toBe(200);
-    await ctx.drainQueue();
+    await ctx.runAlarm();
     const second = await read();
     const secondBody = (await second.json()) as { items: { id: string }[] };
     expect(secondBody.items.map((i) => i.id).sort()).toEqual(['msg-1', 'msg-2']);
@@ -254,7 +251,8 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     expect(healthBody.unknownIdentities).toEqual([]);
 
     // Revoke (operator key): watch stopped, freeze + token destroyed
-    // + purge drains the cache.
+    // + the purge runs directly inside the revoke — the cache is
+    // already empty when the response returns.
     const revoke = await ctx.handlers.fetch(
       new Request('https://collector.example.com/revoke', {
         method: 'POST',
@@ -267,7 +265,6 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     expect(ctx.gmailCalls.some((u) => u.endsWith('/users/me/stop'))).toBe(true);
     expect((await ctx.stores.registry.getAccount(TENANT, SUB))?.status).toBe('revoked');
     expect(await ctx.stores.tokenStore.getTokenRecord(TENANT, SUB)).toBeUndefined();
-    await ctx.drainQueue();
     expect(await ctx.stores.tenantStore.listByAccount(TENANT, SUB, 'mail')).toEqual([]);
     const auditTypes = (await ctx.stores.auditLog.list(TENANT)).map((e) => e.type);
     expect(auditTypes).toContain('revocation-freeze');

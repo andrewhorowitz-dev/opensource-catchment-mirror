@@ -21,8 +21,8 @@ export interface ReadServiceDeps {
   coordinator: AccountCoordinator;
   /**
    * Trigger a fill (sync) for the account+feed. Injected: production
-   * wiring enqueues sync work; tests inject fakes. Must resolve when
-   * the fill has landed its results in the cache.
+   * wiring runs the sync directly; tests inject fakes. Must resolve
+   * when the fill has landed its results in the cache.
    */
   fill: (feed: FeedId) => Promise<void>;
   /** How long a read waits for an in-flight fill before timing out. */
