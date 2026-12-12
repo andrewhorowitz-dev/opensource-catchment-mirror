@@ -16,6 +16,7 @@
  *   POST /collation/hold    set an account's manual pull hold (operator-key auth)
  *   POST /collation/release release an account's manual pull hold (operator-key auth)
  *   POST /collation/reset   reset an account's collation state to fresh (operator-key auth)
+ *   POST /feeds/enable      enable a feed on a bound account (operator-key auth)
  *
  * Plus the daily scheduled watch-renewal sweep (§3.1, extended to
  * calendar channels in Phase 2), which reaches each account's
@@ -29,7 +30,9 @@
  */
 
 import { sha256Hex, timingSafeEqual } from '../auth/crypto.js';
-import type { AccountId, TenantId } from '../core/types.js';
+import type { AccountId, FeedId, TenantId } from '../core/types.js';
+import { MAIL_SCOPES } from '../feeds/mail/mail.js';
+import { CALENDAR_SCOPES } from '../feeds/calendar/calendar.js';
 import type { RetentionPolicy } from '../core/retention.js';
 import {
   ConnectFlow,
@@ -59,6 +62,17 @@ import { handlePubSubPush } from './push.js';
 import { handleCalendarWebhook } from './calendar-webhook.js';
 import { handleRead } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
+
+/**
+ * The scopes a feed's module requires, by feed — the /feeds/enable
+ * route's fail-closed grant check (§14.4). Only feeds with a built
+ * module appear here; tasks/notes have no module (and no scope set)
+ * yet, so there is nothing to enable for them.
+ */
+const FEED_REQUIRED_SCOPES: Partial<Record<FeedId, readonly string[]>> = {
+  mail: MAIL_SCOPES,
+  calendar: CALENDAR_SCOPES,
+};
 
 export interface CollectorWorkerDeps {
   /** Store bundles; default: Firestore (writer = ingest SA, reader = reader SA). */
@@ -466,6 +480,67 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             detail: { via: 'operator' },
           });
           return Response.json({ kind: 'collation-reset', accountId: body.accountId, collation: payload.collation });
+        }
+        case '/feeds/enable': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action: the OPERATOR key only, under exactly
+          // the /collation/hold discipline (Security S2) — enabling
+          // a feed starts collection of a new data class for the
+          // account, so a read-only reader key must never authorize
+          // it. Fail closed when the operator slot is not deposited.
+          if (!w.secrets.operatorKey) {
+            return Response.json({ kind: 'error', code: 'OPERATOR_KEY_NOT_SET' }, { status: 503 });
+          }
+          const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer /, '');
+          const presentedHash = await sha256Hex(presented);
+          const expectedHash = await sha256Hex(w.secrets.operatorKey);
+          if (
+            !presented ||
+            !timingSafeEqual(new TextEncoder().encode(presentedHash), new TextEncoder().encode(expectedHash))
+          ) {
+            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          }
+          const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId; feed?: string };
+          if (!body.accountId || !body.feed) {
+            return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+          }
+          // Enable-only, and only for feeds with a built module:
+          // tasks/notes have no module (and no scope set) yet, so
+          // there is nothing to enable. There is deliberately no
+          // disable path on this route.
+          const requiredScopes = FEED_REQUIRED_SCOPES[body.feed as FeedId];
+          if (!requiredScopes) {
+            return Response.json({ kind: 'error', code: 'UNSUPPORTED_FEED' }, { status: 400 });
+          }
+          const feed = body.feed as FeedId;
+          const record = await w.stores.writer.registry.getAccount(w.cfg.tenantId, body.accountId);
+          if (!record) return Response.json({ kind: 'error', code: 'ACCOUNT_NOT_FOUND' }, { status: 404 });
+          if (record.status !== 'bound') {
+            return Response.json({ kind: 'error', code: 'ACCOUNT_NOT_BOUND' }, { status: 409 });
+          }
+          if (record.feeds.includes(feed)) {
+            // Idempotent: the feed is already on — nothing changes
+            // and no audit event is written.
+            return Response.json({ kind: 'feed-enabled', accountId: body.accountId, feed, feeds: record.feeds });
+          }
+          // Fail closed on the grant (§14.4): enablement must never
+          // outrun the consent the account actually granted — the
+          // bind's recorded scope set is the proof. Without the
+          // scope, every sync of the new feed would fail.
+          const granted = record.grantedScopes ?? [];
+          if (!requiredScopes.every((scope) => granted.includes(scope))) {
+            return Response.json({ kind: 'error', code: 'SCOPE_NOT_GRANTED' }, { status: 403 });
+          }
+          const feeds = [...record.feeds, feed];
+          await w.stores.writer.registry.putAccount({ ...record, feeds });
+          await w.stores.writer.auditLog.append({
+            type: 'feed-enable',
+            tenantId: w.cfg.tenantId,
+            accountId: body.accountId,
+            at: Date.now(),
+            detail: { feed, via: 'operator' },
+          });
+          return Response.json({ kind: 'feed-enabled', accountId: body.accountId, feed, feeds });
         }
         default:
           return new Response('not found', { status: 404 });

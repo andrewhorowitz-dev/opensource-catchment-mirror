@@ -144,7 +144,8 @@ export function buildAccountEngine(deps: {
    * Whether the calendar feed is enabled for this account. The
    * bind's feed list governs (§4): a bind enables mail only, a
    * re-consent enables nothing new, and the calendar feed is
-   * switched on per account as a deployment step (§14.4, §19) —
+   * switched on per account by the /feeds/enable operator route
+   * (§14.4, §19) —
    * until then every calendar entry point below is a no-op, so a
    * deployment carrying this code changes nothing for accounts
    * that have not been enabled.

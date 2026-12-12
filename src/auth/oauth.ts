@@ -536,8 +536,9 @@ export class ConnectFlow {
       // re-consent time are recorded on the bind so the grant (e.g.
       // calendar.readonly) is provable later. Everything else is
       // preserved by the spread: identity (accountId, email), feeds
-      // (a re-consent enables NO feed — calendar enablement stays
-      // with the Phase 2 build), sharedAccount, and the original
+      // (a re-consent enables NO feed — calendar enablement is the
+      // operator's /feeds/enable step, §19), sharedAccount, and the
+      // original
       // boundAt. Sync state (history cursor, account DO state) lives
       // outside the registry record and is untouched.
       const refreshTokenReplaced = tokens.refreshToken !== undefined;
