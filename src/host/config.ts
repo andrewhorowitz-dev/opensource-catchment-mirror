@@ -19,7 +19,9 @@
  * placeholder as a real address.
  */
 
-import type { TenantId } from '../core/types.js';
+import type { FeedState, TenantId } from '../core/types.js';
+
+export type { FeedState } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
 import { DAY_MS, MAIL_RETENTION_DEFAULT_MS, RETENTION_DEFAULTS_MS } from '../core/retention.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
@@ -72,6 +74,30 @@ export interface CollectorConfig {
    * data as live. Decommission flips this off before teardown.
    */
   ingestionEnabled: boolean;
+  /**
+   * The per-feed run states (Dec 12, 2026, §19): the operative
+   * switch for each feed's sync, pull, and renewal legs, set by
+   * the operator through the CM_MAIL_STATE / CM_CALENDAR_STATE
+   * Worker vars — the operator's own surface, no operator-key
+   * call involved. 'on' runs the feed normally; 'hold' stops new
+   * pulls but keeps the feed's state warm (mail keeps collating
+   * change notifications and its watch stays renewed; calendar
+   * push channels stay renewed), so returning to 'on' resumes
+   * with no re-sync; 'off' stops the feed fully — no pulls, no
+   * renewals — and reads serve whatever the cache already holds.
+   * The ingestion switch above stays the master over both. The
+   * registry record's feeds list is informational only: it no
+   * longer gates anything. Defaults preserve the behavior that
+   * predates the vars: mail 'on', calendar 'off'. The engine
+   * persists the last-applied state per account (mail: the
+   * account Object's state; calendar: the calendar-state store)
+   * and, on any cycle where the two differ, runs the
+   * difference's transition actions once before updating the
+   * record — a dashboard var flip is seen on the next cycle,
+   * exactly like a deploy-carried one.
+   */
+  mailState: FeedState;
+  calendarState: FeedState;
   /**
    * The collation scheduler policy (spec §10.5): how long change
    * notifications collect before a pull, how the window adapts to
@@ -169,6 +195,14 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_READER_SA?: string;
   CM_PUBSUB_PUSH_SA?: string;
   CM_INGESTION_ENABLED?: string;
+  /**
+   * Per-feed run states (Dec 12, 2026, §19) — plain vars, never
+   * secrets: 'on' | 'hold' | 'off' (case-insensitive). Absent or
+   * unrecognized falls back to the pre-var behavior — mail 'on',
+   * calendar 'off' — and parsing never throws.
+   */
+  CM_MAIL_STATE?: string;
+  CM_CALENDAR_STATE?: string;
   /**
    * Collation scheduler knobs (spec §10.5) — plain vars, never
    * secrets. Each knob's unit follows its scale: seconds for the
@@ -299,6 +333,19 @@ function ratioVar(raw: string | undefined, fallback: number): number {
   return value;
 }
 
+/**
+ * Parse a feed-state var (CM_MAIL_STATE / CM_CALENDAR_STATE).
+ * Same never-throws rule as every knob in this file: absent or
+ * unrecognized yields the designed default for that feed, so a
+ * typo'd var degrades to the designed behavior instead of
+ * stopping — or starting — a feed by accident.
+ */
+function feedStateVar(raw: string | undefined, fallback: FeedState): FeedState {
+  if (raw === undefined) return fallback;
+  const value = raw.trim().toLowerCase();
+  return value === 'on' || value === 'hold' || value === 'off' ? value : fallback;
+}
+
 /** The collation policy from the CM_COLLATE_* vars (§10.5). */
 function collationFromEnv(env: CollectorEnv): CollationPolicy {
   const d = DEFAULT_COLLATION_POLICY;
@@ -333,6 +380,8 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
       pubsubPush: env.CM_PUBSUB_PUSH_SA ?? sa('cm-pubsub-push'),
     },
     ingestionEnabled: env.CM_INGESTION_ENABLED !== 'false',
+    mailState: feedStateVar(env.CM_MAIL_STATE, 'on'),
+    calendarState: feedStateVar(env.CM_CALENDAR_STATE, 'off'),
     collation: collationFromEnv(env),
     cursorMaxAgeMs: fractionalHoursVar(env.CM_CURSOR_MAX_AGE_HOURS, MAX_PULL_WINDOW_MS),
     pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),

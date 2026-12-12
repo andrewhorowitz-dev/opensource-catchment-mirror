@@ -26,6 +26,7 @@ import type {
   CachedItem,
   Change,
   FeedId,
+  FeedState,
   HealthSignals,
   SyncCursors,
   TenantId,
@@ -97,6 +98,7 @@ const TOMBSTONES_KEY = 'tombstones';
 const LAST_SYNC_ERROR_KEY = 'last-sync-error';
 const COLLATION_KEY = 'collation';
 const COLLATION_LOG_KEY = 'collation-log';
+const APPLIED_FEED_STATES_KEY = 'applied-feed-states';
 
 /**
  * The interval at which the full reconciliation (watch renewal +
@@ -262,6 +264,29 @@ export class AccountCoordinator {
    */
   async getCollationState(): Promise<CollationState> {
     return (await this.storage.get<CollationState>(COLLATION_KEY)) ?? initialCollationState(this.collationPolicy);
+  }
+
+  /**
+   * The last-applied feed state for one feed (Dec 12, 2026,
+   * §19): the engine compares it against the configured
+   * CM_*_STATE var on every cycle and runs the difference's
+   * transition actions once, then updates the record through
+   * setAppliedFeedState. Absent means the feed has run under
+   * its default state since before the record existed — the
+   * caller treats absence as that default. The mail record
+   * lives here, in the account Object's state, alongside the
+   * mail sync state; the calendar record lives in the
+   * calendar-state store.
+   */
+  async getAppliedFeedState(feed: FeedId): Promise<FeedState | undefined> {
+    const states = await this.storage.get<Partial<Record<FeedId, FeedState>>>(APPLIED_FEED_STATES_KEY);
+    return states?.[feed];
+  }
+
+  /** Persist the last-applied feed state (see getAppliedFeedState). */
+  async setAppliedFeedState(feed: FeedId, state: FeedState): Promise<void> {
+    const states = (await this.storage.get<Partial<Record<FeedId, FeedState>>>(APPLIED_FEED_STATES_KEY)) ?? {};
+    await this.storage.put(APPLIED_FEED_STATES_KEY, { ...states, [feed]: state });
   }
 
   /** The retained collation transition log, oldest first. */
@@ -530,6 +555,7 @@ export class AccountCoordinator {
       await this.storage.delete(LAST_SYNC_ERROR_KEY);
       await this.storage.delete(COLLATION_KEY);
       await this.storage.delete(COLLATION_LOG_KEY);
+      await this.storage.delete(APPLIED_FEED_STATES_KEY);
     });
   }
 }

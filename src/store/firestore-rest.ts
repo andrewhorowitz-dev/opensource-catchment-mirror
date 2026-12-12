@@ -16,10 +16,11 @@ import { MissingSecretError, type TokenRecord, type TokenRecordStore } from '../
 import { stateTenantId, type AccountRegistry, type AccountRecord, type StateRecord, type StateStore } from '../auth/oauth.js';
 import type { AuditEvent, AuditLog } from '../auth/audit.js';
 import type { ReaderKeyRecord, ReaderKeyStore } from '../host/reader-keys.js';
-import { FEED_IDS, type CachedItem, type FeedId, type TenantId, type AccountId } from '../core/types.js';
+import { FEED_IDS, type CachedItem, type FeedId, type FeedState, type TenantId, type AccountId } from '../core/types.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { itemPath, type TenantStore } from './firestore.js';
 import {
+  calendarFeedStatePath,
   calendarStatePath,
   type CalendarStateStore,
   type CalendarSyncState,
@@ -686,8 +687,28 @@ export class FirestoreCalendarStateStore implements CalendarStateStore {
     const names = states.map((s) =>
       this.client.docName(calendarStatePath(tenantId, accountId, s.calendarId)),
     );
+    // The applied feed-state record (§19) purges with the rest
+    // of the account's calendar state: a rebind starts from the
+    // default, exactly as an account that never had one.
+    if ((await this.getAppliedFeedState(tenantId, accountId)) !== undefined) {
+      names.push(this.client.docName(calendarFeedStatePath(tenantId, accountId)));
+    }
     await this.client.commitDeletes(names);
     return states.length;
+  }
+
+  async getAppliedFeedState(tenantId: TenantId, accountId: AccountId): Promise<FeedState | undefined> {
+    const f = await this.client.getDoc(calendarFeedStatePath(tenantId, accountId));
+    if (!f) return undefined;
+    // Same defense-in-depth as the sibling stores: a doc whose
+    // fields disagree with its path is not this scope's record,
+    // and a state outside the three known values is no state.
+    if (f.tenantId !== tenantId || f.accountId !== accountId) return undefined;
+    return f.state === 'on' || f.state === 'hold' || f.state === 'off' ? f.state : undefined;
+  }
+
+  async putAppliedFeedState(tenantId: TenantId, accountId: AccountId, state: FeedState): Promise<void> {
+    await this.client.patchDoc(calendarFeedStatePath(tenantId, accountId), { tenantId, accountId, state });
   }
 }
 

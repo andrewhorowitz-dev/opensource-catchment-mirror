@@ -21,6 +21,8 @@ function cfg(ingestionEnabled = true): CollectorConfig {
       pubsubPush: 'cm-pubsub-push@x.iam.gserviceaccount.com',
     },
     ingestionEnabled,
+    mailState: 'on',
+    calendarState: 'off',
     collation: DEFAULT_COLLATION_POLICY,
     cursorMaxAgeMs: 60 * 60 * 1000,
     pullBatchSize: 50,

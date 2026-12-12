@@ -30,7 +30,7 @@
  * grants an added scope only on a fresh consent through the invite
  * flow, existing tokens and mail behavior are untouched, and the
  * grant alone enables no feed — the calendar feed is switched on
- * per account by the Phase 2 build, not here.
+ * by the operator's CM_CALENDAR_STATE var (§19), not here.
  *
  * A fresh consent for an already-bound account is a RE-CONSENT
  * (Dec 1, 2026, spec §4): the callback refreshes the existing bind
@@ -536,11 +536,12 @@ export class ConnectFlow {
       // re-consent time are recorded on the bind so the grant (e.g.
       // calendar.readonly) is provable later. Everything else is
       // preserved by the spread: identity (accountId, email), feeds
-      // (a re-consent enables NO feed — calendar enablement is the
-      // operator's /feeds/enable step, §19), sharedAccount, and the
-      // original
-      // boundAt. Sync state (history cursor, account DO state) lives
-      // outside the registry record and is untouched.
+      // (a re-consent enables NO feed — the calendar feed's switch
+      // is the operator's CM_CALENDAR_STATE var, §19, and the
+      // record's feeds list is informational only), sharedAccount,
+      // and the original boundAt. Sync state (history cursor,
+      // account DO state) lives outside the registry record and
+      // is untouched.
       const refreshTokenReplaced = tokens.refreshToken !== undefined;
       if (tokens.refreshToken) {
         await this.deps.vault.putRefreshToken(record.tenantId, identity.sub, tokens.refreshToken);

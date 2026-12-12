@@ -484,7 +484,15 @@ export class AccountSyncDO implements DurableObject {
           // same gate as every other path. The arm is re-checked
           // by the fetch-level heal, so a pending notification is
           // picked up at the window's end.
-          await this.coordinator.noteNotification();
+          // While the mail feed state is 'off' (§19), a delivery
+          // is acked and ignored — NOT stamped: nothing collates
+          // against a stopped feed, so a later return to 'on'
+          // starts from the cursor and the cap precondition, not
+          // from a backlog of stamps. In 'hold' the stamp still
+          // lands: collating without pulling is hold's definition.
+          if (configFromEnv(this.env).mailState !== 'off') {
+            await this.coordinator.noteNotification();
+          }
           return Response.json({ kind: 'notification' });
         }
         case '/sync': {
