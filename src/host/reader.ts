@@ -1,11 +1,26 @@
 /**
- * The reader API surface (spec §11, §14.5).
+ * The reader API surface (spec §11, §11.2, §14.5).
  *
- * Callers see one interface and no layers. A read is authenticated by
- * a per-tenant reader key; the tenant comes from the key record,
- * never from the request. The read itself is served by the account's
- * Durable Object under the §11 contract, and the two contract errors
- * stay distinguishable end-to-end:
+ * Callers see one interface and no layers. Since the token-first
+ * rework (Dec 12, 2026, §11.2), authentication is two steps:
+ *
+ *   1. POST /authenticate — the caller presents its established
+ *      reader credential (§14.5), the reader key's ONLY remaining
+ *      use, and receives a clientId, a short-lived client token,
+ *      its expiry, a sessionId (tokens rotate, the session
+ *      endures: a resubscribe presents its previousClientId to
+ *      continue the chain), and the service public key (the read
+ *      encryption pair's public half, or null when no pair is
+ *      deposited). The authenticate response is what vouches for
+ *      the public key.
+ *   2. The data routes — POST /read and POST /read/stream — take
+ *      the clientId + client token (Bearer) and nothing else. A
+ *      bare reader credential on a data route is refused like any
+ *      other bad credential.
+ *
+ * The reads themselves are served by the account's Durable Object
+ * under the §11 contract, and the two contract errors stay
+ * distinguishable end-to-end:
  *
  *   answer            → 200 { kind: 'answer', items }
  *   WORK_IN_PROGRESS  → 503 { kind: 'error', code: 'WORK_IN_PROGRESS' } + Retry-After
@@ -13,24 +28,59 @@
  *
  * A closed cache (ingestion off, §13.4) refuses reads as
  * SOMETHING_WORSE rather than serving frozen data as live.
- * Authentication failures are one identical 401 — no tenant or key
- * existence oracle.
+ * Authentication failures are one identical 401 — no tenant, key,
+ * clientId, or token existence oracle, and no distinction between
+ * an unknown, expired, or revoked-reader token.
+ *
+ * Encryption is a property of the request on both routes
+ * (§11.2): `encrypt: true` plus the consumer's ephemeral public
+ * key seals the response's item bodies (envelope clear) under a
+ * key agreed with the service's STORED pair. A missing or
+ * malformed client key is a plain 400; an encrypted request when
+ * no pair is deposited is refused as SOMETHING_WORSE — the option
+ * never degrades silently to cleartext.
  */
 
-import { validateClientPublicKey } from '../core/stream-encrypt.js';
+import { sha256Hex } from '../auth/crypto.js';
+import type { AuditLog } from '../auth/audit.js';
+import {
+  validateClientPublicKey,
+  type ReadKeyPair,
+} from '../core/read-encrypt.js';
 import type { AccountId, FeedId, TenantId } from '../core/types.js';
 import type { CollectorConfig } from './config.js';
+import {
+  issueClientToken,
+  resolveClientToken,
+  resolveSessionLink,
+  startClientSession,
+  type ClientTokenStore,
+} from './client-tokens.js';
 import { resolveReaderKey, type ReaderKeyStore } from './reader-keys.js';
 
 export interface ReaderDeps {
   cfg: CollectorConfig;
   readerKeyStore: ReaderKeyStore;
+  clientTokenStore: ClientTokenStore;
+  /**
+   * Audit sink for continuity-claim rejections at authenticate
+   * time (§11.2). Optional so read-only test fixtures can omit it;
+   * the production Worker always wires the writer bundle's log.
+   */
+  auditLog?: AuditLog;
   /** All tenants this deployment may serve (Andrew only, today). */
   tenantIds: readonly TenantId[];
   /** Resolve the account's Durable Object stub. */
   accountStub: (tenantId: TenantId, accountId: AccountId) => {
     fetch(input: string, init?: RequestInit): Promise<Response>;
   };
+  /**
+   * The stored read-encryption pair (§11.2), loaded lazily from
+   * the secret slots; undefined when no pair is deposited (or the
+   * deposit is malformed) — encrypted requests then fail closed
+   * while plain requests are unaffected.
+   */
+  readKeyPair: () => Promise<ReadKeyPair | undefined>;
   /**
    * TEMPORARY diagnostic gate (Nov 30, 2026): when true, a sanitized
    * `debug` field from the DO's error payload is passed through on
@@ -41,30 +91,159 @@ export interface ReaderDeps {
 }
 
 const UNAUTHORIZED = () => Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+const SOMETHING_WORSE = () =>
+  Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
+const BAD_REQUEST = () => Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
 
-export async function handleRead(request: Request, deps: ReaderDeps): Promise<Response> {
+/**
+ * POST /authenticate (§11.2): exchange the established reader
+ * credential for a short-lived client token. The credential is
+ * verified exactly as the data routes verified it before the
+ * token-first rework — same resolution, same single 401. The
+ * response carries the clientId, the token (shown once; only its
+ * hash is stored), the expiry, the sessionId, and the service
+ * public key — null when no encryption pair is deposited, in
+ * which case issuance still succeeds for plain reads.
+ *
+ * Session continuity: the request body may carry the caller's
+ * previousClientId — the clientId of the token it is rotating
+ * away from. When that client was issued to THIS reader and its
+ * session is live, the new token joins the same session (same
+ * sessionId). The claim is never a credential: authentication
+ * rests entirely on the reader credential above, and an
+ * unhonored claim (unknown, another reader's, or a revoked
+ * session's) simply starts a fresh session — with the claim
+ * audit-logged (a hash of the claimed id only, §14.5).
+ */
+export async function handleAuthenticate(request: Request, deps: ReaderDeps): Promise<Response> {
   const resolved = await resolveReaderKey(
     deps.readerKeyStore,
     deps.tenantIds,
     request.headers.get('authorization'),
   );
   if (!resolved) return UNAUTHORIZED();
-  const { tenantId } = resolved;
+  const { tenantId, record } = resolved;
 
-  if (!deps.cfg.ingestionEnabled) {
-    return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
+  const body = (await request.json().catch(() => ({}))) as { previousClientId?: unknown };
+  let sessionId: string | undefined;
+  if (typeof body.previousClientId === 'string' && body.previousClientId.length > 0) {
+    const link = await resolveSessionLink(
+      deps.clientTokenStore,
+      tenantId,
+      record,
+      body.previousClientId,
+    );
+    if ('sessionId' in link) {
+      sessionId = link.sessionId;
+    } else if (deps.auditLog) {
+      await deps.auditLog.append({
+        type: 'client-session-claim',
+        tenantId,
+        at: Date.now(),
+        detail: {
+          reason: link.rejection,
+          readerKeyId: record.keyId,
+          claimedClientIdHash: (await sha256Hex(body.previousClientId)).slice(0, 16),
+        },
+      });
+    }
+  }
+  if (!sessionId) {
+    sessionId = await startClientSession(deps.clientTokenStore, tenantId, record);
   }
 
-  const body = (await request.json().catch(() => ({}))) as { feed?: FeedId; accountId?: AccountId };
-  if (!body.feed || !body.accountId) {
-    return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-  }
+  const { clientToken, record: tokenRecord } = await issueClientToken(
+    deps.clientTokenStore,
+    tenantId,
+    record,
+    deps.cfg.clientTokenTtlMs,
+    sessionId,
+  );
+  const pair = await deps.readKeyPair();
+  return Response.json({
+    kind: 'authenticated',
+    clientId: tokenRecord.clientId,
+    clientToken,
+    expiresAt: tokenRecord.expiresAt,
+    sessionId,
+    serverPublicKey: pair ? pair.publicKeyB64 : null,
+  });
+}
+
+interface DataRequestBody {
+  feed?: FeedId;
+  accountId?: AccountId;
+  clientId?: string;
+  since?: number;
+  follow?: boolean;
+  thin?: boolean;
+  encrypt?: boolean;
+  clientPublicKey?: string;
+}
+
+/**
+ * Authenticate a data-route request: the clientId rides the JSON
+ * body, the client token the Bearer header. Returns the resolved
+ * tenant + token record, or undefined for the one identical 401.
+ */
+async function authenticateDataRequest(
+  request: Request,
+  deps: ReaderDeps,
+  body: DataRequestBody,
+) {
+  return resolveClientToken(
+    deps.clientTokenStore,
+    deps.readerKeyStore,
+    deps.tenantIds,
+    request.headers.get('authorization'),
+    body.clientId,
+  );
+}
+
+/**
+ * The encrypt opt-in, validated at this layer for both data
+ * routes: a missing or malformed client key is a plain 400, and
+ * no deposited pair is a plain SOMETHING_WORSE refusal — both
+ * before anything is served, never a silent cleartext fallback.
+ * Returns the fields to forward to the account Object, an error
+ * Response, or null when encryption was not asked for.
+ */
+async function encryptForwardFields(
+  deps: ReaderDeps,
+  body: DataRequestBody,
+  clientId: string,
+): Promise<Record<string, unknown> | Response | null> {
+  if (body.encrypt !== true) return null;
+  const clientPublicKey = await validateClientPublicKey(body.clientPublicKey);
+  if (!clientPublicKey) return BAD_REQUEST();
+  const pair = await deps.readKeyPair();
+  if (!pair) return SOMETHING_WORSE();
+  return { encrypt: true, clientPublicKey: body.clientPublicKey, clientId };
+}
+
+export async function handleRead(request: Request, deps: ReaderDeps): Promise<Response> {
+  const body = (await request.json().catch(() => ({}))) as DataRequestBody;
+  const resolved = await authenticateDataRequest(request, deps, body);
+  if (!resolved) return UNAUTHORIZED();
+  const { tenantId, record: tokenRecord } = resolved;
+
+  if (!deps.cfg.ingestionEnabled) return SOMETHING_WORSE();
+
+  if (!body.feed || !body.accountId) return BAD_REQUEST();
+
+  const encryptFields = await encryptForwardFields(deps, body, tokenRecord.clientId);
+  if (encryptFields instanceof Response) return encryptFields;
 
   const stub = deps.accountStub(tenantId, body.accountId);
   const res = await stub.fetch('https://do/read', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ feed: body.feed }),
+    body: JSON.stringify({
+      feed: body.feed,
+      // Encryption fields cross only when the caller opted in and
+      // its key validated; the Object seals the answer's items.
+      ...(encryptFields ?? {}),
+    }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
     kind?: string;
@@ -86,72 +265,41 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
   if (deps.debugSyncErrors && typeof payload.debug === 'string') {
     return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', debug: payload.debug }, { status: 503 });
   }
-  return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
+  return SOMETHING_WORSE();
 }
 
 /**
- * The streaming read (spec §11, Dec 12, 2026 addition): POST
- * /read/stream {accountId, feed, since} → text/event-stream.
+ * The streaming read (spec §11.1, §11.2): POST /read/stream
+ * {accountId, feed, since} → text/event-stream.
  *
  * Auth and the closed-cache refusal are IDENTICAL to handleRead —
- * same key resolution, same single 401, same SOMETHING_WORSE refusal
- * before anything opens. The account Object then either refuses
- * pre-stream with the plain error JSON (mapped below exactly as
- * handleRead maps it) or answers with the event stream, which this
- * handler passes through untouched: the stream is the wait, so
- * WORK_IN_PROGRESS never appears as a response here — a fill that
- * outlives its timeout arrives as the stream's terminal error event.
+ * same client-token resolution, same single 401, same
+ * SOMETHING_WORSE refusal before anything opens. The account
+ * Object then either refuses pre-stream with the plain error JSON
+ * (mapped below exactly as handleRead maps it) or answers with the
+ * event stream, which this handler passes through untouched: the
+ * stream is the wait, so WORK_IN_PROGRESS never appears as a
+ * response here — a fill that outlives its timeout arrives as the
+ * stream's terminal error event.
  *
- * The encrypt opt-in rides the same path: the consumer's ephemeral
- * public key is validated here (a bad one is a plain 400) and the
- * handshake itself runs inside the Object's stream — no separate
- * endpoint (§11.1, stream-encrypt.ts).
+ * The token's expiry crosses to the Object as sessionExpiresAt: a
+ * follow stream ends at the earlier of its own lifetime bound and
+ * the token's expiry, with the terminal reconnect event — every
+ * read happens inside a live token's lifetime (§11.2).
  */
 export async function handleReadStream(request: Request, deps: ReaderDeps): Promise<Response> {
-  const resolved = await resolveReaderKey(
-    deps.readerKeyStore,
-    deps.tenantIds,
-    request.headers.get('authorization'),
-  );
+  const body = (await request.json().catch(() => ({}))) as DataRequestBody;
+  const resolved = await authenticateDataRequest(request, deps, body);
   if (!resolved) return UNAUTHORIZED();
-  const { tenantId, record } = resolved;
+  const { tenantId, record: tokenRecord } = resolved;
 
-  if (!deps.cfg.ingestionEnabled) {
-    return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
-  }
+  if (!deps.cfg.ingestionEnabled) return SOMETHING_WORSE();
 
-  const body = (await request.json().catch(() => ({}))) as {
-    feed?: FeedId;
-    accountId?: AccountId;
-    since?: number;
-    follow?: boolean;
-    thin?: boolean;
-    encrypt?: boolean;
-    clientPublicKey?: string;
-  };
-  if (!body.feed || !body.accountId) {
-    return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-  }
+  if (!body.feed || !body.accountId) return BAD_REQUEST();
 
-  // Encryption is opt-in (§11.1): encrypt: true demands the
-  // consumer's ephemeral ECDH public key, validated here so a
-  // missing or malformed key is a plain 400 before any stream
-  // opens — never a silent fall back to cleartext. The Object
-  // receives the key plus the resolved key record's stored hash
-  // (the handshake's authentication-tag key, stream-encrypt.ts);
-  // the raw token never leaves this layer, as everywhere else.
-  let encryptFields: Record<string, unknown> = {};
-  if (body.encrypt === true) {
-    const clientPublicKey = await validateClientPublicKey(body.clientPublicKey);
-    if (!clientPublicKey) {
-      return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-    }
-    encryptFields = {
-      encrypt: true,
-      clientPublicKey: body.clientPublicKey,
-      readerKeyHash: record.keyHash,
-    };
-  }
+  const encryptFields = await encryptForwardFields(deps, body, tokenRecord.clientId);
+  if (encryptFields instanceof Response) return encryptFields;
+
   // The watermark is epoch ms; anything unusable means "from the
   // beginning" (0), never a hard failure — a consumer re-asking from
   // 0 with dedupe by item id is always safe.
@@ -172,9 +320,16 @@ export async function handleReadStream(request: Request, deps: ReaderDeps): Prom
       // follow: true, and projects items only on thin: true.
       ...(body.follow === true ? { follow: true } : {}),
       ...(body.thin === true ? { thin: true } : {}),
-      // Encryption likewise: the handshake fields cross only when
-      // the caller opted in and its key validated.
-      ...encryptFields,
+      // Encryption likewise: the validated key and the clientId it
+      // binds into the key agreement cross only on opt-in.
+      ...(encryptFields ?? {}),
+      // The clientId always crosses: the Object validates the
+      // client record as it pushes, so a mid-stream revocation
+      // cuts the stream promptly (§11.2).
+      clientId: tokenRecord.clientId,
+      // The session bound: a follow ends at the token's expiry
+      // when that comes first (see header).
+      sessionExpiresAt: tokenRecord.expiresAt,
     }),
   });
 
@@ -205,5 +360,5 @@ export async function handleReadStream(request: Request, deps: ReaderDeps): Prom
   if (deps.debugSyncErrors && typeof payload.debug === 'string') {
     return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', debug: payload.debug }, { status: 503 });
   }
-  return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
+  return SOMETHING_WORSE();
 }

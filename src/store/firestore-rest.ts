@@ -16,6 +16,11 @@ import { MissingSecretError, type TokenRecord, type TokenRecordStore } from '../
 import { stateTenantId, type AccountRegistry, type AccountRecord, type StateRecord, type StateStore } from '../auth/oauth.js';
 import type { AuditEvent, AuditLog } from '../auth/audit.js';
 import type { ReaderKeyRecord, ReaderKeyStore } from '../host/reader-keys.js';
+import type {
+  ClientSessionRecord,
+  ClientTokenRecord,
+  ClientTokenStore,
+} from '../host/client-tokens.js';
 import { FEED_IDS, type CachedItem, type FeedId, type FeedState, type TenantId, type AccountId } from '../core/types.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { itemPath, type TenantStore } from './firestore.js';
@@ -593,9 +598,74 @@ export class FirestoreReaderKeyStore implements ReaderKeyStore {
     return first.fields as unknown as ReaderKeyRecord;
   }
 
+  async findReaderKeyById(tenantId: TenantId, keyId: string): Promise<ReaderKeyRecord | undefined> {
+    const f = await this.client.getDoc(`tenants/${tenantId}/readerKeys/${keyId}`);
+    if (!f) return undefined;
+    // Defense in depth, as in the sibling stores: a doc whose own
+    // keyId field disagrees with its path is not this key's record.
+    if (f.keyId !== keyId) return undefined;
+    return f as unknown as ReaderKeyRecord;
+  }
+
   async listReaderKeys(tenantId: TenantId): Promise<ReaderKeyRecord[]> {
     const docs = await this.client.listCollection(`tenants/${tenantId}/readerKeys`);
     return docs.map((d) => d.fields as unknown as ReaderKeyRecord);
+  }
+}
+
+// --- Client token store ------------------------------------------------------------
+
+export class FirestoreClientTokenStore implements ClientTokenStore {
+  constructor(private readonly client: FirestoreClient) {}
+
+  async putClientToken(tenantId: TenantId, record: ClientTokenRecord): Promise<void> {
+    await this.client.patchDoc(`tenants/${tenantId}/clientTokens/${record.clientId}`, {
+      ...(record as unknown as Record<string, unknown>),
+    });
+  }
+
+  async findClientToken(
+    tenantId: TenantId,
+    clientId: string,
+  ): Promise<ClientTokenRecord | undefined> {
+    const f = await this.client.getDoc(`tenants/${tenantId}/clientTokens/${clientId}`);
+    if (!f) return undefined;
+    // Defense in depth, as in the sibling stores: a doc whose own
+    // clientId field disagrees with its path is not this token's
+    // record.
+    if (f.clientId !== clientId) return undefined;
+    return f as unknown as ClientTokenRecord;
+  }
+
+  async putClientSession(tenantId: TenantId, record: ClientSessionRecord): Promise<void> {
+    await this.client.patchDoc(`tenants/${tenantId}/clientSessions/${record.sessionId}`, {
+      ...(record as unknown as Record<string, unknown>),
+    });
+  }
+
+  async findClientSession(
+    tenantId: TenantId,
+    sessionId: string,
+  ): Promise<ClientSessionRecord | undefined> {
+    const f = await this.client.getDoc(`tenants/${tenantId}/clientSessions/${sessionId}`);
+    if (!f) return undefined;
+    // Defense in depth, as in the sibling stores: a doc whose own
+    // sessionId field disagrees with its path is not this session's
+    // record.
+    if (f.sessionId !== sessionId) return undefined;
+    return f as unknown as ClientSessionRecord;
+  }
+
+  async revokeClientToken(tenantId: TenantId, clientId: string): Promise<void> {
+    const record = await this.findClientToken(tenantId, clientId);
+    if (!record) return;
+    await this.putClientToken(tenantId, { ...record, revoked: true });
+    // The session is revoked with its client: the chain cannot be
+    // continued past the revocation (§11.2).
+    const session = await this.findClientSession(tenantId, record.sessionId);
+    if (session) {
+      await this.putClientSession(tenantId, { ...session, revoked: true });
+    }
   }
 }
 
@@ -721,6 +791,7 @@ export function createFirestoreStores(deps: FirestoreClientDeps): {
   registry: FirestoreAccountRegistry;
   auditLog: FirestoreAuditLog;
   readerKeyStore: FirestoreReaderKeyStore;
+  clientTokenStore: FirestoreClientTokenStore;
   calendarStateStore: FirestoreCalendarStateStore;
 } {
   const client = deps.client ?? new FirestoreClient(deps);
@@ -731,6 +802,7 @@ export function createFirestoreStores(deps: FirestoreClientDeps): {
     registry: new FirestoreAccountRegistry(client),
     auditLog: new FirestoreAuditLog(client),
     readerKeyStore: new FirestoreReaderKeyStore(client),
+    clientTokenStore: new FirestoreClientTokenStore(client),
     calendarStateStore: new FirestoreCalendarStateStore(client),
   };
 }

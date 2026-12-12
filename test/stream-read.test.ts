@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { base64UrlEncode } from '../src/auth/crypto.js';
 import { InviteCodec, type GoogleOAuthHttp } from '../src/auth/oauth.js';
 import { AccountCoordinator, MemoryStorage } from '../src/core/coordinator.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
@@ -9,6 +10,12 @@ import type { CachedItem } from '../src/core/types.js';
 import { DEFAULT_COLLATION_POLICY } from '../src/core/collation.js';
 import type { CollectorConfig, CollectorEnv } from '../src/host/config.js';
 import { handleRead, handleReadStream } from '../src/host/reader.js';
+import {
+  issueClientToken,
+  MemoryClientTokenStore,
+  revokeClientToken,
+  startClientSession,
+} from '../src/host/client-tokens.js';
 import { issueReaderKey, MemoryReaderKeyStore } from '../src/host/reader-keys.js';
 import { createCollectorWorker } from '../src/host/worker.js';
 import { createMemoryStores, type MemoryStores } from '../src/store/memory.js';
@@ -299,7 +306,7 @@ describe('streaming read — SSE framing (§11.1)', () => {
       await sink.item(makeItem('mail', { id: 'm1' }));
       await sink.keepalive();
       await sink.item(makeItem('mail', { id: 'm2' }));
-      return { watermark: 4242 };
+      return { watermark: 4242, outcome: 'done' as const, reason: 'complete' as const };
     });
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('text/event-stream');
@@ -313,30 +320,34 @@ describe('streaming read — SSE framing (§11.1)', () => {
     expect(doneAt).toBeGreaterThan(itemAt);
     expect(text).toContain('"kind":"done"');
     expect(text).toContain('"watermark":4242');
+    expect(text).toContain('"reason":"complete"');
   });
 
-  it('an error after the stream opens is an error event — never a silent close, never a done', async () => {
+  it('a failure after the stream opens ends the stream as done with reason error/something-worse and the delivered watermark — never a silent close, never a false completion', async () => {
     const res = streamReadResponse(async (sink) => {
-      await sink.item(makeItem('mail', { id: 'm1' }));
+      await sink.item(makeItem('mail', { id: 'm1', sourceUpdatedAt: 777 }));
       throw somethingWorse('fill exploded');
     });
     const text = await res.text();
     expect(text).toContain('event: item');
     expect(text).toContain('"id":"m1"');
-    const errorAt = text.indexOf('event: error');
-    expect(errorAt).toBeGreaterThan(text.indexOf('event: item'));
-    expect(text).toContain('"code":"SOMETHING_WORSE"');
-    expect(text).not.toContain('event: done');
+    const doneAt = text.indexOf('event: done');
+    expect(doneAt).toBeGreaterThan(text.indexOf('event: item'));
+    expect(text).toContain('"reason":"error/something-worse"');
+    expect(text).toContain('"watermark":777');
+    expect(text).not.toContain('"reason":"complete"');
+    expect(text).not.toContain('event: error');
   });
 
-  it('a WORK_IN_PROGRESS throw surfaces as the terminal error event with its code preserved', async () => {
+  it('a WORK_IN_PROGRESS throw surfaces as the terminal done with reason error/work-in-progress', async () => {
     const res = streamReadResponse(async () => {
       throw workInProgress('fill still in flight');
     });
     const text = await res.text();
-    expect(text).toContain('event: error');
-    expect(text).toContain('"code":"WORK_IN_PROGRESS"');
-    expect(text).not.toContain('event: done');
+    expect(text).toContain('event: done');
+    expect(text).toContain('"reason":"error/work-in-progress"');
+    expect(text).toContain('"watermark":0');
+    expect(text).not.toContain('event: error');
     expect(text).not.toContain('event: item');
   });
 });
@@ -371,17 +382,21 @@ function cfg(ingestionEnabled = true): CollectorConfig {
     calendarWindowBackMs: 30 * 24 * 60 * 60 * 1000,
     calendarWindowForwardMs: 30 * 24 * 60 * 60 * 1000,
     calendarIds: [],
+    clientTokenTtlMs: 60 * 60 * 1000,
   };
 }
 
-function streamRequest(key: string | undefined, body: unknown): Request {
+function streamRequest(
+  cred: { token: string; clientId: string } | undefined,
+  body: Record<string, unknown>,
+): Request {
   return new Request('https://collector.invalid/read/stream', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      ...(key ? { authorization: `Bearer ${key}` } : {}),
+      ...(cred ? { authorization: `Bearer ${cred.token}` } : {}),
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, ...(cred ? { clientId: cred.clientId } : {}) }),
   });
 }
 
@@ -399,12 +414,24 @@ function streamStub() {
 describe('handleReadStream (§11.1 mapping)', () => {
   async function setup(accountStub: unknown, ingestionEnabled = true) {
     const store = new MemoryReaderKeyStore();
-    const { key } = await issueReaderKey(store, TENANT, 'digest');
+    const clientTokenStore = new MemoryClientTokenStore();
+    const { record } = await issueReaderKey(store, TENANT, 'digest');
+    const sessionId = await startClientSession(clientTokenStore, TENANT, record);
+    const { clientToken, record: tokenRecord } = await issueClientToken(
+      clientTokenStore,
+      TENANT,
+      record,
+      60 * 60 * 1000,
+      sessionId,
+    );
     return {
-      key,
+      cred: { token: clientToken, clientId: tokenRecord.clientId },
+      tokenRecord,
       deps: {
         cfg: cfg(ingestionEnabled),
         readerKeyStore: store,
+        clientTokenStore,
+        readKeyPair: async () => undefined,
         tenantIds: [TENANT],
         accountStub,
       },
@@ -420,7 +447,7 @@ describe('handleReadStream (§11.1 mapping)', () => {
     expect(noKey.status).toBe(401);
     await expect(noKey.json()).resolves.toEqual({ kind: 'error', code: 'UNAUTHORIZED' });
     const wrongKey = await handleReadStream(
-      streamRequest('not-the-key', { feed: 'mail', accountId: 'sub-1', since: 0 }),
+      streamRequest({ token: 'not-the-key', clientId: 'nope' }, { feed: 'mail', accountId: 'sub-1', since: 0 }),
       deps as never,
     );
     expect(wrongKey.status).toBe(401);
@@ -428,9 +455,9 @@ describe('handleReadStream (§11.1 mapping)', () => {
   });
 
   it('closed cache (ingestion off) refuses as SOMETHING_WORSE before any stream opens', async () => {
-    const { key, deps } = await setup(streamStub(), false);
+    const { cred, deps } = await setup(streamStub(), false);
     const res = await handleReadStream(
-      streamRequest(key, { feed: 'mail', accountId: 'sub-1', since: 0 }),
+      streamRequest(cred, { feed: 'mail', accountId: 'sub-1', since: 0 }),
       deps as never,
     );
     expect(res.status).toBe(503);
@@ -439,9 +466,9 @@ describe('handleReadStream (§11.1 mapping)', () => {
   });
 
   it('a stream answer passes through untouched: status, content type, events', async () => {
-    const { key, deps } = await setup(streamStub());
+    const { cred, deps } = await setup(streamStub());
     const res = await handleReadStream(
-      streamRequest(key, { feed: 'mail', accountId: 'sub-1', since: 0 }),
+      streamRequest(cred, { feed: 'mail', accountId: 'sub-1', since: 0 }),
       deps as never,
     );
     expect(res.status).toBe(200);
@@ -457,13 +484,23 @@ describe('handleReadStream (§11.1 mapping)', () => {
         return new Response(SSE_BODY, { headers: { 'content-type': 'text/event-stream' } });
       },
     });
-    const { key, deps } = await setup(capturing);
+    const { cred, tokenRecord, deps } = await setup(capturing);
     const res = await handleReadStream(
-      streamRequest(key, { feed: 'calendar', accountId: 'sub-1', since: 4242 }),
+      streamRequest(cred, { feed: 'calendar', accountId: 'sub-1', since: 4242 }),
       deps as never,
     );
     expect(res.status).toBe(200);
-    expect(seen).toEqual([{ input: 'https://do/read/stream', body: { feed: 'calendar', since: 4242 } }]);
+    expect(seen).toEqual([
+      {
+        input: 'https://do/read/stream',
+        body: {
+          feed: 'calendar',
+          since: 4242,
+          clientId: cred.clientId,
+          sessionExpiresAt: tokenRecord.expiresAt,
+        },
+      },
+    ]);
   });
 
   it('forwards follow to the account Object only when the caller asked for it', async () => {
@@ -474,14 +511,24 @@ describe('handleReadStream (§11.1 mapping)', () => {
         return new Response(SSE_BODY, { headers: { 'content-type': 'text/event-stream' } });
       },
     });
-    const { key, deps } = await setup(capturing);
+    const { cred, tokenRecord, deps } = await setup(capturing);
     const res = await handleReadStream(
-      streamRequest(key, { feed: 'mail', accountId: 'sub-1', since: 5, follow: true }),
+      streamRequest(cred, { feed: 'mail', accountId: 'sub-1', since: 5, follow: true }),
       deps as never,
     );
     expect(res.status).toBe(200);
     await res.text();
-    expect(seen).toEqual([{ body: { feed: 'mail', since: 5, follow: true } }]);
+    expect(seen).toEqual([
+      {
+        body: {
+          feed: 'mail',
+          since: 5,
+          follow: true,
+          clientId: cred.clientId,
+          sessionExpiresAt: tokenRecord.expiresAt,
+        },
+      },
+    ]);
   });
 
   it('forwards thin to the account Object only when the caller asked for it', async () => {
@@ -492,14 +539,24 @@ describe('handleReadStream (§11.1 mapping)', () => {
         return new Response(SSE_BODY, { headers: { 'content-type': 'text/event-stream' } });
       },
     });
-    const { key, deps } = await setup(capturing);
+    const { cred, tokenRecord, deps } = await setup(capturing);
     const res = await handleReadStream(
-      streamRequest(key, { feed: 'calendar', accountId: 'sub-1', since: 5, thin: true }),
+      streamRequest(cred, { feed: 'calendar', accountId: 'sub-1', since: 5, thin: true }),
       deps as never,
     );
     expect(res.status).toBe(200);
     await res.text();
-    expect(seen).toEqual([{ body: { feed: 'calendar', since: 5, thin: true } }]);
+    expect(seen).toEqual([
+      {
+        body: {
+          feed: 'calendar',
+          since: 5,
+          thin: true,
+          clientId: cred.clientId,
+          sessionExpiresAt: tokenRecord.expiresAt,
+        },
+      },
+    ]);
   });
 
   it('a pre-stream Object refusal maps to the plain 503 contract, never a stream', async () => {
@@ -508,9 +565,9 @@ describe('handleReadStream (§11.1 mapping)', () => {
         return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' });
       },
     });
-    const { key, deps } = await setup(refusing);
+    const { cred, deps } = await setup(refusing);
     const res = await handleReadStream(
-      streamRequest(key, { feed: 'mail', accountId: 'sub-1', since: 0 }),
+      streamRequest(cred, { feed: 'mail', accountId: 'sub-1', since: 0 }),
       deps as never,
     );
     expect(res.status).toBe(503);
@@ -519,8 +576,8 @@ describe('handleReadStream (§11.1 mapping)', () => {
   });
 
   it('missing feed or accountId is a 400, like /read', async () => {
-    const { key, deps } = await setup(streamStub());
-    const res = await handleReadStream(streamRequest(key, { feed: 'mail' }), deps as never);
+    const { cred, deps } = await setup(streamStub());
+    const res = await handleReadStream(streamRequest(cred, { feed: 'mail' }), deps as never);
     expect(res.status).toBe(400);
     await expect(res.json()).resolves.toEqual({ kind: 'error', code: 'BAD_REQUEST' });
   });
@@ -529,7 +586,16 @@ describe('handleReadStream (§11.1 mapping)', () => {
 describe('the /read contract is unchanged beside the stream (§11)', () => {
   it('handleRead still answers the full window — no watermark, no filtering', async () => {
     const store = new MemoryReaderKeyStore();
-    const { key } = await issueReaderKey(store, TENANT, 'digest');
+    const clientTokenStore = new MemoryClientTokenStore();
+    const { record } = await issueReaderKey(store, TENANT, 'digest');
+    const sessionId = await startClientSession(clientTokenStore, TENANT, record);
+    const { clientToken, record: tokenRecord } = await issueClientToken(
+      clientTokenStore,
+      TENANT,
+      record,
+      60 * 60 * 1000,
+      sessionId,
+    );
     const items = [
       { id: 'ancient', sourceUpdatedAt: 1 },
       { id: 'recent', sourceUpdatedAt: NOW },
@@ -537,6 +603,8 @@ describe('the /read contract is unchanged beside the stream (§11)', () => {
     const deps = {
       cfg: cfg(),
       readerKeyStore: store,
+      clientTokenStore,
+      readKeyPair: async () => undefined,
       tenantIds: [TENANT],
       accountStub: () => ({
         async fetch() {
@@ -547,8 +615,8 @@ describe('the /read contract is unchanged beside the stream (§11)', () => {
     const res = await handleRead(
       new Request('https://collector.invalid/read', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-        body: JSON.stringify({ feed: 'mail', accountId: 'sub-1' }),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${clientToken}` },
+        body: JSON.stringify({ feed: 'mail', accountId: 'sub-1', clientId: tokenRecord.clientId }),
       }),
       deps as never,
     );
@@ -737,7 +805,7 @@ async function e2eSetup(extraEnv: Partial<CoordinatorEnv> = {}) {
   });
   const runAlarm = () => fireAlarm(`${TENANT}:${SUB}`);
   const { key: readerKey } = await issueReaderKey(stores.readerKeyStore, TENANT, 'test-reader');
-  return { stores, env, handlers, runAlarm, readerKey };
+  return { stores, env, doEnv, handlers, runAlarm, readerKey };
 }
 
 async function e2eBind(ctx: Awaited<ReturnType<typeof e2eSetup>>) {
@@ -768,16 +836,43 @@ async function e2eBind(ctx: Awaited<ReturnType<typeof e2eSetup>>) {
   expect((await ctx.stores.registry.getAccount(TENANT, SUB))?.status).toBe('bound');
 }
 
-function e2eStream(
+interface E2EAuth {
+  clientId: string;
+  clientToken: string;
+  expiresAt: number;
+  sessionId: string;
+  serverPublicKey: string | null;
+}
+
+/** The token-first step 1 (§11.2): exchange the reader key for a client token. */
+async function e2eAuthenticate(
+  ctx: Awaited<ReturnType<typeof e2eSetup>>,
+  previousClientId?: string,
+): Promise<E2EAuth> {
+  const res = await ctx.handlers.fetch(
+    new Request('https://collector.example.com/authenticate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
+      body: JSON.stringify(previousClientId ? { previousClientId } : {}),
+    }),
+    ctx.env,
+  );
+  expect(res.status).toBe(200);
+  return (await res.json()) as E2EAuth;
+}
+
+async function e2eStream(
   ctx: Awaited<ReturnType<typeof e2eSetup>>,
   feed: string,
   since: number,
+  extra: Record<string, unknown> = {},
 ): Promise<Response> {
+  const auth = await e2eAuthenticate(ctx);
   return ctx.handlers.fetch(
     new Request('https://collector.example.com/read/stream', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.readerKey}` },
-      body: JSON.stringify({ feed, accountId: SUB, since }),
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.clientToken}` },
+      body: JSON.stringify({ feed, accountId: SUB, since, clientId: auth.clientId, ...extra }),
     }),
     ctx.env,
   );
@@ -916,7 +1011,7 @@ describe('streaming read — follow mode (§11.1)', () => {
     const result = await pending;
     expect(items.map((i) => i.id)).toEqual(['a', 'b']);
     expect(beats[beats.length - 1]).toBe(`reconnect:${NOW + 5000}`);
-    expect(result).toEqual({ watermark: NOW + 5000, outcome: 'reconnect' });
+    expect(result).toEqual({ watermark: NOW + 5000, outcome: 'reconnect', reason: 'bound' });
   });
 
   it('follow: heartbeat beats while the follow sits idle', async () => {
@@ -980,7 +1075,7 @@ describe('streaming read — follow mode (§11.1)', () => {
       }),
     });
     const result = await pending;
-    expect(result).toEqual({ watermark: NOW + 4000, outcome: 'reconnect' });
+    expect(result).toEqual({ watermark: NOW + 4000, outcome: 'reconnect', reason: 'bound' });
     expect(items.map((i) => i.id)).toEqual(['cal-primary:ev-1', 'cal-primary:ev-1']);
     const tombstone = items[1]!.payload as Record<string, unknown>;
     expect(tombstone.status).toBe('cancelled');
@@ -991,8 +1086,8 @@ describe('streaming read — follow mode (§11.1)', () => {
     const res = streamReadResponse(async (sink) => {
       await sink.item(makeItem('mail', { id: 'm1', sourceUpdatedAt: 111 }));
       await sink.caughtUp?.(111);
-      await sink.reconnect?.(111);
-      return { watermark: 111, outcome: 'reconnect' as const };
+      await sink.reconnect?.(111, 'bound');
+      return { watermark: 111, outcome: 'reconnect' as const, reason: 'bound' as const };
     });
     const text = await res.text();
     // The item carries its watermark position as the SSE id.
@@ -1002,6 +1097,7 @@ describe('streaming read — follow mode (§11.1)', () => {
     expect(caughtUpAt).toBeGreaterThan(text.indexOf('event: item'));
     expect(reconnectAt).toBeGreaterThan(caughtUpAt);
     expect(text).toContain('"kind":"reconnect"');
+    expect(text).toContain('"reason":"bound"');
     expect(text).not.toContain('event: done');
     expect(text).not.toContain('event: error');
   });
@@ -1012,7 +1108,7 @@ describe('streaming read — follow mode (§11.1)', () => {
         for (let i = 0; i < 50; i++) {
           await sink.item(makeItem('mail', { id: `m${i}`, sourceUpdatedAt: 1000 + i }));
         }
-        return { watermark: 1049 };
+        return { watermark: 1049, outcome: 'done' as const, reason: 'complete' as const };
       },
       { stallMs: 100 },
     );
@@ -1020,7 +1116,7 @@ describe('streaming read — follow mode (§11.1)', () => {
     await new Promise((r) => setTimeout(r, 400));
     const text = await res.text();
     expect(text).toContain('event: closing');
-    expect(text).toContain('"reason":"slow-consumer"');
+    expect(text).toContain('"reason":"error/slow-consumer"');
     expect(text).not.toContain('event: done');
     const delivered = text.split('event: item').length - 1;
     expect(delivered).toBeGreaterThan(0);
@@ -1196,7 +1292,7 @@ describe('streaming read — thin projection (§11.1)', () => {
     expect(beats).toEqual([`caught-up:${NOW - 100}`]);
     await coordinator.applyChange({ kind: 'create', item: gmailMailItem('b', NOW + 5000) });
     const result = await pending;
-    expect(result).toEqual({ watermark: NOW + 5000, outcome: 'reconnect' });
+    expect(result).toEqual({ watermark: NOW + 5000, outcome: 'reconnect', reason: 'bound' });
     expect(items.map((i) => i.id)).toEqual(['a', 'b']);
     for (const item of items) {
       expect(Object.keys(item.payload as Record<string, unknown>).sort()).toEqual(['from', 'snippet', 'subject']);
@@ -1216,4 +1312,448 @@ describe('streaming read — thin projection (§11.1)', () => {
     expect(items).toHaveLength(1);
     expect(JSON.stringify(items[0])).toBe(JSON.stringify(original));
   });
+});
+
+describe('streaming read — follow session bounds (§11.2)', () => {
+  /** Same yielding clock as the follow suite: sleep advances time and releases the macrotask queue. */
+  function followClock(start = NOW) {
+    let t = start;
+    return {
+      now: () => t,
+      sleep: async (ms: number) => {
+        t += ms;
+        await new Promise((r) => setTimeout(r, 0));
+      },
+    };
+  }
+
+  it('follow: a token expiry before the follow bound ends the stream with reconnect reason token-expired', async () => {
+    const clock = followClock();
+    const coordinator = setupCoordinator(clock.now);
+    await coordinator.applyChange({
+      kind: 'create',
+      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
+    });
+    await coordinator.recordSyncSuccess();
+    const reader = new StreamReadService({
+      coordinator,
+      fill: async () => {},
+      sleep: clock.sleep,
+      now: clock.now,
+      followPollMs: 50,
+      followHeartbeatMs: 10_000,
+      followMaxMs: 60_000,
+    });
+    let reason: string | undefined;
+    let reconnectWatermark: number | undefined;
+    let chainingClientId: string | undefined;
+    const sink: StreamSink = {
+      item: () => {},
+      keepalive: () => {},
+      caughtUp: () => {},
+      reconnect: (w, r, clientId) => {
+        reconnectWatermark = w;
+        reason = r;
+        chainingClientId = clientId;
+      },
+    };
+    const result = await reader.stream('mail', 0, sink, {
+      follow: true,
+      followUntilMs: NOW + 300,
+      sessionClientId: 'client-under-test',
+    });
+    expect(result).toEqual({ watermark: NOW - 100, outcome: 'reconnect', reason: 'token-expired' });
+    expect(reason).toBe('token-expired');
+    expect(reconnectWatermark).toBe(NOW - 100);
+    // The offer carries the continuing-session keys: the watermark
+    // (above) plus the clientId to present as previousClientId.
+    expect(chainingClientId).toBe('client-under-test');
+  });
+
+  it('follow stream cut by the bound ends with reconnect reason bound and no chaining clientId', async () => {
+    const clock = followClock();
+    const coordinator = setupCoordinator(clock.now);
+    await coordinator.applyChange({
+      kind: 'create',
+      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
+    });
+    await coordinator.recordSyncSuccess();
+    const reader = new StreamReadService({
+      coordinator,
+      fill: async () => {},
+      sleep: clock.sleep,
+      now: clock.now,
+      followPollMs: 50,
+      followHeartbeatMs: 10_000,
+      followMaxMs: 500,
+    });
+    let chainingClientId: string | undefined = 'unset';
+    const sink: StreamSink = {
+      item: () => {},
+      keepalive: () => {},
+      caughtUp: () => {},
+      reconnect: (_w, _r, clientId) => {
+        chainingClientId = clientId;
+      },
+    };
+    const result = await reader.stream('mail', 0, sink, {
+      follow: true,
+      sessionClientId: 'client-under-test',
+    });
+    expect(result).toEqual({ watermark: NOW - 100, outcome: 'reconnect', reason: 'bound' });
+    // A bound resubscribe reopens with the SAME token — no
+    // re-authentication, so no chaining key is offered.
+    expect(chainingClientId).toBeUndefined();
+  });
+
+  it('a non-follow stream whose token expires mid-delivery still ends with done reason complete', async () => {
+    const clock = followClock();
+    const coordinator = setupCoordinator(clock.now);
+    // Stale cache at open: the stream fills first, and the fill's
+    // poll cycles carry the clock past the token's expiry while
+    // delivery is still in flight. A non-follow stream has no
+    // session bound: expiry is judged only at the NEXT request.
+    const reader = new StreamReadService({
+      coordinator,
+      fill: async () => {
+        await coordinator.applyChange({
+          kind: 'create',
+          item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
+        });
+        await coordinator.recordSyncSuccess();
+      },
+      sleep: clock.sleep,
+      now: clock.now,
+      pollMs: 50,
+    });
+    const { sink, items } = collectSink();
+    const result = await reader.stream('mail', 0, sink, { followUntilMs: NOW - 1 });
+    expect(items.map((i) => i.id)).toEqual(['a']);
+    expect(result).toEqual({ watermark: NOW - 100, outcome: 'done', reason: 'complete' });
+  });
+
+  it('follow: an ending probe reporting revoked ends the stream as done/revoked at the next push, not a reconnect', async () => {
+    const clock = followClock();
+    const coordinator = setupCoordinator(clock.now);
+    await coordinator.applyChange({
+      kind: 'create',
+      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
+    });
+    await coordinator.recordSyncSuccess();
+    const reader = new StreamReadService({
+      coordinator,
+      fill: async () => {},
+      sleep: clock.sleep,
+      now: clock.now,
+      followPollMs: 50,
+      followHeartbeatMs: 10_000,
+      followMaxMs: 60_000,
+    });
+    let ending: 'revoked' | undefined;
+    const beats: string[] = [];
+    const sink: StreamSink = {
+      item: () => {},
+      keepalive: () => {},
+      caughtUp: () => {
+        beats.push('caught-up');
+      },
+      reconnect: () => {
+        beats.push('reconnect');
+      },
+    };
+    const pending = reader.stream('mail', 0, sink, {
+      follow: true,
+      sessionEnding: async () => ending,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(beats).toEqual(['caught-up']);
+    ending = 'revoked';
+    const result = await pending;
+    expect(result).toEqual({ watermark: NOW - 100, outcome: 'done', reason: 'revoked' });
+    expect(beats).not.toContain('reconnect');
+  });
+
+  it('follow: service turned off mid-follow ends the stream as done/service-off', async () => {
+    const clock = followClock();
+    const coordinator = setupCoordinator(clock.now);
+    await coordinator.applyChange({
+      kind: 'create',
+      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
+    });
+    await coordinator.recordSyncSuccess();
+    const reader = new StreamReadService({
+      coordinator,
+      fill: async () => {},
+      sleep: clock.sleep,
+      now: clock.now,
+      followPollMs: 50,
+      followHeartbeatMs: 10_000,
+      followMaxMs: 60_000,
+    });
+    let ending: 'service-off' | undefined;
+    const beats: string[] = [];
+    const sink: StreamSink = {
+      item: () => {},
+      keepalive: () => {},
+      caughtUp: () => {
+        beats.push('caught-up');
+      },
+      reconnect: () => {
+        beats.push('reconnect');
+      },
+    };
+    const pending = reader.stream('mail', 0, sink, {
+      follow: true,
+      sessionEnding: async () => ending,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(beats).toEqual(['caught-up']);
+    ending = 'service-off';
+    const result = await pending;
+    expect(result).toEqual({ watermark: NOW - 100, outcome: 'done', reason: 'service-off' });
+    expect(beats).not.toContain('reconnect');
+  });
+});
+
+describe('streaming read — token lifecycle end to end (§11.2)', () => {
+  interface SseEvent {
+    event: string;
+    data: Record<string, unknown>;
+  }
+
+  function parseSse(text: string): SseEvent[] {
+    const events: SseEvent[] = [];
+    for (const block of text.split('\n\n')) {
+      if (!block.trim() || block.startsWith(':')) continue;
+      const ev: SseEvent = { event: '', data: {} };
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) ev.event = line.slice('event:'.length).trim();
+        else if (line.startsWith('data:')) ev.data = JSON.parse(line.slice('data:'.length).trim());
+      }
+      events.push(ev);
+    }
+    return events;
+  }
+
+  function openFollow(
+    ctx: Awaited<ReturnType<typeof e2eSetup>>,
+    auth: { clientId: string; clientToken: string },
+    extra: Record<string, unknown> = {},
+  ): Promise<Response> {
+    return ctx.handlers.fetch(
+      new Request('https://collector.example.com/read/stream', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.clientToken}` },
+        body: JSON.stringify({
+          feed: 'mail',
+          accountId: SUB,
+          since: 0,
+          follow: true,
+          clientId: auth.clientId,
+          ...extra,
+        }),
+      }),
+      ctx.env,
+    );
+  }
+
+  /** A generated P-256 pair in the §11.2 deposit formats (test material only). */
+  async function generatePair() {
+    const pair = (await crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' },
+      true,
+      ['deriveBits'],
+    )) as CryptoKeyPair;
+    const publicBytes = new Uint8Array(
+      (await crypto.subtle.exportKey('raw', pair.publicKey)) as ArrayBuffer,
+    );
+    const privateBytes = new Uint8Array(
+      (await crypto.subtle.exportKey('pkcs8', pair.privateKey)) as ArrayBuffer,
+    );
+    return {
+      publicB64: base64UrlEncode(publicBytes),
+      privateB64: base64UrlEncode(privateBytes),
+      publicBytes,
+    };
+  }
+
+  it('catch-up completion ends with done reason complete', async () => {
+    const ctx = await e2eSetup();
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+    const res = await e2eStream(ctx, 'mail', 0);
+    expect(res.status).toBe(200);
+    const events = parseSse(await res.text());
+    const done = events.find((e) => e.event === 'done');
+    expect(done).toBeDefined();
+    expect(done!.data.reason).toBe('complete');
+    expect(typeof done!.data.watermark).toBe('number');
+  });
+
+  it('follow stream cut by token expiry ends with reconnect reason token-expired carrying the watermark and the chaining client ID', async () => {
+    const ctx = await e2eSetup();
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+    // A client token with a two-second life, issued directly in
+    // the store under the e2e reader (the authenticate TTL is a
+    // deployment minute-count; the mechanism is the same).
+    const [readerRecord] = await ctx.stores.readerKeyStore.listReaderKeys(TENANT);
+    const sessionId = await startClientSession(ctx.stores.clientTokenStore, TENANT, readerRecord!);
+    const { clientToken, record } = await issueClientToken(
+      ctx.stores.clientTokenStore,
+      TENANT,
+      readerRecord!,
+      2000,
+      sessionId,
+    );
+    const res = await openFollow(ctx, { clientId: record.clientId, clientToken });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    const events = parseSse(text);
+    const reconnect = events.find((e) => e.event === 'reconnect');
+    expect(reconnect).toBeDefined();
+    expect(reconnect!.data.reason).toBe('token-expired');
+    expect(reconnect!.data.watermark).toBeGreaterThan(0);
+    // The continuing-session keys: the watermark (above) plus the
+    // clientId to present as previousClientId at re-authentication.
+    expect(reconnect!.data.clientId).toBe(record.clientId);
+    expect(events.some((e) => e.event === 'done')).toBe(false);
+  }, 15_000);
+
+  it('no stream resubscribes itself: the reconnect offer is the last event and the stream closes', async () => {
+    const ctx = await e2eSetup();
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+    const [readerRecord] = await ctx.stores.readerKeyStore.listReaderKeys(TENANT);
+    const sessionId = await startClientSession(ctx.stores.clientTokenStore, TENANT, readerRecord!);
+    const { clientToken, record } = await issueClientToken(
+      ctx.stores.clientTokenStore,
+      TENANT,
+      readerRecord!,
+      2000,
+      sessionId,
+    );
+    const res = await openFollow(ctx, { clientId: record.clientId, clientToken });
+    expect(res.status).toBe(200);
+    // res.text() resolving at all proves the stream CLOSED after
+    // the offer — the protocol hands over the keys and stops;
+    // resubscribing is the consumer's own act, never the stream's.
+    const text = await res.text();
+    const events = parseSse(text);
+    expect(events.filter((e) => e.event === 'reconnect')).toHaveLength(1);
+    expect(events[events.length - 1]!.event).toBe('reconnect');
+  }, 15_000);
+
+  it("a revoked client's open follow stream ends with done reason revoked and no reconnect offer", async () => {
+    const ctx = await e2eSetup();
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+    const auth = await e2eAuthenticate(ctx);
+    const res = await openFollow(ctx, auth);
+    expect(res.status).toBe(200);
+    // Let catch-up complete and the follow settle into its sweep
+    // loop, then revoke the client: the next push sweep ends the
+    // stream as done/'revoked' with the delivered watermark.
+    await new Promise((r) => setTimeout(r, 1200));
+    await revokeClientToken(ctx.stores.clientTokenStore, TENANT, auth.clientId);
+    const text = await res.text();
+    const events = parseSse(text);
+    expect(events.some((e) => e.event === 'caught-up')).toBe(true);
+    const done = events.find((e) => e.event === 'done');
+    expect(done).toBeDefined();
+    expect(done!.data.reason).toBe('revoked');
+    expect(done!.data.watermark).toBeGreaterThan(0);
+    expect(events.some((e) => e.event === 'reconnect')).toBe(false);
+    expect(text).not.toContain('"clientId"');
+  }, 15_000);
+
+  it("reader revoked ends all its clients' open follow streams with done reason revoked", async () => {
+    const ctx = await e2eSetup();
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+    const authA = await e2eAuthenticate(ctx);
+    const authB = await e2eAuthenticate(ctx);
+    const resA = await openFollow(ctx, authA);
+    const resB = await openFollow(ctx, authB);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 1200));
+    const [readerRecord] = await ctx.stores.readerKeyStore.listReaderKeys(TENANT);
+    await ctx.stores.readerKeyStore.putReaderKey(TENANT, { ...readerRecord!, revoked: true });
+    const [textA, textB] = await Promise.all([resA.text(), resB.text()]);
+    for (const text of [textA, textB]) {
+      const events = parseSse(text);
+      const done = events.find((e) => e.event === 'done');
+      expect(done).toBeDefined();
+      expect(done!.data.reason).toBe('revoked');
+      expect(events.some((e) => e.event === 'reconnect')).toBe(false);
+    }
+  }, 15_000);
+
+  it('a done-from-revocation carries no previousClientId chaining material', async () => {
+    const ctx = await e2eSetup();
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+    const auth = await e2eAuthenticate(ctx);
+    const res = await openFollow(ctx, auth);
+    expect(res.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 1200));
+    await revokeClientToken(ctx.stores.clientTokenStore, TENANT, auth.clientId);
+    const text = await res.text();
+    const done = parseSse(text).find((e) => e.event === 'done');
+    expect(done).toBeDefined();
+    // Exactly the terminal fields — no clientId, nothing a
+    // consumer could chain a resubscribe from.
+    expect(Object.keys(done!.data).sort()).toEqual(['kind', 'reason', 'watermark']);
+    expect(done!.data.reason).toBe('revoked');
+  }, 15_000);
+
+  it('service turned off mid-follow ends the stream as done/service-off', async () => {
+    const ctx = await e2eSetup();
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+    const auth = await e2eAuthenticate(ctx);
+    const res = await openFollow(ctx, auth);
+    expect(res.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 1200));
+    // The deployment switch flips under the open stream (the
+    // Object reads its env per sweep in this harness).
+    ctx.doEnv.CM_INGESTION_ENABLED = 'false';
+    const text = await res.text();
+    const events = parseSse(text);
+    const done = events.find((e) => e.event === 'done');
+    expect(done).toBeDefined();
+    expect(done!.data.reason).toBe('service-off');
+    expect(events.some((e) => e.event === 'reconnect')).toBe(false);
+  }, 15_000);
+
+  it('key pair rotated ends an encrypted stream as done/key-rotated', async () => {
+    const server = await generatePair();
+    const ctx = await e2eSetup({
+      CM_STREAM_PRIVATE_KEY: server.privateB64,
+      CM_STREAM_PUBLIC_KEY: server.publicB64,
+    });
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+    const auth = await e2eAuthenticate(ctx);
+    expect(auth.serverPublicKey).toBe(server.publicB64);
+    const client = await generatePair();
+    const res = await openFollow(ctx, auth, {
+      encrypt: true,
+      clientPublicKey: base64UrlEncode(client.publicBytes),
+    });
+    expect(res.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 1200));
+    // The operator rotates the pair: the deposited public key
+    // changes under the open encrypted stream.
+    const rotated = await generatePair();
+    ctx.doEnv.CM_STREAM_PRIVATE_KEY = rotated.privateB64;
+    ctx.doEnv.CM_STREAM_PUBLIC_KEY = rotated.publicB64;
+    const text = await res.text();
+    const events = parseSse(text);
+    const done = events.find((e) => e.event === 'done');
+    expect(done).toBeDefined();
+    expect(done!.data.reason).toBe('key-rotated');
+    expect(events.some((e) => e.event === 'reconnect')).toBe(false);
+  }, 15_000);
 });

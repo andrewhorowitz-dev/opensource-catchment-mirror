@@ -175,6 +175,16 @@ export interface CollectorConfig {
    * account can see. From CM_CALENDAR_IDS (comma-separated).
    */
   calendarIds: readonly string[];
+  /**
+   * The client-token lifetime (spec §11.2) in milliseconds: a
+   * token issued by POST /authenticate expires this long after
+   * issuance, and every data route refuses it from that instant —
+   * a follow stream ends at the earlier of its own bound and the
+   * token's expiry. From CM_CLIENT_TOKEN_TTL_MINUTES (whole
+   * minutes); falls back to the designed 60-minute default when
+   * absent or unparseable.
+   */
+  clientTokenTtlMs: number;
 }
 
 /** Secret slots (names only — values are deposited at deploy time). */
@@ -193,6 +203,20 @@ export interface CollectorSecrets {
    * are read-only and must never authorize destruction (Security S2).
    */
   operatorKey?: string;
+  /**
+   * CM_STREAM_PRIVATE_KEY / CM_STREAM_PUBLIC_KEY — the read API's
+   * stored encryption pair (§11.2): base64url PKCS#8 DER
+   * (private) and base64url raw uncompressed P-256 point
+   * (public). The private half is a SECRET binding: set once by
+   * the operator, omitted from deploy PATCH bodies so it survives
+   * deploys, and never returned by any read-back. The public half
+   * is a plain variable — it is public, and POST /authenticate
+   * serves it to authenticated callers. Either binding absent or
+   * malformed means "no pair": plain reads are unaffected and
+   * encrypted requests are refused (fail closed).
+   */
+  streamPrivateKey?: string;
+  streamPublicKey?: string;
 }
 
 /** The Worker env: bindings + vars + secret slots. */
@@ -278,12 +302,21 @@ export interface CollectorEnv extends Record<string, unknown> {
    * never a secret. Absent means primary only.
    */
   CM_CALENDAR_IDS?: string;
+  /**
+   * Client-token lifetime in whole MINUTES (§11.2) — a plain var,
+   * never a secret. Falls back to the designed 60-minute default
+   * when absent or unparseable; parsing never throws.
+   */
+  CM_CLIENT_TOKEN_TTL_MINUTES?: string;
   CM_OAUTH_CLIENT_SECRET?: string;
   CM_TOKEN_KEK?: string;
   CM_INGEST_SA_KEY?: string;
   CM_READER_SA_KEY?: string;
   /** Operator credential for destructive endpoints (Security S2). */
   CM_OPERATOR_KEY?: string;
+  /** The read API's stored encryption pair (§11.2) — secret slots, deposited at deploy time. */
+  CM_STREAM_PRIVATE_KEY?: string;
+  CM_STREAM_PUBLIC_KEY?: string;
   /**
    * TEMPORARY diagnostic gate (Nov 30, 2026): exactly "1" surfaces
    * sanitized sync errors on the DO /sync + /read path
@@ -430,6 +463,7 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
       .split(',')
       .map((id) => id.trim())
       .filter((id) => id.length > 0),
+    clientTokenTtlMs: parseBoundedInt(env.CM_CLIENT_TOKEN_TTL_MINUTES, 60, 1) * 60_000,
   };
 }
 
@@ -440,6 +474,8 @@ export function secretsFromEnv(env: CollectorEnv): CollectorSecrets {
     ...(env.CM_INGEST_SA_KEY ? { ingestSaKeyJson: env.CM_INGEST_SA_KEY } : {}),
     ...(env.CM_READER_SA_KEY ? { readerSaKeyJson: env.CM_READER_SA_KEY } : {}),
     ...(env.CM_OPERATOR_KEY ? { operatorKey: env.CM_OPERATOR_KEY } : {}),
+    ...(env.CM_STREAM_PRIVATE_KEY ? { streamPrivateKey: env.CM_STREAM_PRIVATE_KEY } : {}),
+    ...(env.CM_STREAM_PUBLIC_KEY ? { streamPublicKey: env.CM_STREAM_PUBLIC_KEY } : {}),
   };
 }
 

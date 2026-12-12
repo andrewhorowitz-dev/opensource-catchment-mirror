@@ -101,12 +101,39 @@ export class DailyDigestReader {
   }
 }
 
+/** Refresh the cached client token when it is this close to expiry. */
+const TOKEN_REFRESH_MARGIN_MS = 60_000;
+
 /**
  * HTTP client for the collector's reader API (POST /read). The
  * reader key is supplied by the caller's own secret handling and is
- * never logged by this client.
+ * never logged by this client. Since the token-first rework
+ * (§11.2) the key's only use here is the POST /authenticate
+ * exchange: the client caches the issued clientId + client token
+ * in memory until near expiry and presents those to /read. On
+ * re-authentication it presents its previous clientId, so the new
+ * token continues the same session (the sessionId is retained
+ * alongside). A 401
+ * from /authenticate is terminal for the call — the reader
+ * credential itself was refused, and retrying cannot mint a token
+ * (no retry loop). A 401 from /read (an expired or revoked token)
+ * drops the cached session, re-authenticates ONCE, and retries the
+ * read once — the normal expiry flow.
  */
 export class HttpReaderApi implements ReaderApi {
+  private session: {
+    clientId: string;
+    clientToken: string;
+    expiresAt: number;
+    sessionId: string | null;
+  } | null = null;
+  /**
+   * The most recent clientId this client held, retained after the
+   * session drops so the next authenticate can present it as the
+   * continuity claim (§11.2): tokens rotate, the session endures.
+   */
+  private lastClientId: string | null = null;
+
   constructor(
     private readonly baseUrl: string,
     private readonly readerKey: string,
@@ -124,18 +151,75 @@ export class HttpReaderApi implements ReaderApi {
     return this.fetchImpl;
   }
 
-  async readMail(accountId: AccountId, limit: number): Promise<ReaderReadResult> {
-    const res = await this.fetchFn()(new URL('/read', this.baseUrl).toString(), {
+  /** The cached session, re-authenticating when absent or near expiry. */
+  private async ensureSession(): Promise<boolean> {
+    if (this.session && this.session.expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS) {
+      return true;
+    }
+    const res = await this.fetchFn()(new URL('/authenticate', this.baseUrl).toString(), {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${this.readerKey}`,
       },
-      body: JSON.stringify({ accountId, feed: 'mail', limit }),
+      body: JSON.stringify(
+        this.lastClientId ? { previousClientId: this.lastClientId } : {},
+      ),
     });
-    if (res.status === 401) return { kind: 'error', code: 'SOMETHING_WORSE' };
-    const payload = (await res.json().catch(() => null)) as ReaderReadResult | null;
-    if (!payload) return { kind: 'error', code: 'SOMETHING_WORSE' };
-    return payload;
+    if (res.status !== 200) {
+      this.session = null;
+      return false;
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      kind?: string;
+      clientId?: string;
+      clientToken?: string;
+      expiresAt?: number;
+      sessionId?: string;
+    } | null;
+    if (
+      !payload ||
+      payload.kind !== 'authenticated' ||
+      typeof payload.clientId !== 'string' ||
+      typeof payload.clientToken !== 'string' ||
+      typeof payload.expiresAt !== 'number'
+    ) {
+      this.session = null;
+      return false;
+    }
+    this.session = {
+      clientId: payload.clientId,
+      clientToken: payload.clientToken,
+      expiresAt: payload.expiresAt,
+      sessionId: typeof payload.sessionId === 'string' ? payload.sessionId : null,
+    };
+    this.lastClientId = payload.clientId;
+    return true;
+  }
+
+  async readMail(accountId: AccountId, limit: number): Promise<ReaderReadResult> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!(await this.ensureSession())) return { kind: 'error', code: 'SOMETHING_WORSE' };
+      const session = this.session as { clientId: string; clientToken: string };
+      const res = await this.fetchFn()(new URL('/read', this.baseUrl).toString(), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${session.clientToken}`,
+        },
+        body: JSON.stringify({ accountId, feed: 'mail', limit, clientId: session.clientId }),
+      });
+      if (res.status === 401) {
+        // Expired or revoked token: drop the session and let the
+        // single retry re-authenticate. A second 401 falls through
+        // to the error return below.
+        this.session = null;
+        continue;
+      }
+      const payload = (await res.json().catch(() => null)) as ReaderReadResult | null;
+      if (!payload) return { kind: 'error', code: 'SOMETHING_WORSE' };
+      return payload;
+    }
+    return { kind: 'error', code: 'SOMETHING_WORSE' };
   }
 }

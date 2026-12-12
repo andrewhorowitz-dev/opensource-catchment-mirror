@@ -7,25 +7,53 @@
  *                      with an `id:` line carrying the item's
  *                      sourceUpdatedAt — its watermark position, so
  *                      a browser EventSource tracks Last-Event-ID
- *                      in exactly the units the watermark uses
- *   event: key-exchange — encrypted streams only (§11.1): the first
- *                      event, carrying the Worker's ephemeral public
- *                      key and the handshake authentication tag. Item
- *                      events keep this same framing (envelope
- *                      clear); only each item's body is sealed in
- *                      place (stream-encrypt.ts)
+ *                      in exactly the units the watermark uses.
+ *                      On an encrypted stream (§11.2) item events
+ *                      keep this same framing (envelope clear);
+ *                      only each item's body is sealed in place
+ *                      (read-encrypt.ts). No key material ever
+ *                      crosses the stream: the service public key
+ *                      reached the consumer in the /authenticate
+ *                      response, before the stream opened
  *   : keepalive      — an SSE comment beat while waiting
  *   event: caught-up — follow mode: catch-up complete, stream open
- *   event: reconnect — follow mode's terminal event at the lifetime
- *                      bound: reopen with this watermark
- *   event: closing   — the stream is being dropped (slow consumer)
- *   event: done      — terminal success: { kind: 'done', watermark }
- *   event: error     — terminal failure: { kind: 'error', code }
+ *   event: reconnect — follow mode's terminal event at the follow
+ *                      bound or the session's token expiry:
+ *                      { kind: 'reconnect', watermark, reason }
+ *                      with reason 'bound' | 'token-expired'. The
+ *                      event is a handover of everything needed to
+ *                      resubscribe — the watermark (position) and
+ *                      the reason (whether a fresh authenticate is
+ *                      needed first). The protocol never
+ *                      resubscribes anyone; resubscribing is the
+ *                      consumer's own deliberate act, always from
+ *                      the carried watermark, never from the
+ *                      beginning
+ *   event: closing   — best-effort courtesy when the stream is
+ *                      dropped for a stalled consumer (who may not
+ *                      be able to read it at all); carries the same
+ *                      reason the done would have carried
+ *   event: done      — the terminal event for every non-follow
+ *                      ending and for follow's service-side endings:
+ *                      { kind: 'done', watermark, reason } — the
+ *                      watermark of what was actually delivered and
+ *                      the TRUTHFUL reason the stream ended:
+ *                      'complete' (ran to the end), 'revoked' (the
+ *                      client, its reader, or the reader's ID was
+ *                      revoked/changed), 'service-off' (ingestion
+ *                      or the feed was switched off), 'key-rotated'
+ *                      (the service key pair changed under an
+ *                      encrypted stream), or 'error/<code>' (cut
+ *                      short by a failure — the reason is what keeps
+ *                      it from masquerading as a completion). A
+ *                      done/'revoked' or done/'service-off' carries
+ *                      NO resubscribe keys.
  *
- * The framing carries the contract's core discipline: a stream NEVER
- * just ends and looks complete. It ends with `done`, `reconnect`, or
- * `error` — and a consumer that sees none of them knows the delivery
- * was cut, not completed.
+ * The framing carries the contract's core discipline: a stream
+ * never ends without the truthful reason on its done (or, for a
+ * follow's bounded end, on its reconnect offer). A consumer that
+ * sees no terminal event at all knows the delivery was cut by the
+ * transport, not ended by the service.
  *
  * Slow-consumer discipline: every write races a stall deadline
  * (SSE_WRITE_STALL_MS). A consumer that stops reading blocks a write;
@@ -36,8 +64,8 @@
  */
 
 import { isReadContractError } from './errors.js';
-import type { StreamEncryption } from './stream-encrypt.js';
-import type { StreamOutcome, StreamSink } from './stream-read.js';
+import type { ReadEncryption } from './read-encrypt.js';
+import type { StreamResult, StreamSink } from './stream-read.js';
 import type { CachedItem } from './types.js';
 
 /** One framed SSE event (a JSON payload is always a single line). */
@@ -50,15 +78,6 @@ export function sseItemEvent(item: CachedItem): string {
   return `event: item\nid: ${item.sourceUpdatedAt}\ndata: ${JSON.stringify(item)}\n\n`;
 }
 
-/** The key-exchange event: an encrypted stream's first frame (public values only). */
-export function sseKeyExchangeEvent(encryption: StreamEncryption): string {
-  return sseEvent('key-exchange', {
-    kind: 'key-exchange',
-    publicKey: encryption.workerPublicKey,
-    authTag: encryption.authTag,
-  });
-}
-
 /** The keepalive beat: an SSE comment line, ignored by consumers. */
 export const SSE_KEEPALIVE = ': keepalive\n\n';
 
@@ -69,13 +88,12 @@ export interface StreamResponseOptions {
   /** Override the write-stall deadline (tests use a short one). */
   stallMs?: number;
   /**
-   * The stream's handshake result (stream-encrypt.ts), when the
-   * caller opted into encryption: the key-exchange event opens the
-   * stream and every item's body is sealed in place (envelope
-   * clear). Absent → the stream is byte-identical to the
-   * unencrypted framing.
+   * The request's key-agreement result (read-encrypt.ts), when the
+   * caller opted into encryption: every item's body is sealed in
+   * place (envelope clear) before framing. Absent → the stream is
+   * byte-identical to the unencrypted framing.
    */
-  encryption?: StreamEncryption;
+  encryption?: ReadEncryption;
 }
 
 /**
@@ -84,7 +102,7 @@ export interface StreamResponseOptions {
  * detached and closes the stream after its terminal event.
  */
 export function streamReadResponse(
-  run: (sink: StreamSink) => Promise<{ watermark: number; outcome?: StreamOutcome }>,
+  run: (sink: StreamSink) => Promise<StreamResult>,
   opts: StreamResponseOptions = {},
 ): Response {
   const stallMs = opts.stallMs ?? SSE_WRITE_STALL_MS;
@@ -117,8 +135,9 @@ export function streamReadResponse(
       if (item.sourceUpdatedAt > deliveredWatermark) deliveredWatermark = item.sourceUpdatedAt;
       if (encryption) {
         // Sealing failure throws into the producer, which ends the
-        // stream with the terminal error event — an item whose body
-        // cannot be sealed is never sent in the clear instead.
+        // stream with the terminal done (reason 'error/<code>') —
+        // an item whose body cannot be sealed is never sent in the
+        // clear instead.
         await writeRaw(sseItemEvent(await encryption.sealItem(item)));
       } else {
         await writeRaw(sseItemEvent(item));
@@ -126,34 +145,44 @@ export function streamReadResponse(
     },
     keepalive: () => writeRaw(SSE_KEEPALIVE),
     caughtUp: (watermark) => writeRaw(sseEvent('caught-up', { kind: 'caught-up', watermark })),
-    reconnect: (watermark) => writeRaw(sseEvent('reconnect', { kind: 'reconnect', watermark })),
+    reconnect: (watermark, reason, clientId) =>
+      writeRaw(
+        sseEvent('reconnect', {
+          kind: 'reconnect',
+          watermark,
+          reason,
+          // The chaining key rides token-expired offers only: it
+          // is the clientId to present as previousClientId at the
+          // next authenticate (§11.2).
+          ...(clientId ? { clientId } : {}),
+        }),
+      ),
   };
 
   void (async () => {
     try {
-      // The handshake rides the stream itself: on an encrypted
-      // stream the key-exchange event is always the first frame,
-      // before any item or control event.
-      if (encryption) await writeRaw(sseKeyExchangeEvent(encryption));
       const result = await run(sink);
-      // A follow that reached its lifetime bound already sent its
-      // terminal `reconnect` event through the sink; `done` is only
-      // for catch-up streams.
+      // A follow that reached its bound already sent its terminal
+      // reconnect OFFER through the sink; every other ending is
+      // this done, carrying the service's truthful reason.
       if (result.outcome !== 'reconnect') {
-        await writeRaw(sseEvent('done', { kind: 'done', watermark: result.watermark }));
+        await writeRaw(
+          sseEvent('done', { kind: 'done', watermark: result.watermark, reason: result.reason }),
+        );
       }
     } catch (err) {
       if (stalled) {
         // Slow consumer: one best-effort closing event on a short
-        // leash, then the stream is dropped (in the finally). The
-        // watermark already delivered makes the drop lossless.
+        // leash, carrying the same reason the done would have
+        // carried, then the stream is dropped (in the finally).
+        // The watermark already delivered makes the drop lossless.
         await Promise.race([
           writer
             .write(
               encoder.encode(
                 sseEvent('closing', {
                   kind: 'closing',
-                  reason: 'slow-consumer',
+                  reason: 'error/slow-consumer',
                   watermark: deliveredWatermark,
                 }),
               ),
@@ -162,8 +191,14 @@ export function streamReadResponse(
           new Promise((resolve) => setTimeout(resolve, 1000)),
         ]);
       } else {
+        // A failure after the stream opened: the terminal done
+        // carries the delivered watermark and reason
+        // 'error/<code>' — never a false 'complete'.
         const code = isReadContractError(err) ? err.code : 'SOMETHING_WORSE';
-        await writeRaw(sseEvent('error', { kind: 'error', code })).catch(() => undefined);
+        const reason = `error/${code.toLowerCase().replace(/_/g, '-')}`;
+        await writeRaw(
+          sseEvent('done', { kind: 'done', watermark: deliveredWatermark, reason }),
+        ).catch(() => undefined);
       }
     } finally {
       // Close on a short leash too: with a dead consumer the queued

@@ -9,8 +9,9 @@
  *   POST /connect/confirm   complete a pending bind
  *   POST /pubsub/push       Pub/Sub push webhook (OIDC-verified)
  *   POST /calendar/notify   Calendar channel webhook (§3.2; verified against stored registrations)
- *   POST /read              the §11 reader API (reader-key auth)
- *   POST /read/stream       the §11 streaming read — point-in-time, SSE (reader-key auth)
+ *   POST /authenticate      the §11.2 token exchange (reader-key auth — its only remaining use)
+ *   POST /read              the §11 reader API (client-token auth)
+ *   POST /read/stream       the §11 streaming read — point-in-time, SSE (client-token auth)
  *   GET  /health            health surface (reader-key auth)
  *   POST /revoke            revoke an account (operator-key auth)
  *   POST /cursors/rebaseline  re-baseline an account's sync cursor to now (operator-key auth)
@@ -58,8 +59,9 @@ import type { LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
 import { handleCalendarWebhook } from './calendar-webhook.js';
-import { handleRead, handleReadStream } from './reader.js';
+import { handleAuthenticate, handleRead, handleReadStream } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
+import { loadReadKeyPair, type ReadKeyPair } from '../core/read-encrypt.js';
 
 export interface CollectorWorkerDeps {
   /** Store bundles; default: Firestore (writer = ingest SA, reader = reader SA). */
@@ -99,6 +101,24 @@ function htmlPage(title: string, body: string): Response {
 }
 
 export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
+  // The stored read-encryption pair (§11.2), loaded lazily and
+  // memoized per deposited value: key loading involves a WebCrypto
+  // import + a correspondence check, and the pair changes only
+  // when the operator rotates the secret bindings. An absent or
+  // malformed pair loads as undefined — encrypted requests then
+  // fail closed; plain reads are unaffected.
+  let keyPairMemo: { fingerprint: string; pair: Promise<ReadKeyPair | undefined> } | undefined;
+  function readKeyPair(secrets: { streamPrivateKey?: string; streamPublicKey?: string }) {
+    const fingerprint = `${secrets.streamPrivateKey ?? ''}|${secrets.streamPublicKey ?? ''}`;
+    if (!keyPairMemo || keyPairMemo.fingerprint !== fingerprint) {
+      keyPairMemo = {
+        fingerprint,
+        pair: loadReadKeyPair(secrets.streamPrivateKey, secrets.streamPublicKey),
+      };
+    }
+    return keyPairMemo.pair;
+  }
+
   function wiring(env: CollectorEnv) {
     const cfg = configFromEnv(env);
     const secrets = secretsFromEnv(env);
@@ -272,13 +292,28 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             },
           });
         }
+        case '/authenticate': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          return handleAuthenticate(request, {
+            cfg: w.cfg,
+            readerKeyStore: w.stores.reader.readerKeyStore,
+            clientTokenStore: w.stores.reader.clientTokenStore,
+            auditLog: w.stores.writer.auditLog,
+            tenantIds: [w.cfg.tenantId],
+            accountStub: w.accountStub,
+            readKeyPair: () => readKeyPair(w.secrets),
+            debugSyncErrors: debugSyncErrorsEnabled(env),
+          });
+        }
         case '/read': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           return handleRead(request, {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
+            clientTokenStore: w.stores.reader.clientTokenStore,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
+            readKeyPair: () => readKeyPair(w.secrets),
             debugSyncErrors: debugSyncErrorsEnabled(env),
           });
         }
@@ -287,8 +322,10 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           return handleReadStream(request, {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
+            clientTokenStore: w.stores.reader.clientTokenStore,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
+            readKeyPair: () => readKeyPair(w.secrets),
             debugSyncErrors: debugSyncErrorsEnabled(env),
           });
         }

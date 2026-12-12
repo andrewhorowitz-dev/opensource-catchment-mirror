@@ -13,6 +13,7 @@ import {
 } from '../auth/oauth.js';
 import { MemoryTokenRecordStore, type TokenRecordStore } from '../auth/token-vault.js';
 import { MemoryReaderKeyStore, type ReaderKeyStore } from '../host/reader-keys.js';
+import { MemoryClientTokenStore, type ClientTokenStore } from '../host/client-tokens.js';
 import type { StoreBundle } from '../host/stores.js';
 import { InMemoryTenantStore, type TenantStore } from './firestore.js';
 import { InMemoryCalendarStateStore, type CalendarStateStore } from './calendar-state.js';
@@ -24,6 +25,7 @@ export interface MemoryStores extends StoreBundle {
   registry: AccountRegistry;
   auditLog: AuditLog;
   readerKeyStore: ReaderKeyStore;
+  clientTokenStore: ClientTokenStore;
   calendarStateStore: CalendarStateStore;
 }
 
@@ -35,6 +37,7 @@ export function createMemoryStores(): MemoryStores {
     registry: new MemoryAccountRegistry(),
     auditLog: new MemoryAuditLog(),
     readerKeyStore: new MemoryReaderKeyStore(),
+    clientTokenStore: new MemoryClientTokenStore(),
     calendarStateStore: new InMemoryCalendarStateStore(),
   };
 }
