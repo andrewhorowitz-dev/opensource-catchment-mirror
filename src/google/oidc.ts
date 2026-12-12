@@ -6,7 +6,23 @@
  * service account's email are all verified on EVERY delivery before any
  * processing happens — an unauthenticated push endpoint would let
  * anyone inject fake history notifications.
+ *
+ * Verification runs on jose (the JOSE reference implementation):
+ * createRemoteJWKSet fetches and caches Google's signing keys and
+ * jwtVerify checks the signature and the iss/aud/exp claims. jose's
+ * error classes are mapped onto this module's OidcFailureReason
+ * taxonomy, so the push path's accept/reject behavior and error
+ * surfaces are exactly what they were with the hand-rolled verifier.
  */
+
+import {
+  createRemoteJWKSet,
+  customFetch,
+  decodeProtectedHeader,
+  errors as joseErrors,
+  jwtVerify,
+  type JWTPayload,
+} from 'jose';
 
 export type OidcFailureReason =
   | 'missing'
@@ -41,74 +57,71 @@ export interface PubSubOidcVerifierDeps {
 }
 
 const DEFAULT_CERTS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
-const VALID_ISSUERS = new Set(['https://accounts.google.com', 'accounts.google.com']);
+const VALID_ISSUERS = ['https://accounts.google.com', 'accounts.google.com'];
 
-function base64UrlDecode(segment: string): Uint8Array {
-  const base64 = segment.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-function parseJsonSegment(segment: string): Record<string, unknown> {
-  try {
-    const text = new TextDecoder().decode(base64UrlDecode(segment));
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed !== 'object' || parsed === null) throw new Error('not an object');
-    return parsed as Record<string, unknown>;
-  } catch {
-    throw new OidcVerificationError('malformed');
+/**
+ * Map a jose failure onto the failure taxonomy. The mapping preserves
+ * the hand-rolled verifier's outcomes case for case: key-lookup and
+ * certs-endpoint failures are 'unknown-kid' (the certs fetch failing
+ * was 'unknown-kid' before jose too), time-validity failures are
+ * 'expired', claim failures name their claim, and structural problems
+ * are 'malformed'.
+ */
+function toOidcError(error: unknown): OidcVerificationError {
+  if (error instanceof joseErrors.JWKSNoMatchingKey) {
+    return new OidcVerificationError('unknown-kid');
   }
+  if (error instanceof joseErrors.JWKSTimeout) {
+    return new OidcVerificationError('unknown-kid');
+  }
+  if (error instanceof joseErrors.JWTExpired) {
+    return new OidcVerificationError('expired');
+  }
+  if (error instanceof joseErrors.JWTClaimValidationFailed) {
+    if (error.claim === 'iss') return new OidcVerificationError('issuer');
+    if (error.claim === 'aud') return new OidcVerificationError('audience');
+    // nbf (and any residual exp claim failure): a time-validity
+    // rejection, reported in the taxonomy's time bucket.
+    if (error.claim === 'nbf' || error.claim === 'exp') {
+      return new OidcVerificationError('expired');
+    }
+    return new OidcVerificationError('malformed');
+  }
+  if (error instanceof joseErrors.JWSSignatureVerificationFailed) {
+    return new OidcVerificationError('signature');
+  }
+  if (error instanceof joseErrors.JOSEError && error.message.includes('JSON Web Key Set')) {
+    // The certs endpoint itself failed (non-200 or unparseable body):
+    // no key could be established, the pre-jose 'unknown-kid' outcome.
+    return new OidcVerificationError('unknown-kid');
+  }
+  return new OidcVerificationError('malformed');
 }
 
 export class PubSubOidcVerifier {
   private readonly audience: string;
   private readonly expectedEmail: string;
-  private readonly fetchImpl: typeof fetch | undefined;
-  private readonly certsUrl: string;
   private readonly now: () => number;
-  private cachedKeys: JsonWebKey[] | undefined;
+  private readonly getKey: ReturnType<typeof createRemoteJWKSet>;
 
   constructor(deps: PubSubOidcVerifierDeps) {
     this.audience = deps.audience;
     this.expectedEmail = deps.expectedEmail;
-    this.fetchImpl = deps.fetchFn;
-    this.certsUrl = deps.certsUrl ?? DEFAULT_CERTS_URL;
     this.now = deps.now ?? Date.now;
-  }
-
-  /**
-   * The fetch implementation, retrieved per call and then invoked
-   * as a BARE call — never as a method of this verifier. workerd's
-   * fetch throws "Illegal invocation" when its receiver is not the
-   * global object (the Nov 30, 2026 sync fault in the Gmail client;
-   * this verifier had the identical latent defect on the push
-   * path). Same idiom as the Firestore client.
-   */
-  private fetchFn(): typeof fetch {
-    return this.fetchImpl ?? fetch;
-  }
-
-  private async fetchKeys(): Promise<JsonWebKey[]> {
-    const response = await this.fetchFn()(this.certsUrl);
-    if (!response.ok) throw new OidcVerificationError('unknown-kid');
-    const data = (await response.json()) as { keys?: JsonWebKey[] };
-    this.cachedKeys = data.keys ?? [];
-    return this.cachedKeys;
-  }
-
-  private async findKey(kid: string): Promise<JsonWebKey> {
-    const keys = this.cachedKeys ?? (await this.fetchKeys());
-    const match = keys.find((key) => (key as { kid?: string }).kid === kid);
-    if (match) return match;
-    // Google rotates signing keys; a kid we have never seen may just be
-    // new. Refetch exactly once before giving up.
-    const refreshed = await this.fetchKeys();
-    const retried = refreshed.find((key) => (key as { kid?: string }).kid === kid);
-    if (!retried) throw new OidcVerificationError('unknown-kid');
-    return retried;
+    this.getKey = createRemoteJWKSet(new URL(deps.certsUrl ?? DEFAULT_CERTS_URL), {
+      // Preserve the pre-jose rotation contract exactly: on an
+      // unknown kid the certs are refetched exactly once before
+      // giving up. jose's default 30s refetch cooldown would skip
+      // that refetch, so it is pinned to 0; the JWKS cache age keeps
+      // jose's 10-minute default.
+      cooldownDuration: 0,
+      // The injected fetch is handed to jose as a bare function
+      // value; jose invokes it as a plain call, never as a method —
+      // workerd's fetch throws "Illegal invocation" when its
+      // receiver is not the global object (the Nov 30, 2026 fault
+      // class this verifier's predecessor guarded against by hand).
+      ...(deps.fetchFn ? { [customFetch]: deps.fetchFn } : {}),
+    });
   }
 
   async verify(authorization: string | null): Promise<{ email: string }> {
@@ -118,52 +131,47 @@ export class PubSubOidcVerifier {
     if (!authorization.startsWith('Bearer ')) {
       throw new OidcVerificationError('malformed');
     }
-    const parts = authorization.slice('Bearer '.length).split('.');
+    const token = authorization.slice('Bearer '.length);
+    const parts = token.split('.');
     if (parts.length !== 3 || parts.some((part) => part === '')) {
       throw new OidcVerificationError('malformed');
     }
-    const [headerSegment, payloadSegment, signatureSegment] = parts as [string, string, string];
 
-    const header = parseJsonSegment(headerSegment);
-    if (header['alg'] !== 'RS256' || typeof header['kid'] !== 'string') {
+    let header: { alg?: unknown; kid?: unknown };
+    try {
+      header = decodeProtectedHeader(token);
+    } catch {
       throw new OidcVerificationError('malformed');
     }
-    const claims = parseJsonSegment(payloadSegment);
+    // The algorithm is pinned to RS256 (here, and again in the
+    // jwtVerify options below) and a key id must be present —
+    // nothing about the algorithm is negotiated from token contents.
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string') {
+      throw new OidcVerificationError('malformed');
+    }
 
-    const jwk = await this.findKey(header['kid']);
-    let signatureValid = false;
+    let payload: JWTPayload;
     try {
-      const key = await crypto.subtle.importKey(
-        'jwk',
-        jwk,
-        { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-        false,
-        ['verify'],
-      );
-      signatureValid = await crypto.subtle.verify(
-        { name: 'RSASSA-PKCS1-v1_5' },
-        key,
-        base64UrlDecode(signatureSegment),
-        new TextEncoder().encode(`${headerSegment}.${payloadSegment}`),
-      );
+      const result = await jwtVerify(token, this.getKey, {
+        algorithms: ['RS256'],
+        issuer: VALID_ISSUERS,
+        audience: this.audience,
+        currentDate: new Date(this.now()),
+      });
+      payload = result.payload;
     } catch (error) {
-      if (error instanceof OidcVerificationError) throw error;
-      throw new OidcVerificationError('signature');
+      throw toOidcError(error);
     }
-    if (!signatureValid) throw new OidcVerificationError('signature');
 
-    if (typeof claims['iss'] !== 'string' || !VALID_ISSUERS.has(claims['iss'])) {
-      throw new OidcVerificationError('issuer');
-    }
-    if (claims['aud'] !== this.audience) {
-      throw new OidcVerificationError('audience');
-    }
-    if (typeof claims['exp'] !== 'number' || claims['exp'] * 1000 <= this.now()) {
+    // jose enforces exp only when the claim is present; the contract
+    // here requires it. A token with no usable exp is 'expired',
+    // exactly as the hand-rolled verifier treated it.
+    if (typeof payload['exp'] !== 'number' || payload['exp'] * 1000 <= this.now()) {
       throw new OidcVerificationError('expired');
     }
-    if (claims['email'] !== this.expectedEmail || claims['email_verified'] !== true) {
+    if (payload['email'] !== this.expectedEmail || payload['email_verified'] !== true) {
       throw new OidcVerificationError('email');
     }
-    return { email: claims['email'] };
+    return { email: payload['email'] };
   }
 }
