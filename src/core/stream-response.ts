@@ -66,6 +66,7 @@
 import { isReadContractError } from './errors.js';
 import type { ReadEncryption } from './read-encrypt.js';
 import type { StreamResult, StreamSink } from './stream-read.js';
+import type { StreamTerminalEvent } from './stream-stats.js';
 import type { CachedItem } from './types.js';
 
 /** One framed SSE event (a JSON payload is always a single line). */
@@ -94,6 +95,15 @@ export interface StreamResponseOptions {
    * byte-identical to the unencrypted framing.
    */
   encryption?: ReadEncryption;
+  /**
+   * Observability (§11.2 stream counters): the stream's single
+   * terminal report — invoked exactly once, when the stream's
+   * ending is known and before the stream closes: a done with its
+   * truthful reason, a follow's reconnect offer, or the
+   * slow-consumer drop. Awaited, but a failing callback never
+   * breaks the stream it observes.
+   */
+  onTerminal?: (event: StreamTerminalEvent) => void | Promise<void>;
 }
 
 /**
@@ -159,6 +169,15 @@ export function streamReadResponse(
       ),
   };
 
+  const reportTerminal = async (event: StreamTerminalEvent): Promise<void> => {
+    if (!opts.onTerminal) return;
+    try {
+      await opts.onTerminal(event);
+    } catch {
+      // The counter must never break the stream it observes.
+    }
+  };
+
   void (async () => {
     try {
       const result = await run(sink);
@@ -170,6 +189,11 @@ export function streamReadResponse(
           sseEvent('done', { kind: 'done', watermark: result.watermark, reason: result.reason }),
         );
       }
+      await reportTerminal(
+        result.outcome === 'reconnect'
+          ? { outcome: 'reconnect', reason: result.reason }
+          : { outcome: 'done', reason: result.reason },
+      );
     } catch (err) {
       if (stalled) {
         // Slow consumer: one best-effort closing event on a short
@@ -190,6 +214,7 @@ export function streamReadResponse(
             .catch(() => undefined),
           new Promise((resolve) => setTimeout(resolve, 1000)),
         ]);
+        await reportTerminal({ outcome: 'dropped', reason: 'error/slow-consumer' });
       } else {
         // A failure after the stream opened: the terminal done
         // carries the delivered watermark and reason
@@ -199,6 +224,7 @@ export function streamReadResponse(
         await writeRaw(
           sseEvent('done', { kind: 'done', watermark: deliveredWatermark, reason }),
         ).catch(() => undefined);
+        await reportTerminal({ outcome: 'done', reason });
       }
     } finally {
       // Close on a short leash too: with a dead consumer the queued

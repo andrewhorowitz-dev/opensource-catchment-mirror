@@ -6,6 +6,7 @@ import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.j
 import { ReadContractError, somethingWorse, workInProgress } from '../src/core/errors.js';
 import { StreamReadService, type StreamSink } from '../src/core/stream-read.js';
 import { streamReadResponse } from '../src/core/stream-response.js';
+import type { AccountStreamStats } from '../src/core/stream-stats.js';
 import type { CachedItem } from '../src/core/types.js';
 import { DEFAULT_COLLATION_POLICY } from '../src/core/collation.js';
 import type { CollectorConfig, CollectorEnv } from '../src/host/config.js';
@@ -940,6 +941,43 @@ describe('streaming read — end to end (Worker + account Object)', () => {
     expect(text).toContain('"id":"cal-primary:ev-1"');
     expect(text).toContain('event: done');
     expect(text).not.toContain('event: error');
+  });
+});
+
+describe('streaming read — stream counters on health (§11.2)', () => {
+  it('a completed mail stream lands on health as served + done/complete, counts only', async () => {
+    const ctx = await e2eSetup();
+    await e2eBind(ctx);
+    await ctx.runAlarm();
+
+    const first = await e2eStream(ctx, 'mail', 0);
+    expect(first.status).toBe(200);
+    const text1 = await first.text();
+    expect(text1).toContain('event: done');
+
+    const health = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/health', {
+        headers: { authorization: `Bearer ${ctx.readerKey}` },
+      }),
+      ctx.env,
+    );
+    expect(health.status).toBe(200);
+    const body = (await health.json()) as {
+      accounts: { accountId: string; streams?: AccountStreamStats }[];
+    };
+    const account = body.accounts.find((a) => a.accountId === SUB);
+    expect(account).toBeDefined();
+    expect(account!.streams).toBeDefined();
+    const streams = account!.streams as AccountStreamStats;
+    expect(Object.keys(streams).sort()).toEqual(['calendar', 'mail', 'notes', 'tasks']);
+    expect(streams.mail.served).toBe(1);
+    expect(streams.mail.done.complete).toBe(1);
+    expect(streams.mail.done.error).toBe(0);
+    expect(streams.mail.activeFollowers).toBe(0);
+    expect(streams.calendar.served).toBe(0);
+    // Counts only: no client IDs, no token material, no content
+    // (the 'token-expired' bucket name is a §11.2 reason label).
+    expect(JSON.stringify(streams)).not.toMatch(/client|session|subject|body/i);
   });
 });
 

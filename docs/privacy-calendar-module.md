@@ -34,7 +34,10 @@ delivered by the Google Calendar API under the read-only scope
   attendee email addresses, recurrence rules, and event status.
 - Per-calendar sync cursors (`syncToken`) and notification-channel
   registrations, and per-account health signals (last
-  successful/failed sync times, consecutive failure counts).
+  successful/failed sync times, consecutive failure counts, and
+  stream counters — per feed, streams served, how each ended, and
+  followers open; counts only, never client identities, token
+  material, or content).
 - OAuth refresh tokens, **envelope-encrypted** (per-tenant data
   key wrapped by an operator-held key-encryption key); only
   ciphertext is stored. Access tokens are minted in memory and
