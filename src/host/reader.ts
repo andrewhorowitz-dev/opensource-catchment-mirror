@@ -87,3 +87,92 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
   }
   return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
 }
+
+/**
+ * The streaming read (spec §11, Dec 12, 2026 addition): POST
+ * /read/stream {accountId, feed, since} → text/event-stream.
+ *
+ * Auth and the closed-cache refusal are IDENTICAL to handleRead —
+ * same key resolution, same single 401, same SOMETHING_WORSE refusal
+ * before anything opens. The account Object then either refuses
+ * pre-stream with the plain error JSON (mapped below exactly as
+ * handleRead maps it) or answers with the event stream, which this
+ * handler passes through untouched: the stream is the wait, so
+ * WORK_IN_PROGRESS never appears as a response here — a fill that
+ * outlives its timeout arrives as the stream's terminal error event.
+ */
+export async function handleReadStream(request: Request, deps: ReaderDeps): Promise<Response> {
+  const resolved = await resolveReaderKey(
+    deps.readerKeyStore,
+    deps.tenantIds,
+    request.headers.get('authorization'),
+  );
+  if (!resolved) return UNAUTHORIZED();
+  const { tenantId } = resolved;
+
+  if (!deps.cfg.ingestionEnabled) {
+    return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
+  }
+
+  const body = (await request.json().catch(() => ({}))) as {
+    feed?: FeedId;
+    accountId?: AccountId;
+    since?: number;
+    follow?: boolean;
+    thin?: boolean;
+  };
+  if (!body.feed || !body.accountId) {
+    return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+  }
+  // The watermark is epoch ms; anything unusable means "from the
+  // beginning" (0), never a hard failure — a consumer re-asking from
+  // 0 with dedupe by item id is always safe.
+  const since =
+    typeof body.since === 'number' && Number.isFinite(body.since) && body.since > 0
+      ? Math.floor(body.since)
+      : 0;
+
+  const stub = deps.accountStub(tenantId, body.accountId);
+  const res = await stub.fetch('https://do/read/stream', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      feed: body.feed,
+      since,
+      // Follow and thin are opt-in and forwarded only when asked
+      // for; the Object's stream stays open past catch-up only on
+      // follow: true, and projects items only on thin: true.
+      ...(body.follow === true ? { follow: true } : {}),
+      ...(body.thin === true ? { thin: true } : {}),
+    }),
+  });
+
+  const contentType = res.headers.get('content-type') ?? '';
+  if (contentType.includes('text/event-stream')) {
+    return new Response(res.body, {
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+      },
+    });
+  }
+
+  // Pre-stream refusal: the Object answered the plain error JSON;
+  // map it exactly as handleRead does.
+  const payload = (await res.json().catch(() => ({}))) as {
+    kind?: string;
+    code?: string;
+    debug?: string;
+  };
+  if (payload.code === 'WORK_IN_PROGRESS') {
+    return Response.json(
+      { kind: 'error', code: 'WORK_IN_PROGRESS' },
+      { status: 503, headers: { 'retry-after': '5' } },
+    );
+  }
+  if (deps.debugSyncErrors && typeof payload.debug === 'string') {
+    return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', debug: payload.debug }, { status: 503 });
+  }
+  return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' }, { status: 503 });
+}
