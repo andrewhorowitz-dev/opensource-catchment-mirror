@@ -17,6 +17,7 @@ import { stateTenantId, type AccountRegistry, type AccountRecord, type StateReco
 import type { AuditEvent, AuditLog } from '../auth/audit.js';
 import type { ReaderKeyRecord, ReaderKeyStore } from '../host/reader-keys.js';
 import { FEED_IDS, type CachedItem, type FeedId, type TenantId, type AccountId } from '../core/types.js';
+import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { itemPath, type TenantStore } from './firestore.js';
 import { importPKCS8, SignJWT } from 'jose';
 
@@ -111,6 +112,12 @@ export interface FirestoreClientDeps {
   saKeyJson?: string;
   fetchFn?: typeof fetch;
   now?: () => number;
+  /**
+   * Per-call fetch timeout in ms (spec §7) — applies to the
+   * document calls AND the service-account token exchange;
+   * defaults to DEFAULT_HTTP_TIMEOUT_MS.
+   */
+  timeoutMs?: number;
   /** Secret slot name reported in MissingSecretError. */
   slotName?: string;
   /** Pre-built client (used by createFirestoreStores overload). */
@@ -189,6 +196,8 @@ export class FirestoreClient {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
+      // Per-call timeout (spec §7), created per call.
+      signal: AbortSignal.timeout(this.deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`token endpoint failed: ${res.status} ${await res.text()}`);
@@ -212,6 +221,10 @@ export class FirestoreClient {
     const token = await this.getAccessToken();
     const res = await this.fetchFn()(url, {
       ...init,
+      // Per-call timeout (spec §7), created per call; the token
+      // fetch above carries its own signal, so this budget
+      // measures the document call only.
+      signal: AbortSignal.timeout(this.deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS),
       headers: {
         ...(init.headers as Record<string, string> | undefined),
         Authorization: `Bearer ${token}`,

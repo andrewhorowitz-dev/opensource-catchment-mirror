@@ -26,6 +26,7 @@ function cfg(ingestionEnabled = true): CollectorConfig {
     pullBatchSize: 50,
     pullMaxRecords: 150,
     pullSubBatchPauseMs: 1000,
+    httpTimeoutMs: 10_000,
     mailRetentionMs: 30 * 24 * 60 * 60 * 1000,
   };
 }

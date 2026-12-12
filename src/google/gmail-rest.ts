@@ -18,6 +18,7 @@ import {
   type WatchState,
 } from '../feeds/mail/gmail-client.js';
 import { TokenBucket } from '../feeds/mail/throttle.js';
+import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 
 /**
  * Gmail's published per-call quota costs (units). Every call is
@@ -87,6 +88,12 @@ export interface RestGmailClientDeps {
   pullMaxRecords?: number;
   /** Pause between sub-batches of one pull, in ms; defaults to DEFAULT_PULL_SUBBATCH_PAUSE_MS. */
   subBatchPauseMs?: number;
+  /**
+   * Per-call fetch timeout in ms (spec §7); defaults to
+   * DEFAULT_HTTP_TIMEOUT_MS. The signal is created per call and
+   * covers the fetch only — never the pacer wait before it.
+   */
+  timeoutMs?: number;
   /** Sleep implementation for the sub-batch pause; injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -115,6 +122,7 @@ export class RestGmailClient implements GmailClient {
   private readonly pullBatchSize: number;
   private readonly pullMaxRecords: number;
   private readonly subBatchPauseMs: number;
+  private readonly timeoutMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(deps: RestGmailClientDeps) {
@@ -125,6 +133,7 @@ export class RestGmailClient implements GmailClient {
     this.pullBatchSize = deps.pullBatchSize ?? DEFAULT_PULL_BATCH_SIZE;
     this.pullMaxRecords = deps.pullMaxRecords ?? DEFAULT_PULL_MAX_RECORDS;
     this.subBatchPauseMs = deps.subBatchPauseMs ?? DEFAULT_PULL_SUBBATCH_PAUSE_MS;
+    this.timeoutMs = deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -156,7 +165,17 @@ export class RestGmailClient implements GmailClient {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${await this.accessToken()}`,
     };
-    const requestInit: RequestInit = { method: init?.method ?? 'GET', headers };
+    const requestInit: RequestInit = {
+      method: init?.method ?? 'GET',
+      headers,
+      // Per-call timeout (spec §7): created here, at the fetch,
+      // so the budget measures upstream latency only — the pacer
+      // acquire and the token fetch above are not charged to it.
+      // An abort rejects with a TimeoutError, which propagates
+      // raw (never wrapped as GmailApiError, so it cannot be
+      // misread as a provider refusal or a dead cursor).
+      signal: AbortSignal.timeout(this.timeoutMs),
+    };
     if (init?.body !== undefined) {
       headers['Content-Type'] = 'application/json';
       requestInit.body = JSON.stringify(init.body);

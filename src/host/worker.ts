@@ -105,11 +105,13 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           projectId: cfg.projectId,
           saKeyJson: secrets.ingestSaKeyJson,
           slotName: 'CM_INGEST_SA_KEY',
+          timeoutMs: cfg.httpTimeoutMs,
         });
         const reader = createFirestoreStores({
           projectId: cfg.projectId,
           saKeyJson: secrets.readerSaKeyJson,
           slotName: 'CM_READER_SA_KEY',
+          timeoutMs: cfg.httpTimeoutMs,
         });
         return { writer, reader };
       })();
@@ -117,7 +119,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       clientId: cfg.oauthClientId,
       ...(secrets.oauthClientSecret ? { clientSecret: secrets.oauthClientSecret } : {}),
       redirectUri: redirectUri(cfg),
-      http: overrides.oauthHttp ?? fetchGoogleOAuthHttp(),
+      http: overrides.oauthHttp ?? fetchGoogleOAuthHttp(fetch, cfg.httpTimeoutMs),
     });
     const vault = new TokenVault({
       store: stores.writer.tokenStore,

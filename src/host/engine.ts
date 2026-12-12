@@ -89,6 +89,7 @@ export function buildAccountEngine(deps: {
     pullBatchSize: cfg.pullBatchSize,
     pullMaxRecords: cfg.pullMaxRecords,
     subBatchPauseMs: cfg.pullSubBatchPauseMs,
+    timeoutMs: cfg.httpTimeoutMs,
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
   });
   const mail = new MailModule({
