@@ -1747,7 +1747,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     // The operator rotates the pair: the deposited public key
     // changes under the open encrypted stream.
     const rotated = await generatePair();
-    ctx.doEnv.CM_STREAM_PRIVATE_KEY = rotated.privateB64;
+    ctx.doEnv.CM_STREAM_PRIVATE_KEY = rotated.privateB64; // gitleaks:allow — test-generated pair, rotated in-memory only
     ctx.doEnv.CM_STREAM_PUBLIC_KEY = rotated.publicB64;
     const text = await res.text();
     const events = parseSse(text);
