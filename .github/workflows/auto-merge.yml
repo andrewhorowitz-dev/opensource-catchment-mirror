@@ -1,5 +1,14 @@
 name: Enable Auto-Merge
 
+# Thin caller — there is NO arming logic in this file, by design.
+# The real logic and the central exceptions list live once in fleet-kit
+# (auto-merge/arm-auto-merge.sh + auto-merge/exceptions.txt), and this
+# file only forwards the pull_request event to fleet-kit's reusable
+# workflow — the same caller shape the fleet's Repo Guard workflows use.
+# KIT_TOKEN is the same read-only fleet-kit token the Repo Guard
+# caller passes. A repo named in fleet-kit's exceptions list gets a
+# green no-op run here: its auto-merge is never armed.
+
 on:
   pull_request:
     types:
@@ -13,10 +22,6 @@ permissions:
 
 jobs:
   enable-auto-merge:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Enable auto-merge for PR
-        run: gh pr merge --auto --squash "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    uses: andrewlabresearchstudio/fleet-kit/.github/workflows/auto-merge.yml@main
+    secrets:
+      KIT_TOKEN: ${{ secrets.KIT_TOKEN }}
