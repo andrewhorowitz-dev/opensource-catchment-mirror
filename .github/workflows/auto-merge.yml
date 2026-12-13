@@ -5,8 +5,9 @@ name: Enable Auto-Merge
 # (auto-merge/arm-auto-merge.sh + auto-merge/exceptions.txt), and this
 # file only forwards the pull_request event to fleet-kit's reusable
 # workflow — the same caller shape the fleet's Repo Guard workflows use.
-# KIT_TOKEN is the same read-only fleet-kit token the Repo Guard
-# caller passes. A repo named in fleet-kit's exceptions list gets a
+# The caller maps the repo's FLEET_KIT_READ_TOKEN secret into the
+# kit's KIT_TOKEN parameter (the same read-only fleet-kit token the
+# Repo Guard caller passes). A repo named in fleet-kit's exceptions list gets a
 # green no-op run here: its auto-merge is never armed.
 
 on:
@@ -24,4 +25,4 @@ jobs:
   enable-auto-merge:
     uses: andrewlabresearchstudio/fleet-kit/.github/workflows/auto-merge.yml@main
     secrets:
-      KIT_TOKEN: ${{ secrets.KIT_TOKEN }}
+      KIT_TOKEN: ${{ secrets.FLEET_KIT_READ_TOKEN }}
