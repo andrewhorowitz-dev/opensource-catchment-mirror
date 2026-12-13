@@ -77,7 +77,17 @@ describe('ConnectFlow (§4)', () => {
 
   it('invite codec rejects a code with a flipped character', async () => {
     const { invites, invite } = await setup();
-    const tampered = invite.slice(0, -1) + (invite.endsWith('A') ? 'B' : 'A');
+    // Flip the FIRST character of the signature segment: every bit of a
+    // leading base64url character is significant, so the tamper always
+    // changes the decoded signature and the rejection is deterministic.
+    // Flipping the LAST character was flaky (issue #57): a 32-byte
+    // signature encodes to 43 base64url characters whose final character
+    // carries 2 padding bits, so an A<->B flip there was a no-op for
+    // ~1 in 16 generated codes and verify() accepted the "tampered" code.
+    const dot = invite.indexOf('.');
+    const sigFirst = invite.charAt(dot + 1);
+    const tampered =
+      invite.slice(0, dot + 1) + (sigFirst === 'A' ? 'B' : 'A') + invite.slice(dot + 2);
     await expect(invites.verify(tampered)).resolves.toBeNull();
   });
 
