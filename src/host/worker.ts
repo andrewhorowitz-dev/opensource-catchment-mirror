@@ -59,6 +59,7 @@ import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js'
 import {
   buildHealth,
   type AccountCollationHealth,
+  type AccountConfigHealth,
   type AccountStreamStats,
   type BufferStatsView,
   type SyncPauseState,
@@ -366,6 +367,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 pause?: SyncPauseState | null;
                 usage?: UsageView;
                 bufferStats?: BufferStatsView;
+                config?: AccountConfigHealth;
                 collation?: AccountCollationHealth;
                 streams?: AccountStreamStats;
                 recentTombstones?: { id: string; at: number }[];

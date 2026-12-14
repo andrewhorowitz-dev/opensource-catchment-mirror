@@ -55,6 +55,27 @@ export interface AccountCollationHealth {
   log: CollationLogEntry[];
 }
 
+/**
+ * The account's config-coherence state as carried on the health
+ * surface (§10.5): the verdict the account Object's sync gate
+ * acts on, served from the Object's cached config-state record.
+ * `cachedFingerprint` is the fingerprint the standing verdict
+ * was stored under (null when the probe found the cache cold);
+ * `currentFingerprint` is what the effective config hashes to
+ * now; `changed` is true when the probe itself found the two
+ * apart and refreshed the cache — a var change or a deploy made
+ * visible, and the signal the deploy verification checks key
+ * on. Invariant names and relational details only, never
+ * values, like everything on this surface.
+ */
+export interface AccountConfigHealth {
+  cachedFingerprint: string | null;
+  currentFingerprint: string;
+  changed: boolean;
+  hardFailures: ConfigIssue[];
+  warnings: ConfigIssue[];
+}
+
 export interface AccountHealth {
   accountId: AccountId;
   email: string;
@@ -99,6 +120,14 @@ export interface AccountHealth {
    * is the buffer's justification, readable at a glance.
    */
   bufferStats?: BufferStatsView;
+  /**
+   * The account's config-coherence state (§10.5) — present when
+   * the probe reports it: the cached verdict's fingerprint, the
+   * effective config's current fingerprint, whether the probe
+   * found them apart (and refreshed the cache), and the
+   * verdict's hard failures and warnings.
+   */
+  config?: AccountConfigHealth;
   /**
    * The account's collation scheduler state (§10.5) — present
    * when the probe reports it: the current pull window, the
@@ -200,6 +229,7 @@ export interface HealthDeps {
     pause?: SyncPauseState | null;
     usage?: UsageView;
     bufferStats?: BufferStatsView;
+    config?: AccountConfigHealth;
     collation?: AccountCollationHealth;
     streams?: AccountStreamStats;
     recentTombstones?: TombstoneRecord[];
@@ -240,6 +270,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         ...(probeResult.pause ? { pause: probeResult.pause } : {}),
         ...(probeResult.usage !== undefined ? { usage: probeResult.usage } : {}),
         ...(probeResult.bufferStats !== undefined ? { bufferStats: probeResult.bufferStats } : {}),
+        ...(probeResult.config !== undefined ? { config: probeResult.config } : {}),
         ...(probeResult.collation !== undefined ? { collation: probeResult.collation } : {}),
         ...(probeResult.streams !== undefined ? { streams: probeResult.streams } : {}),
         ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0

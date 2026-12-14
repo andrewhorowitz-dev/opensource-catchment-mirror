@@ -111,6 +111,7 @@ const DEBUG_AUTO_KEY = 'debug-auto';
 const PAUSE_KEY = 'sync-pause';
 const USAGE_KEY = 'usage-counters';
 const BUFFER_STATS_KEY = 'buffer-stats';
+const CONFIG_STATE_KEY = 'config-state';
 
 /**
  * The interval at which the full reconciliation (watch renewal +
@@ -337,6 +338,46 @@ export interface SyncPauseState {
   code: string;
   /** When the pause engaged (epoch ms) — the incident start. */
   since: number;
+}
+
+/**
+ * One config-coherence finding as cached in the config-state
+ * record (§10.5): the invariant's stable name and its relational
+ * detail — the same shape validateConfig returns (host config
+ * layer), carried here structurally so the coordinator never
+ * imports the host layer. Names and details only, never values.
+ */
+export interface ConfigStateIssue {
+  invariant: string;
+  detail: string;
+}
+
+/**
+ * The cached config-coherence verdict (§10.5, Dec 14, 2026):
+ * the effective config's fingerprint and the validation
+ * verdict computed under it, stored in this Object's
+ * coordination storage. The sync gate and the health surface
+ * read this record instead of re-running the cross-field pass
+ * on every call: the fingerprint is recomputed per call (a
+ * hash — cheap), and only a fingerprint that differs from the
+ * cached one triggers a fresh validation and a store. A var
+ * change or a deploy therefore shows up exactly once as a
+ * refresh, and the record names what it changed FROM
+ * (previousFingerprint) — the signal the deploy verification
+ * checks key on. checkedAt is when the standing verdict was
+ * computed (epoch ms).
+ */
+export interface ConfigStateCache {
+  /** Fingerprint of the effective config the verdict was computed under. */
+  fingerprint: string;
+  /** The fingerprint this record replaced, or null when the cache was cold. */
+  previousFingerprint: string | null;
+  /** Hard failures in the cached verdict: sync refuses while any stand. */
+  hard: ConfigStateIssue[];
+  /** Soft warnings in the cached verdict. */
+  soft: ConfigStateIssue[];
+  /** When the cached verdict was computed (epoch ms). */
+  checkedAt: number;
 }
 
 /** The daily Firestore budget the usage view is measured against (§10.7). */
@@ -763,6 +804,16 @@ export class AccountCoordinator {
     return false;
   }
 
+  /** The cached config-coherence verdict (§10.5), or null when the cache is cold. */
+  async getConfigState(): Promise<ConfigStateCache | null> {
+    return (await this.storage.get<ConfigStateCache>(CONFIG_STATE_KEY)) ?? null;
+  }
+
+  /** Store the config-coherence verdict (§10.5) under its fingerprint. */
+  async putConfigState(state: ConfigStateCache): Promise<void> {
+    await this.storage.put(CONFIG_STATE_KEY, state);
+  }
+
   /** The standing hard-class pause (§10.7), or null when the account is not paused. */
   async getSyncPause(): Promise<SyncPauseState | null> {
     return (await this.storage.get<SyncPauseState>(PAUSE_KEY)) ?? null;
@@ -1028,6 +1079,7 @@ export class AccountCoordinator {
       await this.storage.delete(PAUSE_KEY);
       await this.storage.delete(USAGE_KEY);
       await this.storage.delete(BUFFER_STATS_KEY);
+      await this.storage.delete(CONFIG_STATE_KEY);
     });
   }
 }

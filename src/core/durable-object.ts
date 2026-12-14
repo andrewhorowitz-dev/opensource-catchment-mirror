@@ -56,7 +56,12 @@
  * notification or an operator action to (re)start.
  */
 
-import { AccountCoordinator, RECONCILE_INTERVAL_MS, type KeyValueStorage } from './coordinator.js';
+import {
+  AccountCoordinator,
+  RECONCILE_INTERVAL_MS,
+  type ConfigStateCache,
+  type KeyValueStorage,
+} from './coordinator.js';
 import { collationJitterMs, probeDueAt } from './collation.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
@@ -79,11 +84,13 @@ import { buildAccountEngine, type AccountEngine } from '../host/engine.js';
 import type { StoreBundle } from '../host/stores.js';
 import { fetchGoogleOAuthHttp } from '../host/google-http.js';
 import {
+  configFingerprint,
   configFromEnv,
   redirectUri,
   secretsFromEnv,
   validateConfig,
   type CollectorEnv,
+  type ConfigValidation,
 } from '../host/config.js';
 import { createFirestoreStores } from '../store/firestore-rest.js';
 import { isClientSessionLive } from '../host/client-tokens.js';
@@ -422,6 +429,61 @@ export class AccountSyncDO implements DurableObject {
   }
 
   /**
+   * The config-coherence verdict this Object acts on (§10.5):
+   * the cached verdict from the coordinator's config-state
+   * record, refreshed only when the effective config's
+   * fingerprint has moved. The fingerprint is recomputed on
+   * every call — it is a hash of the effective config, cheap by
+   * design — and compared against the cached record: a match
+   * serves the stored verdict without re-running the
+   * cross-field pass; a mismatch (a var change, a deploy)
+   * recomputes the verdict, stores it with the fingerprint it
+   * replaced, and reports the change, so the health surface can
+   * name the drift and the deploy verification checks can key
+   * on it. A cold cache computes and stores, reporting no
+   * change — there was no prior config to change FROM. The
+   * resolution never throws on the config's account:
+   * validateConfig is pure and total, and a storage failure
+   * propagates like any other coordination failure.
+   */
+  private async configValidation(): Promise<{
+    validation: ConfigValidation;
+    cachedFingerprint: string | null;
+    currentFingerprint: string;
+    changed: boolean;
+  }> {
+    const cfg = configFromEnv(this.env);
+    const currentFingerprint = configFingerprint(cfg);
+    const cached: ConfigStateCache | null = await this.coordinator.getConfigState();
+    if (cached !== null && cached.fingerprint === currentFingerprint) {
+      return {
+        validation: {
+          fingerprint: cached.fingerprint,
+          hard: cached.hard,
+          soft: cached.soft,
+        },
+        cachedFingerprint: cached.fingerprint,
+        currentFingerprint,
+        changed: false,
+      };
+    }
+    const validation = validateConfig(cfg);
+    await this.coordinator.putConfigState({
+      fingerprint: validation.fingerprint,
+      previousFingerprint: cached?.fingerprint ?? null,
+      hard: validation.hard,
+      soft: validation.soft,
+      checkedAt: Date.now(),
+    });
+    return {
+      validation,
+      cachedFingerprint: cached?.fingerprint ?? null,
+      currentFingerprint,
+      changed: cached !== null,
+    };
+  }
+
+  /**
    * The single choke point for automatic sync attempts. Every
    * trigger path — direct-call /sync, the collation alarm, read
    * fills — consults this gate before any engine work. The checks
@@ -459,9 +521,13 @@ export class AccountSyncDO implements DurableObject {
     // Config coherence (Dec 14, 2026): a hard cross-field
     // failure refuses every sync at this same choke point —
     // fail closed — until the operator fixes the config. The
-    // failures themselves are named on /health; reads are not
-    // gated here and keep serving the cache.
-    if (validateConfig(cfg).hard.length > 0) {
+    // verdict is the coordinator's cached one (§10.5): the
+    // gate consults the cache and refreshes it only when the
+    // config's fingerprint has moved, so a fixed config is
+    // picked up on the very next gate call. The failures
+    // themselves are named on /health; reads are not gated
+    // here and keep serving the cache.
+    if ((await this.configValidation()).validation.hard.length > 0) {
       return { allowed: false, reason: 'config-invalid', retryAt: null };
     }
     if (!cfg.ingestionEnabled) {
@@ -655,6 +721,22 @@ export class AccountSyncDO implements DurableObject {
           // usage section — the cheap layer's ratio against the
           // metered layer it protects.
           const bufferStats = await this.coordinator.getBufferStats();
+          // The config-coherence state (§10.5): the cached
+          // verdict this Object's gate acts on, the fingerprint
+          // it was stored under, the fingerprint the effective
+          // config hashes to now, and whether this very read
+          // found the two apart and refreshed the cache — the
+          // drift signal the deploy verification checks key
+          // on. Invariant names and relational details only,
+          // like everything on this surface.
+          const configState = await this.configValidation();
+          const config = {
+            cachedFingerprint: configState.cachedFingerprint,
+            currentFingerprint: configState.currentFingerprint,
+            changed: configState.changed,
+            hardFailures: configState.validation.hard,
+            warnings: configState.validation.soft,
+          };
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
@@ -668,6 +750,7 @@ export class AccountSyncDO implements DurableObject {
             ...(pause !== null ? { pause } : {}),
             usage,
             bufferStats,
+            config,
             collation: {
               windowMs: collationState.windowMs,
               nextPullAt: collationState.nextPullAt,
