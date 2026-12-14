@@ -36,6 +36,7 @@ describe('collation policy transitions', () => {
       manualHold: false,
       lastReconcileAt: null,
       consecutiveErrors: 0,
+      consecutiveSuccesses: 0,
       pendingNotificationAt: null,
       lastNotificationAt: null,
       lastPullAt: null,
@@ -94,11 +95,11 @@ describe('collation policy transitions', () => {
     expect(second.state.consecutiveErrors).toBe(2);
 
     const recovered = applyPullSuccess(second.state, NOW, DEFAULT_COLLATION_POLICY);
-    expect(recovered.state.windowMs).toBe(75 * SECOND);
+    expect(recovered.state.windowMs).toBe(70 * SECOND);
     expect(recovered.state.consecutiveErrors).toBe(0);
 
     const again = applyPullFailure(recovered.state, NOW, DEFAULT_COLLATION_POLICY);
-    expect(again.state.windowMs).toBe(105 * SECOND);
+    expect(again.state.windowMs).toBe(100 * SECOND);
     expect(again.state.consecutiveErrors).toBe(1);
   });
 
@@ -125,16 +126,19 @@ describe('collation policy transitions', () => {
     expect(second.state.windowMs).toBe(70 * SECOND);
   });
 
-  it('each successful pull steps the window down by 10 seconds, never below the floor', () => {
+  it('each successful pull steps the window down by the growing recovery step, never below the floor', () => {
+    // Default policy (recovery ratio 1.2, base step 15s): −15s, then −18s, then −22s (rounded).
     const raised: CollationState = {
       ...initialCollationState(),
       windowMs: 35 * SECOND,
     };
     const first = applyPullSuccess(raised, NOW, DEFAULT_COLLATION_POLICY);
-    expect(first.state.windowMs).toBe(25 * SECOND);
+    expect(first.state.windowMs).toBe(20 * SECOND);
+    expect(first.state.consecutiveSuccesses).toBe(1);
 
     const second = applyPullSuccess(first.state, NOW + 25 * SECOND, DEFAULT_COLLATION_POLICY);
-    expect(second.state.windowMs).toBe(15 * SECOND);
+    expect(second.state.windowMs).toBe(10 * SECOND);
+    expect(second.state.consecutiveSuccesses).toBe(2);
 
     const third = applyPullSuccess(second.state, NOW + 40 * SECOND, DEFAULT_COLLATION_POLICY);
     expect(third.state.windowMs).toBe(10 * SECOND);
@@ -142,6 +146,57 @@ describe('collation policy transitions', () => {
     const atFloor = applyPullSuccess(third.state, NOW + 50 * SECOND, DEFAULT_COLLATION_POLICY);
     expect(atFloor.state.windowMs).toBe(10 * SECOND);
     expect(atFloor.entries).toEqual([]);
+  });
+
+  it('a non-default recovery ratio scales each consecutive success step', () => {
+    const policy = { ...DEFAULT_COLLATION_POLICY, recoveryGrowthRatio: 3 };
+    const raised: CollationState = {
+      ...initialCollationState(policy),
+      windowMs: 400 * SECOND,
+    };
+
+    const first = applyPullSuccess(raised, NOW, policy);
+    expect(first.state.windowMs).toBe(385 * SECOND);
+
+    const second = applyPullSuccess(first.state, NOW, policy);
+    expect(second.state.windowMs).toBe(340 * SECOND);
+
+    const third = applyPullSuccess(second.state, NOW, policy);
+    expect(third.state.windowMs).toBe(205 * SECOND);
+  });
+
+  it('a recovery ratio of 1 keeps the recovery step flat', () => {
+    const policy = { ...DEFAULT_COLLATION_POLICY, recoveryGrowthRatio: 1 };
+    const raised: CollationState = {
+      ...initialCollationState(policy),
+      windowMs: 35 * SECOND,
+    };
+
+    const first = applyPullSuccess(raised, NOW, policy);
+    expect(first.state.windowMs).toBe(20 * SECOND);
+
+    const second = applyPullSuccess(first.state, NOW, policy);
+    expect(second.state.windowMs).toBe(10 * SECOND);
+  });
+
+  it('a failed pull resets the consecutive-success count to the base step', () => {
+    // Default policy (recovery ratio 1.2, base step 15s): −15s, then −18s.
+    const raised: CollationState = {
+      ...initialCollationState(),
+      windowMs: 100 * SECOND,
+    };
+    const first = applyPullSuccess(raised, NOW, DEFAULT_COLLATION_POLICY);
+    const second = applyPullSuccess(first.state, NOW, DEFAULT_COLLATION_POLICY);
+    expect(second.state.windowMs).toBe(67 * SECOND);
+    expect(second.state.consecutiveSuccesses).toBe(2);
+
+    const failed = applyPullFailure(second.state, NOW, DEFAULT_COLLATION_POLICY);
+    expect(failed.state.consecutiveSuccesses).toBe(0);
+
+    const recovered = applyPullSuccess(failed.state, NOW, DEFAULT_COLLATION_POLICY);
+    expect(recovered.state.consecutiveSuccesses).toBe(1);
+    // Back at the base recovery step (−15s), not the grown −18s.
+    expect(recovered.state.windowMs).toBe(failed.state.windowMs - 15 * SECOND);
   });
 
   it('every window change is appended to the collation log', async () => {
@@ -152,7 +207,7 @@ describe('collation policy transitions', () => {
 
     expect(await coordinator.getCollationLog()).toEqual([
       { at: NOW, kind: 'window-up', fromMs: 10 * SECOND, toMs: 40 * SECOND },
-      { at: NOW, kind: 'window-down', fromMs: 40 * SECOND, toMs: 30 * SECOND },
+      { at: NOW, kind: 'window-down', fromMs: 40 * SECOND, toMs: 25 * SECOND },
     ]);
   });
 
@@ -343,6 +398,7 @@ describe('collation configuration fallback', () => {
       CM_COLLATE_ERROR_STEP_SECONDS: '45',
       CM_COLLATE_ERROR_GROWTH_RATIO: '3',
       CM_COLLATE_RECOVERY_STEP_SECONDS: '5',
+      CM_COLLATE_RECOVERY_GROWTH_RATIO: '2',
       CM_COLLATE_MAX_WINDOW_HOURS: '3',
       CM_COLLATE_PROBE_AFTER_HOURS: '2',
       CM_COLLATE_JITTER_MAX_SECONDS: '7',
@@ -357,6 +413,7 @@ describe('collation configuration fallback', () => {
       errorStepMs: 45 * SECOND,
       errorGrowthRatio: 3,
       recoveryStepMs: 5 * SECOND,
+      recoveryGrowthRatio: 2,
       maxWindowMs: 3 * HOUR,
       probeAfterMs: 2 * HOUR,
       jitterMaxMs: 7 * SECOND,
@@ -373,6 +430,7 @@ describe('collation configuration fallback', () => {
       CM_COLLATE_ERROR_STEP_SECONDS: '-3',
       CM_COLLATE_ERROR_GROWTH_RATIO: '0',
       CM_COLLATE_RECOVERY_STEP_SECONDS: '1.5',
+      CM_COLLATE_RECOVERY_GROWTH_RATIO: '0',
       CM_COLLATE_MAX_WINDOW_HOURS: '',
       CM_COLLATE_PROBE_AFTER_HOURS: 'soon',
       CM_COLLATE_JITTER_MAX_SECONDS: '-1',
@@ -392,6 +450,8 @@ describe('collation configuration fallback', () => {
   it('a fractional growth ratio is honored and a non-numeric one falls back', () => {
     expect(configFromEnv({ CM_COLLATE_ERROR_GROWTH_RATIO: '2.5' }).collation.errorGrowthRatio).toBe(2.5);
     expect(configFromEnv({ CM_COLLATE_ERROR_GROWTH_RATIO: 'double' }).collation.errorGrowthRatio).toBe(1.5);
+    expect(configFromEnv({ CM_COLLATE_RECOVERY_GROWTH_RATIO: '1.1' }).collation.recoveryGrowthRatio).toBe(1.1);
+    expect(configFromEnv({ CM_COLLATE_RECOVERY_GROWTH_RATIO: 'double' }).collation.recoveryGrowthRatio).toBe(1.2);
   });
 
   it('a fractional cursor max age of 0.5 hours is honored as 30 minutes', () => {
@@ -502,12 +562,12 @@ describe('mail pulls under collation', () => {
     const result = await mail.sync(CTX);
 
     expect(result).toMatchObject({ upserted: 0, deleted: 0, rebaselined: false });
-    expect((await coordinator.getCollationState()).windowMs).toBe(30 * SECOND);
+    expect((await coordinator.getCollationState()).windowMs).toBe(25 * SECOND);
     expect((await coordinator.getCollationLog()).at(-1)).toEqual({
       at: NOW,
       kind: 'window-down',
       fromMs: 40 * SECOND,
-      toMs: 30 * SECOND,
+      toMs: 25 * SECOND,
     });
   });
 
@@ -538,7 +598,7 @@ describe('mail pulls under collation', () => {
     const result = await mail.sync(CTX);
 
     expect(result).toMatchObject({ upserted: 1, deleted: 0, rebaselined: false });
-    expect((await coordinator.getCollationState()).windowMs).toBe(30 * SECOND);
+    expect((await coordinator.getCollationState()).windowMs).toBe(25 * SECOND);
   });
 
   it('the configured cursor cap is still enforced under collation', async () => {
