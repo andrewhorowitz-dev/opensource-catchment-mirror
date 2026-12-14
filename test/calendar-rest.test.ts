@@ -92,6 +92,10 @@ describe('RestCalendarClient', () => {
     expect(url.searchParams.get('timeMin')).toBe(new Date(1000).toISOString());
     expect(url.searchParams.get('timeMax')).toBe(new Date(2000).toISOString());
     expect(url.searchParams.get('showDeleted')).toBe('true');
+    // Google rejects orderBy=startTime with singleEvents=false;
+    // the window request must not carry an ordering.
+    expect(url.searchParams.get('orderBy')).toBeNull();
+    expect(url.searchParams.get('singleEvents')).toBe('false');
     expect(result.nextSyncToken).toBe('tok-window');
     // A cancelled event without start/end falls back to its
     // cancellation time for both bounds (tombstone retention clock).

@@ -273,7 +273,10 @@ export class RestCalendarClient implements CalendarClient {
     const params = new URLSearchParams();
     params.set('timeMin', new Date(timeMin).toISOString());
     params.set('timeMax', new Date(timeMax).toISOString());
-    params.set('orderBy', 'startTime');
+    // No orderBy: Google rejects orderBy=startTime together with
+    // singleEvents=false (400 "The requested ordering is not
+    // available for the particular query"), and nothing downstream
+    // depends on the window arriving sorted.
     params.set('singleEvents', 'false');
     // Cancelled events inside the window must arrive too, so a
     // re-sync reconciles deletions instead of leaving ghosts.
