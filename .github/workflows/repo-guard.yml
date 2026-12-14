@@ -14,4 +14,6 @@ permissions:
 jobs:
   repo-guard:
     uses: andrewhorowitz-dev/.github/.github/workflows/repo-guard.yml@main
+    with:
+      install-presidio: true
     secrets: inherit
