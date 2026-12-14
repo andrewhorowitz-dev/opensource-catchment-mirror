@@ -24,7 +24,12 @@ import type { FeedState, TenantId } from '../core/types.js';
 export type { FeedState } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
 import { DEFAULT_DEBUG_AUTO_POLICY, type DebugAutoPolicy } from '../core/coordinator.js';
-import { DAY_MS, MAIL_RETENTION_DEFAULT_MS, RETENTION_DEFAULTS_MS } from '../core/retention.js';
+import {
+  DAY_MS,
+  MAIL_RETENTION_DEFAULT_MS,
+  RETENTION_CEILINGS_MS,
+  RETENTION_DEFAULTS_MS,
+} from '../core/retention.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
 import { CALENDAR_WINDOW_EDGE_DEFAULT_MS } from '../feeds/calendar/calendar.js';
@@ -159,10 +164,11 @@ export interface CollectorConfig {
    * Calendar retention (spec §13.2) in milliseconds: cached
    * calendar events — tombstones included — are trimmed once they
    * are this far past their end. From CM_CALENDAR_RETENTION_DAYS
-   * (whole days); falls back to the §13.2 default (7 days, which
-   * is also the system-max ceiling: a host may configure lower,
-   * never higher, and an over-ceiling value fails loudly at
-   * engine construction like any invalid policy, §13.1).
+   * (whole days); falls back to the §13.2 module default (7 days).
+   * There is no system-max ceiling for calendar (ruled Dec 12,
+   * 2026 — see retention.ts); the ruled 30 days is host
+   * configuration, and validateConfig below checks the value
+   * against the ceilings table like any other.
    */
   calendarRetentionMs: number;
   /**
@@ -509,6 +515,264 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
       .filter((id) => id.length > 0),
     clientTokenTtlMs: parseBoundedInt(env.CM_CLIENT_TOKEN_TTL_MINUTES, 60, 1) * 60_000,
   };
+}
+
+/**
+ * Config coherence — layer 2 (Dec 14, 2026).
+ *
+ * Layer 1 is the parsing above: every var is sanitized on its
+ * own — absent or unparseable yields the designed default, and
+ * parsing never throws. That guarantees each field is
+ * individually sane; it cannot see fields in combination. This
+ * pass is the cross-field layer: named invariants over the
+ * EFFECTIVE config, each with a severity.
+ *
+ *   HARD — the combination is incoherent: serving sync on it
+ *   would break a promise the config itself makes (trimming
+ *   history a pull can still reach back into, a collation floor
+ *   above the max window that caps it). The Durable Object's
+ *   sync gate refuses every sync while a hard failure stands
+ *   (reason 'config-invalid') — fail closed — and /health names
+ *   the failures. Reads still serve whatever the cache holds,
+ *   and /health itself always answers: the failure must be
+ *   visible to be fixable.
+ *
+ *   SOFT — the combination is coherent but degraded or lossy:
+ *   sync runs, and /health carries the warning by invariant
+ *   name so the operator can see the trade they configured.
+ *
+ * Severities are chosen conservatively: an invariant is hard
+ * only where no legitimate configuration violates it. Where
+ * the system's own designed defaults embody a combination
+ * (calendar: the 7-day retention default beside the 30-day
+ * window default — the two are documented independent in this
+ * file, retention trimming by event end), the check is soft.
+ *
+ * The fingerprint is a short non-cryptographic hash (FNV-1a)
+ * of the effective config's canonical serialization: it names
+ * WHICH config is live — so an operator or a reader can tell
+ * two deploys' configs apart and notice a drift — without
+ * carrying any value. Config holds no secrets (secrets live in
+ * CollectorSecrets), but the fingerprint would be safe to
+ * print even if it did: it is a hash, not a copy.
+ */
+export interface ConfigIssue {
+  /** The invariant's stable name (the families agreed Dec 14, 2026). */
+  invariant: string;
+  /** What is wrong, stated relationally — never a config value. */
+  detail: string;
+}
+
+export interface ConfigValidation {
+  /** Fingerprint of the effective config (see configFingerprint). */
+  fingerprint: string;
+  /** Hard failures: sync refuses to serve while any stand. */
+  hard: ConfigIssue[];
+  /** Soft warnings: sync serves; the trade is health-visible. */
+  soft: ConfigIssue[];
+}
+
+/**
+ * A stable fingerprint of the effective config: FNV-1a over a
+ * canonical serialization (fixed field order, primitives only).
+ * The same effective config always yields the same fingerprint,
+ * whatever order the vars arrived in; any effective change
+ * yields a different one. Change detection only — never a
+ * credential, never reversible to values.
+ */
+export function configFingerprint(cfg: CollectorConfig): string {
+  const canonical = JSON.stringify([
+    cfg.tenantId,
+    cfg.projectNumber,
+    cfg.projectId,
+    cfg.oauthClientId,
+    cfg.topicId,
+    cfg.firestoreLocation,
+    cfg.hostname,
+    cfg.serviceAccounts.ingestWriter,
+    cfg.serviceAccounts.reader,
+    cfg.serviceAccounts.pubsubPush,
+    cfg.ingestionEnabled,
+    cfg.mailState,
+    cfg.calendarState,
+    cfg.collation.floorMs,
+    cfg.collation.errorStepMs,
+    cfg.collation.errorGrowthRatio,
+    cfg.collation.recoveryStepMs,
+    cfg.collation.recoveryGrowthRatio,
+    cfg.collation.maxWindowMs,
+    cfg.collation.probeAfterMs,
+    cfg.collation.jitterMaxMs,
+    cfg.debugAuto.threshold,
+    cfg.debugAuto.minWindowMs,
+    cfg.cursorMaxAgeMs,
+    cfg.pullBatchSize,
+    cfg.pullMaxRecords,
+    cfg.pullSubBatchPauseMs,
+    cfg.httpTimeoutMs,
+    cfg.mailRetentionMs,
+    cfg.calendarRetentionMs,
+    cfg.calendarWindowBackMs,
+    cfg.calendarWindowForwardMs,
+    cfg.calendarIds.join(','),
+    cfg.clientTokenTtlMs,
+  ]);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < canonical.length; i++) {
+    hash ^= canonical.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+/**
+ * Validate the effective config's cross-field coherence.
+ * Pure and total: any CollectorConfig — parsed from env or
+ * built by hand — gets a verdict, never a throw. `opts`
+ * carries the one coherence input that is not part of
+ * CollectorConfig: the operator's manual debug switch
+ * (CM_DEBUG_SYNC_ERRORS), which the debug coherence family
+ * reads.
+ */
+export function validateConfig(
+  cfg: CollectorConfig,
+  opts?: {
+    debugSyncErrors?: boolean;
+    /**
+     * Test seam: the ceilings the retention_within_ceiling
+     * invariant reads. Production callers never pass it — the
+     * real §13.2 table (RETENTION_CEILINGS_MS) applies. It
+     * exists so the invariant's logic is testable while the
+     * real ceilings for the configured feeds are unbounded.
+     */
+    ceilings?: { mail: number; calendar: number };
+  },
+): ConfigValidation {
+  const hard: ConfigIssue[] = [];
+  const soft: ConfigIssue[] = [];
+  const ceilings = opts?.ceilings ?? RETENTION_CEILINGS_MS;
+
+  // retention_within_ceiling: the configured retentions stay
+  // under the system-max ceilings (§13.2) — the config-level
+  // mirror of validateHostPolicy, checked before any engine is
+  // built and visible on /health instead of only at engine
+  // construction. Mail and calendar are the feeds this config
+  // carries; their ceilings are unbounded today (see
+  // retention.ts), so this bites the day a ceiling is ruled.
+  if (cfg.mailRetentionMs > ceilings.mail) {
+    hard.push({
+      invariant: 'retention_within_ceiling',
+      detail: 'mail retention exceeds the system-max ceiling for the mail feed',
+    });
+  }
+  if (cfg.calendarRetentionMs > ceilings.calendar) {
+    hard.push({
+      invariant: 'retention_within_ceiling',
+      detail: 'calendar retention exceeds the system-max ceiling for the calendar feed',
+    });
+  }
+
+  // retention_covers_window: retention must reach at least as
+  // far back as the furthest reach a sync can make, or the
+  // cache trims history a pull still promises to cover. For
+  // mail the reach is the pull cap (§3.1) — hard, because a
+  // re-anchor into trimmed history can never be satisfied.
+  // For calendar the reach is the window sync's back edge
+  // (§3.2) — soft, because calendar retention trims by event
+  // END and the two are documented independent above: a short
+  // retention beside a wide window is lossy (the oldest part
+  // of the window is trimmed about as fast as it is fetched),
+  // not incoherent, and the designed defaults embody it.
+  if (cfg.mailRetentionMs < cfg.cursorMaxAgeMs) {
+    hard.push({
+      invariant: 'retention_covers_window',
+      detail:
+        'mail retention is shorter than the pull cap: a re-anchor can reach back into already-trimmed history',
+    });
+  }
+  if (cfg.calendarState !== 'off' && cfg.calendarRetentionMs < cfg.calendarWindowBackMs) {
+    soft.push({
+      invariant: 'retention_covers_window',
+      detail:
+        'calendar retention is shorter than the calendar window back edge: the oldest part of the sync window is trimmed about as fast as it is fetched',
+    });
+  }
+
+  // window_ordered: the ordered shapes agree with each other.
+  // A collation floor above the max window leaves no legal
+  // window at all; a record ceiling below one batch makes
+  // every pull unsatisfiable. Jitter wider than the floor is
+  // merely noisy pacing — soft.
+  if (cfg.collation.floorMs > cfg.collation.maxWindowMs) {
+    hard.push({
+      invariant: 'window_ordered',
+      detail: 'the collation floor exceeds the max collation window: no legal window exists',
+    });
+  }
+  if (cfg.pullMaxRecords < cfg.pullBatchSize) {
+    hard.push({
+      invariant: 'window_ordered',
+      detail: 'the pull record ceiling is below one pull batch: no pull can complete a batch',
+    });
+  }
+  if (cfg.collation.jitterMaxMs > cfg.collation.floorMs) {
+    soft.push({
+      invariant: 'window_ordered',
+      detail: 'the collation jitter exceeds the collation floor: fire times spread wider than the minimum window',
+    });
+  }
+
+  // feature_has_prerequisites: a feature that is switched on
+  // carries the minimums its machinery divides by, waits on,
+  // or expires by. The env parser's floors guarantee these for
+  // parsed configs; the invariant guards the config object
+  // itself, the same way validateHostPolicy guards a
+  // hand-built retention policy.
+  if (
+    cfg.calendarState !== 'off' &&
+    (cfg.calendarWindowBackMs <= 0 || cfg.calendarWindowForwardMs <= 0)
+  ) {
+    hard.push({
+      invariant: 'feature_has_prerequisites',
+      detail: 'the calendar feed is on but a calendar window edge is not positive',
+    });
+  }
+  if (cfg.debugAuto.threshold < 1 || cfg.debugAuto.minWindowMs <= 0) {
+    hard.push({
+      invariant: 'feature_has_prerequisites',
+      detail: 'the auto-debug policy is not sane: its threshold or minimum window is not positive',
+    });
+  }
+  if (cfg.clientTokenTtlMs <= 0) {
+    hard.push({
+      invariant: 'feature_has_prerequisites',
+      detail: 'the client-token lifetime is not positive: every issued token would be born expired',
+    });
+  }
+  if (cfg.httpTimeoutMs <= 0) {
+    hard.push({
+      invariant: 'feature_has_prerequisites',
+      detail: 'the per-call HTTP timeout is not positive: no external call could ever run',
+    });
+  }
+
+  // debug_manual_vs_auto: the two debug lanes cohere. The
+  // manual switch wins by design (no issue either way); the
+  // auto lane's minimum window should span at least one
+  // collated retry at the worst spacing — the max collation
+  // window — or an account pinned at the cap can pass the
+  // whole capture window with no retry inside it and the real
+  // error never lands. Degraded capture, not broken sync:
+  // soft.
+  if (!opts?.debugSyncErrors && cfg.debugAuto.minWindowMs < cfg.collation.maxWindowMs) {
+    soft.push({
+      invariant: 'debug_manual_vs_auto',
+      detail:
+        'the auto-debug minimum window is shorter than the max collation window: an account pinned at the cap may run no retry inside the capture window',
+    });
+  }
+
+  return { fingerprint: configFingerprint(cfg), hard, soft };
 }
 
 export function secretsFromEnv(env: CollectorEnv): CollectorSecrets {
