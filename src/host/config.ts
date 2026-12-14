@@ -23,6 +23,7 @@ import type { FeedState, TenantId } from '../core/types.js';
 
 export type { FeedState } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
+import { DEFAULT_DEBUG_AUTO_POLICY, type DebugAutoPolicy } from '../core/coordinator.js';
 import { DAY_MS, MAIL_RETENTION_DEFAULT_MS, RETENTION_DEFAULTS_MS } from '../core/retention.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
@@ -109,6 +110,17 @@ export interface CollectorConfig {
    * default when absent or unparseable.
    */
   collation: CollationPolicy;
+  /**
+   * The auto-debug policy (Dec 14, 2026): the consecutive-failure
+   * threshold at which the sync diagnostic (src/host/debug-error.ts)
+   * turns itself on for an account, and the minimum on-window once
+   * triggered. From CM_DEBUG_AUTO_THRESHOLD / CM_DEBUG_AUTO_MINUTES;
+   * each var falls back to the designed default when absent or
+   * unparseable. The operator's manual CM_DEBUG_SYNC_ERRORS switch
+   * still wins over this — the auto rule only adds capture when the
+   * manual switch is off.
+   */
+  debugAuto: DebugAutoPolicy;
   /**
    * The one-hour pull cap (spec §3.1) in milliseconds: no pull
    * ever reaches back further than this. From
@@ -320,9 +332,22 @@ export interface CollectorEnv extends Record<string, unknown> {
   /**
    * TEMPORARY diagnostic gate (Nov 30, 2026): exactly "1" surfaces
    * sanitized sync errors on the DO /sync + /read path
-   * (src/host/debug-error.ts). Removed with the diagnostic.
+   * (src/host/debug-error.ts). Removed with the diagnostic. A live
+   * setting since Dec 14, 2026: flipped via the Worker's settings,
+   * never by a code deploy, and deploys preserve the live value.
    */
   CM_DEBUG_SYNC_ERRORS?: string;
+  /**
+   * Auto-debug knobs (Dec 14, 2026) — plain vars, never secrets.
+   * CM_DEBUG_AUTO_THRESHOLD: the consecutive sync failures at
+   * which the sync diagnostic turns itself on for that account
+   * (default 5). CM_DEBUG_AUTO_MINUTES: the minimum on-window
+   * once triggered, in whole minutes (default 120). Same fallback
+   * rule as every knob in this file: absent or unparseable yields
+   * the designed default; parsing never throws.
+   */
+  CM_DEBUG_AUTO_THRESHOLD?: string;
+  CM_DEBUG_AUTO_MINUTES?: string;
 }
 
 const DEFAULT_PROJECT_ID_PLACEHOLDER = 'PROJECT_ID_UNSET';
@@ -346,6 +371,11 @@ function parseBoundedInt(raw: string | undefined, fallback: number, min: number)
 /** Parse a seconds-valued var into milliseconds, with fallback. */
 function secondsVar(raw: string | undefined, fallbackMs: number, minSeconds = 0): number {
   return parseBoundedInt(raw, fallbackMs / 1000, minSeconds) * 1000;
+}
+
+/** Parse a minutes-valued var into milliseconds, with fallback. */
+function minutesVar(raw: string | undefined, fallbackMs: number, minMinutes = 0): number {
+  return parseBoundedInt(raw, fallbackMs / 60_000, minMinutes) * 60_000;
 }
 
 /**
@@ -440,6 +470,18 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     mailState: feedStateVar(env.CM_MAIL_STATE, 'on'),
     calendarState: feedStateVar(env.CM_CALENDAR_STATE, 'off'),
     collation: collationFromEnv(env),
+    debugAuto: {
+      threshold: parseBoundedInt(
+        env.CM_DEBUG_AUTO_THRESHOLD,
+        DEFAULT_DEBUG_AUTO_POLICY.threshold,
+        1,
+      ),
+      minWindowMs: minutesVar(
+        env.CM_DEBUG_AUTO_MINUTES,
+        DEFAULT_DEBUG_AUTO_POLICY.minWindowMs,
+        1,
+      ),
+    },
     cursorMaxAgeMs: fractionalHoursVar(env.CM_CURSOR_MAX_AGE_HOURS, MAX_PULL_WINDOW_MS),
     pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),
     pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),

@@ -24,6 +24,21 @@
  * unchanged status and code, so the operator can read the failing
  * step off the response.
  *
+ * Two additions (Dec 14, 2026):
+ *   - The switch is a LIVE setting: it is flipped via the Worker's
+ *     settings in place, never by a code deploy, and deploys
+ *     preserve the live value (the operator's deploy tooling
+ *     carries it through; --debug-sync / --no-debug-sync there
+ *     are the deliberate overrides).
+ *   - An AUTO lane: per account, when consecutive sync failures
+ *     reach CM_DEBUG_AUTO_THRESHOLD the coordinator opens a
+ *     capture window of at least CM_DEBUG_AUTO_MINUTES for that
+ *     account (src/core/coordinator.ts, debugAutoActive), so an
+ *     outage that starts while the manual switch is off still
+ *     captures its own error text. Surfaces opened by the auto
+ *     lane are marked `debugAuto`, which is what lets the Worker
+ *     layer pass them through its manual-gate checks.
+ *
  * Sanitization is the safety-critical part. Only the error's NAME
  * and a scrubbed message are surfaced:
  *   - no authorization codes, tokens, secrets, or key material

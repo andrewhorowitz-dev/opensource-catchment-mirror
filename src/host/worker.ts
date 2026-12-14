@@ -355,6 +355,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 streams?: AccountStreamStats;
                 recentTombstones?: { id: string; at: number }[];
                 debug?: string;
+                debugAuto?: boolean;
               };
             },
           });

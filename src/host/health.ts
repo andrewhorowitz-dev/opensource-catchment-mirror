@@ -93,7 +93,8 @@ export interface AccountHealth {
   /**
    * TEMPORARY diagnostic (Nov 30, 2026): the sanitized description
    * of the account's most recent sync failure, present only while
-   * the CM_DEBUG_SYNC_ERRORS gate is on. Removed with the
+   * the effective gate is on — the CM_DEBUG_SYNC_ERRORS switch, or
+   * the account's auto-debug (Dec 14, 2026). Removed with the
    * diagnostic.
    */
   debug?: string;
@@ -120,7 +121,12 @@ export interface HealthDeps {
   ingestionEnabled: boolean;
   /** Emails of the operator's own accounts (the §5.2 known set). */
   knownEmails: readonly string[];
-  /** TEMPORARY diagnostic gate: pass the probe's `debug` through only while on. */
+  /**
+   * TEMPORARY diagnostic gate: pass the probe's `debug` through
+   * while the operator switch is on — or whenever the probe
+   * marked the field `debugAuto` (the account's own auto-debug
+   * opened its gate, Dec 14, 2026).
+   */
   debugSyncErrors?: boolean;
   /** Per-account DO health probe. */
   probe: (tenantId: TenantId, accountId: AccountId) => Promise<{
@@ -133,6 +139,7 @@ export interface HealthDeps {
     streams?: AccountStreamStats;
     recentTombstones?: TombstoneRecord[];
     debug?: string;
+    debugAuto?: boolean;
   }>;
 }
 
@@ -170,7 +177,8 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0
           ? { recentTombstones: probeResult.recentTombstones }
           : {}),
-        ...(deps.debugSyncErrors && typeof probeResult.debug === 'string'
+        ...((deps.debugSyncErrors || probeResult.debugAuto === true) &&
+        typeof probeResult.debug === 'string'
           ? { debug: probeResult.debug }
           : {}),
       });

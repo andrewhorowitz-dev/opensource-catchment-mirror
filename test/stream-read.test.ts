@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { base64UrlEncode } from '../src/auth/crypto.js';
 import { InviteCodec, type GoogleOAuthHttp } from '../src/auth/oauth.js';
-import { AccountCoordinator, MemoryStorage } from '../src/core/coordinator.js';
+import { AccountCoordinator, DEFAULT_DEBUG_AUTO_POLICY, MemoryStorage } from '../src/core/coordinator.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { ReadContractError, somethingWorse, workInProgress } from '../src/core/errors.js';
 import { StreamReadService, type StreamSink } from '../src/core/stream-read.js';
@@ -373,6 +373,7 @@ function cfg(ingestionEnabled = true): CollectorConfig {
     mailState: 'on',
     calendarState: 'off',
     collation: DEFAULT_COLLATION_POLICY,
+    debugAuto: DEFAULT_DEBUG_AUTO_POLICY,
     cursorMaxAgeMs: 60 * 60 * 1000,
     pullBatchSize: 50,
     pullMaxRecords: 150,
