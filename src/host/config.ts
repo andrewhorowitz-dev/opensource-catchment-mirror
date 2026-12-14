@@ -23,7 +23,12 @@ import type { FeedState, TenantId } from '../core/types.js';
 
 export type { FeedState } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
-import { DEFAULT_DEBUG_AUTO_POLICY, type DebugAutoPolicy } from '../core/coordinator.js';
+import {
+  DEFAULT_DEBUG_AUTO_POLICY,
+  DEFAULT_RECENT_BUFFER_POLICY,
+  type DebugAutoPolicy,
+  type RecentBufferPolicy,
+} from '../core/coordinator.js';
 import {
   DAY_MS,
   MAIL_RETENTION_DEFAULT_MS,
@@ -126,6 +131,22 @@ export interface CollectorConfig {
    * manual switch is off.
    */
   debugAuto: DebugAutoPolicy;
+  /**
+   * The recent-events buffer bounds (Dec 14, 2026, §11.3):
+   * how much recent history the per-account coordinator
+   * retains in its own storage in front of the durable store —
+   * the time window (from CM_BUFFER_WINDOW_DAYS, whole days;
+   * an item is retained for that long after the coordinator
+   * last applied it) and the per-feed count cap (from
+   * CM_BUFFER_PER_FEED_LIMIT).
+   * The serialized byte ceiling is NOT configuration: it is
+   * the platform safety bound in the coordinator
+   * (RECENT_WINDOW_MAX_BYTES), carried here so the effective
+   * policy the coordinator runs is one value. Defaults: 4 days
+   * (a day past the widest routine consumer lookback) and 200
+   * items per feed.
+   */
+  recentBuffer: RecentBufferPolicy;
   /**
    * The one-hour pull cap (spec §3.1) in milliseconds: no pull
    * ever reaches back further than this. From
@@ -355,6 +376,16 @@ export interface CollectorEnv extends Record<string, unknown> {
    */
   CM_DEBUG_AUTO_THRESHOLD?: string;
   CM_DEBUG_AUTO_MINUTES?: string;
+  /**
+   * Recent-events buffer bounds (Dec 14, 2026, §11.3) — plain
+   * vars, never secrets. CM_BUFFER_WINDOW_DAYS: the buffer's
+   * time bound in whole DAYS (default 4). CM_BUFFER_PER_FEED_LIMIT:
+   * the per-feed count bound (default 200). Same fallback rule
+   * as every knob in this file: absent or unparseable yields
+   * the designed default; parsing never throws.
+   */
+  CM_BUFFER_WINDOW_DAYS?: string;
+  CM_BUFFER_PER_FEED_LIMIT?: string;
 }
 
 const DEFAULT_PROJECT_ID_PLACEHOLDER = 'PROJECT_ID_UNSET';
@@ -490,6 +521,20 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
         1,
       ),
     },
+    recentBuffer: {
+      windowMs:
+        parseBoundedInt(
+          env.CM_BUFFER_WINDOW_DAYS,
+          DEFAULT_RECENT_BUFFER_POLICY.windowMs / DAY_MS,
+          1,
+        ) * DAY_MS,
+      perFeedLimit: parseBoundedInt(
+        env.CM_BUFFER_PER_FEED_LIMIT,
+        DEFAULT_RECENT_BUFFER_POLICY.perFeedLimit,
+        1,
+      ),
+      maxBytes: DEFAULT_RECENT_BUFFER_POLICY.maxBytes,
+    },
     cursorMaxAgeMs: fractionalHoursVar(env.CM_CURSOR_MAX_AGE_HOURS, MAX_PULL_WINDOW_MS),
     pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),
     pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),
@@ -605,6 +650,9 @@ export function configFingerprint(cfg: CollectorConfig): string {
     cfg.collation.jitterMaxMs,
     cfg.debugAuto.threshold,
     cfg.debugAuto.minWindowMs,
+    cfg.recentBuffer.windowMs,
+    cfg.recentBuffer.perFeedLimit,
+    cfg.recentBuffer.maxBytes,
     cfg.cursorMaxAgeMs,
     cfg.pullBatchSize,
     cfg.pullMaxRecords,

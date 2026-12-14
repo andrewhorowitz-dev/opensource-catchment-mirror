@@ -94,6 +94,8 @@ const CURSOR_STAMPS_KEY = 'cursor-stamps';
 const SIGNALS_KEY = 'signals';
 const REVOKED_KEY = 'revoked';
 const WINDOW_KEY = 'window';
+const BUFFER_FLOORS_KEY = 'buffer-floors';
+const BUFFER_APPLIED_KEY = 'buffer-applied';
 const TOMBSTONES_KEY = 'tombstones';
 const LAST_SYNC_ERROR_KEY = 'last-sync-error';
 const COLLATION_KEY = 'collation';
@@ -127,6 +129,48 @@ export const RECENT_WINDOW_LIMIT = 200;
  */
 export const RECENT_WINDOW_MAX_BYTES = 1_000_000;
 
+/**
+ * The recent-events buffer policy (Dec 14, 2026, §11.3): the
+ * bounds on the coordinator's retained window, which is now a
+ * per-feed buffer with a coverage claim, not just a cache. The
+ * time bound and the per-feed count bound are operator
+ * configuration (CM_BUFFER_WINDOW_DAYS / CM_BUFFER_PER_FEED_LIMIT
+ * via src/host/config.ts); the byte ceiling stays the code-level
+ * platform safety above. The default time bound — 4 days —
+ * covers the widest routine consumer lookback (3 days) with a
+ * day of headroom: a consumer whose watermark is younger than
+ * the bound is served completely (from the buffer, or via the
+ * durable fallback the coverage floor directs it to — see
+ * getBufferFloor), and the buffer itself holds everything the
+ * syncs applied inside the bound.
+ *
+ * The time bound runs on APPLY time — how long ago the
+ * coordinator last applied the item — not on the item's
+ * sourceUpdatedAt. A window sync legitimately applies items
+ * whose source timestamps are far older than the bound (a
+ * calendar event updated months ago, occurring next month):
+ * bounding by source time would evict them in the same apply
+ * that fetched them, and the buffer would hold only recently
+ * MODIFIED items rather than the recent working set the syncs
+ * maintain. Coverage stays sound on the apply axis because
+ * every eviction, whatever bound caused it, raises the feed's
+ * floor past the evicted item's sourceUpdatedAt.
+ */
+export interface RecentBufferPolicy {
+  /** Items last applied more than windowMs ago are evicted. */
+  windowMs: number;
+  /** At most this many retained items per feed. */
+  perFeedLimit: number;
+  /** Serialized byte ceiling over the whole retained window. */
+  maxBytes: number;
+}
+
+export const DEFAULT_RECENT_BUFFER_POLICY: RecentBufferPolicy = {
+  windowMs: 4 * 24 * 60 * 60 * 1000,
+  perFeedLimit: RECENT_WINDOW_LIMIT,
+  maxBytes: RECENT_WINDOW_MAX_BYTES,
+};
+
 const textEncoder = new TextEncoder();
 
 /** UTF-8 byte length of a value's JSON serialization. */
@@ -134,29 +178,94 @@ function serializedBytes(value: unknown): number {
   return textEncoder.encode(JSON.stringify(value)).length;
 }
 
+/** The apply-stamp record's key for one item (feed-namespaced). */
+function bufferStampKey(item: Pick<CachedItem, 'feed' | 'id'>): string {
+  return `${item.feed}:${item.id}`;
+}
+
 /**
- * Trim the recent window to its bounds — at most
- * RECENT_WINDOW_LIMIT items and at most RECENT_WINDOW_MAX_BYTES
- * serialized bytes — evicting oldest first under both. An item
- * whose own serialized size exceeds the byte ceiling is evicted
- * too: it is simply never held in the hot cache (it lives in the
- * durable store and reads fall back to it), so no single item
- * can make the window write throw.
+ * Trim the recent-events buffer to its bounds, evicting oldest
+ * first under each, and report what was evicted (the caller
+ * raises the per-feed coverage floors by the evicted items —
+ * see getBufferFloor). `stamps` is the per-item last-applied
+ * record, mutated in place: evicted items lose their stamp,
+ * and a retained item with no stamp — a legacy window item
+ * from before stamps were kept — is stamped at this trim's
+ * `now` (its first sighting under the buffer discipline; it
+ * ages from there like any other).
+ *  1. the time bound — items last applied more than
+ *     policy.windowMs ago;
+ *  2. the per-feed count bound — while a feed holds more than
+ *     policy.perFeedLimit items, its earliest-applied fall out
+ *     (other feeds are untouched);
+ *  3. the byte ceiling — the whole window's serialized form
+ *     stays within policy.maxBytes. An item whose own
+ *     serialized size exceeds the ceiling is evicted too: it
+ *     is simply never held in the buffer (it lives in the
+ *     durable store and reads fall back to it), so no single
+ *     item can make the window write throw.
  */
-function trimRecentWindow(window: CachedItem[]): CachedItem[] {
-  const byCount = window.slice(-RECENT_WINDOW_LIMIT);
-  // The serialized array is the items' serializations joined by
-  // commas inside brackets; measure each item once and sum.
-  const itemBytes = byCount.map((item) => serializedBytes(item));
-  let total = itemBytes.reduce((sum, n) => sum + n, 0) + Math.max(0, byCount.length - 1) + 2;
+function trimRecentWindow(
+  window: CachedItem[],
+  stamps: Record<string, number>,
+  policy: RecentBufferPolicy,
+  now: number,
+): { items: CachedItem[]; evicted: CachedItem[] } {
+  const evicted: CachedItem[] = [];
+  const evict = (item: CachedItem) => {
+    evicted.push(item);
+    delete stamps[bufferStampKey(item)];
+  };
+  // 1. Time bound (apply axis — see RecentBufferPolicy).
+  const cutoff = now - policy.windowMs;
+  let items = window.filter((item) => {
+    const key = bufferStampKey(item);
+    const appliedAt = stamps[key];
+    if (appliedAt === undefined) {
+      stamps[key] = now;
+      return true;
+    }
+    if (appliedAt < cutoff) {
+      evict(item);
+      return false;
+    }
+    return true;
+  });
+  // 2. Per-feed count bound, earliest-applied first per feed.
+  const counts = new Map<FeedId, number>();
+  for (const item of items) counts.set(item.feed, (counts.get(item.feed) ?? 0) + 1);
+  const over = new Map<FeedId, number>();
+  for (const [feed, count] of counts) {
+    if (count > policy.perFeedLimit) over.set(feed, count - policy.perFeedLimit);
+  }
+  if (over.size > 0) {
+    items = items.filter((item) => {
+      const excess = over.get(item.feed) ?? 0;
+      if (excess > 0) {
+        over.set(item.feed, excess - 1);
+        evict(item);
+        return false;
+      }
+      return true;
+    });
+  }
+  // 3. Byte ceiling. The serialized array is the items'
+  // serializations joined by commas inside brackets; measure
+  // each item once and sum.
+  const itemBytes = items.map((item) => serializedBytes(item));
+  let total = itemBytes.reduce((sum, n) => sum + n, 0) + Math.max(0, items.length - 1) + 2;
   let first = 0;
   for (const bytes of itemBytes) {
-    if (total <= RECENT_WINDOW_MAX_BYTES) break;
+    if (total <= policy.maxBytes) break;
     total -= bytes;
-    if (byCount.length - first > 1) total -= 1; // the comma that followed the evicted item
+    if (items.length - first > 1) total -= 1; // the comma that followed the evicted item
     first += 1;
   }
-  return first === 0 ? byCount : byCount.slice(first);
+  if (first > 0) {
+    for (const item of items.slice(0, first)) evict(item);
+    items = items.slice(first);
+  }
+  return { items, evicted };
 }
 
 /**
@@ -222,6 +331,7 @@ export class AccountCoordinator {
     private readonly now: () => number = Date.now,
     private readonly collationPolicy: CollationPolicy = DEFAULT_COLLATION_POLICY,
     private readonly debugAutoPolicy: DebugAutoPolicy = DEFAULT_DEBUG_AUTO_POLICY,
+    private readonly bufferPolicy: RecentBufferPolicy = DEFAULT_RECENT_BUFFER_POLICY,
   ) {}
 
   /**
@@ -577,16 +687,81 @@ export class AccountCoordinator {
     const idx = window.findIndex(
       (i) => i.feed === change.item.feed && i.id === change.item.id,
     );
+    // The apply stamps (§11.3): a create/update (re)stamps the
+    // item at this moment — the time bound measures from the
+    // last apply — and a delete drops the stamp with the item.
+    const stamps =
+      (await this.storage.get<Record<string, number>>(BUFFER_APPLIED_KEY)) ?? {};
     if (change.kind === 'delete') {
       if (idx >= 0) window.splice(idx, 1);
+      delete stamps[bufferStampKey(change.item)];
     } else if (idx >= 0) {
       window[idx] = change.item;
+      stamps[bufferStampKey(change.item)] = this.now();
     } else {
       window.push(change.item);
+      stamps[bufferStampKey(change.item)] = this.now();
     }
-    const trimmed = trimRecentWindow(window);
+    const { items: trimmed, evicted } = trimRecentWindow(
+      window,
+      stamps,
+      this.bufferPolicy,
+      this.now(),
+    );
     await this.storage.put(WINDOW_KEY, trimmed);
+    await this.storage.put(BUFFER_APPLIED_KEY, stamps);
+    // Coverage bookkeeping (§11.3): the changed feed's floor
+    // starts at this apply's moment when it has no record yet
+    // (the buffer's epoch for that feed — before it, the
+    // buffer vouches for nothing) and every floor rises past
+    // the sourceUpdatedAt of any item this trim evicted. An
+    // evicted item whose feed has NO floor record — a legacy
+    // window item from before floors were kept — leaves the
+    // record absent: that feed keeps vouching for nothing
+    // (+Infinity) rather than claiming a floor earlier
+    // evictions, which were never recorded, could falsify.
+    // Deletes do not move the floor: a deleted item is gone
+    // from the durable store too, so no fallback needs to
+    // vouch for it.
+    const floors = await this.getBufferFloors();
+    const feed = change.item.feed;
+    if (floors[feed] === undefined) floors[feed] = this.now();
+    for (const item of evicted) {
+      const current = floors[item.feed];
+      if (current !== undefined) {
+        floors[item.feed] = Math.max(current, item.sourceUpdatedAt);
+      }
+    }
+    await this.storage.put(BUFFER_FLOORS_KEY, floors);
     return trimmed;
+  }
+
+  /** The persisted per-feed coverage floors (§11.3). */
+  private async getBufferFloors(): Promise<Partial<Record<FeedId, number>>> {
+    return (await this.storage.get<Partial<Record<FeedId, number>>>(BUFFER_FLOORS_KEY)) ?? {};
+  }
+
+  /**
+   * The buffer's coverage floor for one feed (§11.3): the
+   * buffer vouches that every item the syncs applied with a
+   * sourceUpdatedAt ABOVE this value is either still in the
+   * buffer or was deleted (deletions land in both stores, so
+   * the durable store agrees). A stream whose `since` is at or
+   * above the floor is therefore complete from the buffer
+   * alone — zero durable-store reads. A `since` below the
+   * floor may name items the buffer has evicted (or never
+   * held), and the read falls back to the durable store.
+   *
+   * A feed with no floor record — the buffer is cold for it:
+   * no apply has landed since the record began — vouches for
+   * nothing: the floor is +Infinity and every read falls back
+   * until applies establish an epoch and the caller's
+   * watermark advances past it. The floor never moves
+   * backwards.
+   */
+  async getBufferFloor(feed: FeedId): Promise<number> {
+    const floors = await this.getBufferFloors();
+    return floors[feed] ?? Number.POSITIVE_INFINITY;
   }
 
   async getWindow(feed?: FeedId): Promise<CachedItem[]> {
@@ -617,6 +792,8 @@ export class AccountCoordinator {
   async purgeLocal(): Promise<void> {
     await this.serialize(async () => {
       await this.storage.delete(WINDOW_KEY);
+      await this.storage.delete(BUFFER_FLOORS_KEY);
+      await this.storage.delete(BUFFER_APPLIED_KEY);
       await this.storage.delete(CURSORS_KEY);
       await this.storage.delete(CURSOR_STAMPS_KEY);
       await this.storage.delete(SIGNALS_KEY);

@@ -255,6 +255,7 @@ export class AccountSyncDO implements DurableObject {
       Date.now,
       configFromEnv(env).collation,
       configFromEnv(env).debugAuto,
+      configFromEnv(env).recentBuffer,
     );
   }
 
@@ -360,7 +361,18 @@ export class AccountSyncDO implements DurableObject {
         }
     };
     this.readService = new ReadService({ coordinator: this.coordinator, fill });
-    this.streamReadService = new StreamReadService({ coordinator: this.coordinator, fill });
+    this.streamReadService = new StreamReadService({
+      coordinator: this.coordinator,
+      fill,
+      // The tiered read's durable tier (§11.3): the stream
+      // consults Firestore only when the request's watermark
+      // sits below the buffer's coverage floor for the feed.
+      // The Object's own stores are the ingest bundle (reads
+      // are within its grant); the tenant store's list is the
+      // durable read path, unchanged.
+      durableRead: async (feed) =>
+        stores.tenantStore.listByAccount(this.tenantId, this.accountId, feed),
+    });
     return {
       engine: this.engine,
       readService: this.readService,
