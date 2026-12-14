@@ -84,7 +84,9 @@ export interface ReaderDeps {
   /**
    * TEMPORARY diagnostic gate (Nov 30, 2026): when true, a sanitized
    * `debug` field from the DO's error payload is passed through on
-   * the SOMETHING_WORSE response. Removed with the diagnostic
+   * the SOMETHING_WORSE response. A payload marked `debugAuto` (the
+   * account's auto-debug opened its gate, Dec 14, 2026) passes
+   * through regardless. Removed with the diagnostic
    * (src/host/debug-error.ts).
    */
   debugSyncErrors?: boolean;
@@ -250,6 +252,7 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
     items?: unknown[];
     code?: string;
     debug?: string;
+    debugAuto?: boolean;
   };
   if (payload.kind === 'answer') {
     return Response.json({ kind: 'answer', items: payload.items ?? [] });
@@ -261,8 +264,10 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
     );
   }
   // TEMPORARY diagnostic (Nov 30, 2026): pass the DO's sanitized
-  // debug field through only while the operator gate is on.
-  if (deps.debugSyncErrors && typeof payload.debug === 'string') {
+  // debug field through while the operator gate is on — or when
+  // the DO marked it `debugAuto` (the account's auto-debug opened
+  // its gate, Dec 14, 2026).
+  if ((deps.debugSyncErrors || payload.debugAuto === true) && typeof payload.debug === 'string') {
     return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', debug: payload.debug }, { status: 503 });
   }
   return SOMETHING_WORSE();
@@ -350,6 +355,7 @@ export async function handleReadStream(request: Request, deps: ReaderDeps): Prom
     kind?: string;
     code?: string;
     debug?: string;
+    debugAuto?: boolean;
   };
   if (payload.code === 'WORK_IN_PROGRESS') {
     return Response.json(
@@ -357,7 +363,7 @@ export async function handleReadStream(request: Request, deps: ReaderDeps): Prom
       { status: 503, headers: { 'retry-after': '5' } },
     );
   }
-  if (deps.debugSyncErrors && typeof payload.debug === 'string') {
+  if ((deps.debugSyncErrors || payload.debugAuto === true) && typeof payload.debug === 'string') {
     return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', debug: payload.debug }, { status: 503 });
   }
   return SOMETHING_WORSE();

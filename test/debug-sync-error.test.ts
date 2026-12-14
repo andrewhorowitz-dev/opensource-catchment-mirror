@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { GoogleOAuthHttp } from '../src/auth/oauth.js';
+import { MemoryAccountRegistry, type GoogleOAuthHttp } from '../src/auth/oauth.js';
+import {
+  AccountCoordinator,
+  DEFAULT_COLLATION_POLICY,
+  MemoryStorage,
+} from '../src/core/coordinator.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
+import type { FreshnessVerdict } from '../src/core/freshness.js';
+import { buildHealth } from '../src/host/health.js';
 import {
   debugSyncErrorsEnabled,
   describeErrorForDebug,
@@ -17,7 +24,9 @@ import { configFromEnv } from '../src/host/config.js';
  * CM_DEBUG_SYNC_ERRORS === "1" exactly, sanitized, and confined to
  * the DO /sync + /read path. These tests pin the gate, the
  * sanitizer, and the on/off response shapes. They are removed with
- * the diagnostic.
+ * the diagnostic. The Dec 14, 2026 auto lane (per-account
+ * auto-debug on a failure run) is pinned at the bottom of this
+ * file; it is part of the same diagnostic and goes with it.
  */
 
 const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
@@ -198,7 +207,7 @@ describe('DO diagnostic surface', () => {
 
 // --- Reader API passthrough --------------------------------------
 
-async function readWithStub(debugField: string | undefined, gate: boolean) {
+async function readWithStub(debugField: string | undefined, gate: boolean, debugAuto = false) {
   const stores = createMemoryStores();
   const { record } = await issueReaderKey(stores.readerKeyStore, 'andrew', 'test');
   // Token-first (§11.2): the read presents a client token issued
@@ -229,6 +238,7 @@ async function readWithStub(debugField: string | undefined, gate: boolean) {
           kind: 'error',
           code: 'SOMETHING_WORSE',
           ...(debugField !== undefined ? { debug: debugField } : {}),
+          ...(debugAuto ? { debugAuto: true } : {}),
         }),
     }),
     debugSyncErrors: gate,
@@ -250,6 +260,16 @@ describe('reader API debug passthrough', () => {
     const res = await readWithStub('Error: no token record for account [id]', false);
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ kind: 'error', code: 'SOMETHING_WORSE' });
+  });
+
+  it('passes the debug field through with the gate off when the DO marks it debugAuto', async () => {
+    const res = await readWithStub('Error: no token record for account [id]', false, true);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({
+      kind: 'error',
+      code: 'SOMETHING_WORSE',
+      debug: 'Error: no token record for account [id]',
+    });
   });
 });
 
@@ -279,5 +299,212 @@ describe('DO health stash (diagnostic extension: alarm/direct-call paths)', () =
     // test above applies with the gate off too.
     expect(body.consecutiveFailures).toBe(2);
     expect(body.debug).toBeUndefined();
+  });
+});
+
+// --- Auto-debug (Dec 14, 2026) ------------------------------------
+//
+// The auto lane: per account, consecutive failures reaching
+// CM_DEBUG_AUTO_THRESHOLD turn capture on for at least
+// CM_DEBUG_AUTO_MINUTES, manual switch off or not. The manual
+// switch still wins — on means on for every account.
+
+function makeCoordinator(now: () => number, threshold = 3, minWindowMs = 60_000) {
+  return new AccountCoordinator(
+    'tenant-1',
+    'sub-123',
+    new MemoryStorage(),
+    now,
+    DEFAULT_COLLATION_POLICY,
+    { threshold, minWindowMs },
+  );
+}
+
+describe('auto-debug — coordinator trigger and window', () => {
+  it('auto-debug stays off below the failure threshold', async () => {
+    const c = makeCoordinator(() => 1_000);
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    expect(await c.getDebugAutoState()).toBeNull();
+    expect(await c.debugAutoActive()).toBe(false);
+  });
+
+  it('the failure that reaches the threshold opens the minimum window', async () => {
+    const c = makeCoordinator(() => 1_000);
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    expect(await c.getDebugAutoState()).toEqual({ triggeredAt: 1_000, until: 61_000 });
+    expect(await c.debugAutoActive()).toBe(true);
+  });
+
+  it('a success inside the minimum window does not switch auto-debug off', async () => {
+    let t = 1_000;
+    const c = makeCoordinator(() => t);
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    t += 30_000; // still inside the 60s window
+    await c.recordSyncSuccess();
+    expect(await c.debugAutoActive()).toBe(true);
+    expect(await c.getDebugAutoState()).not.toBeNull();
+  });
+
+  it('continued failures keep auto-debug on past the window', async () => {
+    let t = 1_000;
+    const c = makeCoordinator(() => t);
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    t += 120_000; // past the window, run unbroken
+    await c.recordSyncFailure({});
+    expect(await c.debugAutoActive()).toBe(true);
+  });
+
+  it('after the window, a success switches auto-debug off and clears the record', async () => {
+    let t = 1_000;
+    const c = makeCoordinator(() => t);
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    t += 120_000; // past the window
+    await c.recordSyncSuccess();
+    expect(await c.debugAutoActive()).toBe(false);
+    expect(await c.getDebugAutoState()).toBeNull();
+  });
+
+  it('a collation reset clears the auto-debug trigger with the failure run', async () => {
+    const c = makeCoordinator(() => 1_000);
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    await c.recordSyncFailure({});
+    expect(await c.getDebugAutoState()).not.toBeNull();
+    await c.resetCollationState();
+    expect(await c.getDebugAutoState()).toBeNull();
+    expect(await c.debugAutoActive()).toBe(false);
+  });
+});
+
+describe('auto-debug — config parsing', () => {
+  it('configFromEnv defaults the auto-debug policy to threshold 5 and a 120-minute window', () => {
+    expect(configFromEnv({}).debugAuto).toEqual({ threshold: 5, minWindowMs: 120 * 60_000 });
+  });
+
+  it('configFromEnv parses CM_DEBUG_AUTO_THRESHOLD and CM_DEBUG_AUTO_MINUTES', () => {
+    const cfg = configFromEnv({ CM_DEBUG_AUTO_THRESHOLD: '3', CM_DEBUG_AUTO_MINUTES: '45' });
+    expect(cfg.debugAuto).toEqual({ threshold: 3, minWindowMs: 45 * 60_000 });
+  });
+
+  it('configFromEnv falls back to the defaults for unparseable auto-debug vars', () => {
+    const cfg = configFromEnv({ CM_DEBUG_AUTO_THRESHOLD: 'abc', CM_DEBUG_AUTO_MINUTES: '0' });
+    expect(cfg.debugAuto).toEqual({ threshold: 5, minWindowMs: 120 * 60_000 });
+  });
+});
+
+function makeAutoDO(autoThreshold: string): AccountSyncDO {
+  const stores = createMemoryStores();
+  const env: CoordinatorEnv = {
+    CM_TENANT_ID: 'andrew',
+    CM_PROJECT_ID: 'catchment-mirror-test',
+    CM_OAUTH_CLIENT_ID: 'client-1',
+    CM_OAUTH_CLIENT_SECRET: 'secret-1',
+    CM_TOKEN_KEK: KEK,
+    CM_HOSTNAME: 'collector.example.com',
+    CM_DEBUG_AUTO_THRESHOLD: autoThreshold,
+    __test: {
+      stores,
+      oauthHttp,
+      gmailFetch: (async () => {
+        throw new Error('gmail transport unavailable');
+      }) as typeof fetch,
+    },
+  };
+  const state = { id: { name: 'andrew:sub-1' }, storage: new FakeStorage() } as never;
+  return new AccountSyncDO(state, env);
+}
+
+describe('auto-debug — DO surface', () => {
+  it('with the manual gate off, an alarm crossing the threshold captures and /health surfaces debug with the debugAuto marker', async () => {
+    const instance = makeAutoDO('2');
+    await instance.alarm();
+    const res = await instance.fetch(new Request('https://do/health'));
+    const body = (await res.json()) as {
+      consecutiveFailures: number;
+      debug?: string;
+      debugAuto?: boolean;
+    };
+    expect(body.consecutiveFailures).toBe(2);
+    expect(body.debug).toBeDefined();
+    expect(body.debug).toContain('no token record for account');
+    expect(body.debugAuto).toBe(true);
+  });
+
+  it('the manual gate on surfaces /health debug without the auto marker', async () => {
+    const instance = makeFailingDO('1');
+    await instance.alarm();
+    const res = await instance.fetch(new Request('https://do/health'));
+    const body = (await res.json()) as { debug?: string; debugAuto?: boolean };
+    expect(body.debug).toBeDefined();
+    expect(body.debugAuto).toBeUndefined();
+  });
+
+  it('with the manual gate off and threshold 1, the first failing read fill carries debug with the debugAuto marker', async () => {
+    const instance = makeAutoDO('1');
+    const res = await instance.fetch(
+      new Request('https://do/read', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ feed: 'mail' }),
+      }),
+    );
+    const body = (await res.json()) as {
+      kind: string;
+      code: string;
+      debug?: string;
+      debugAuto?: boolean;
+    };
+    expect(body.kind).toBe('error');
+    expect(body.code).toBe('SOMETHING_WORSE');
+    expect(body.debug).toBeDefined();
+    expect(body.debug).toContain('no token record for account');
+    expect(body.debugAuto).toBe(true);
+  });
+});
+
+describe('auto-debug — worker health passthrough', () => {
+  const FRESH: FreshnessVerdict = { state: 'fresh', reasons: [], lastSuccessAgeMs: 0 };
+
+  async function healthWithProbe(probeExtra: { debug?: string; debugAuto?: boolean }) {
+    const registry = new MemoryAccountRegistry();
+    await registry.putAccount({
+      tenantId: 'tenant-1',
+      accountId: 'sub-123',
+      email: 'andrew@example.com',
+      status: 'bound',
+      feeds: ['mail'],
+    });
+    return buildHealth({
+      registry,
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: async () => ({
+        freshness: FRESH,
+        lastSuccessfulSyncAt: 1,
+        lastFailedSyncAt: 2,
+        consecutiveFailures: 9,
+        ...probeExtra,
+      }),
+    });
+  }
+
+  it('buildHealth passes an auto-marked debug field through with the operator gate off', async () => {
+    const health = await healthWithProbe({ debug: 'Error: boom', debugAuto: true });
+    expect(health.accounts[0]!.debug).toBe('Error: boom');
+  });
+
+  it('buildHealth drops an unmarked debug field with the operator gate off', async () => {
+    const health = await healthWithProbe({ debug: 'Error: boom' });
+    expect(health.accounts[0]!.debug).toBeUndefined();
   });
 });

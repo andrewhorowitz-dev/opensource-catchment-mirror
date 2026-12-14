@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryAuditLog } from '../src/auth/audit.js';
 import { DEFAULT_COLLATION_POLICY } from '../src/core/collation.js';
+import { DEFAULT_DEBUG_AUTO_POLICY } from '../src/core/coordinator.js';
 import type { CollectorConfig } from '../src/host/config.js';
 import { handleAuthenticate, handleRead, handleReadStream } from '../src/host/reader.js';
 import {
@@ -32,6 +33,7 @@ function cfg(ingestionEnabled = true): CollectorConfig {
     mailState: 'on',
     calendarState: 'off',
     collation: DEFAULT_COLLATION_POLICY,
+    debugAuto: DEFAULT_DEBUG_AUTO_POLICY,
     cursorMaxAgeMs: 60 * 60 * 1000,
     pullBatchSize: 50,
     pullMaxRecords: 150,

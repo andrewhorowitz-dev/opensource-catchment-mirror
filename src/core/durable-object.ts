@@ -198,12 +198,42 @@ export class AccountSyncDO implements DurableObject {
    * while the gate is on. Removed with the diagnostic.
    */
   private async stashDebugError(err: unknown): Promise<void> {
-    if (!debugSyncErrorsEnabled(this.env)) return;
+    if (!(await this.debugCapture()).on) return;
     try {
       await this.state.storage.put('cmDebugLastSyncError', describeErrorForDebug(err));
     } catch {
       // The diagnostic must never break the path it observes.
     }
+  }
+
+  /**
+   * The effective diagnostic gate for THIS account (Dec 14, 2026):
+   * the operator's manual switch (CM_DEBUG_SYNC_ERRORS=1) always
+   * wins; below it, the auto-debug rule adds capture for an
+   * account whose failure run crossed CM_DEBUG_AUTO_THRESHOLD,
+   * for at least CM_DEBUG_AUTO_MINUTES. `auto` marks which lane
+   * opened the gate, so the Worker surfaces can pass a debug
+   * field through their own manual-gate checks only when it
+   * arrived via the auto lane (the DO marks it `debugAuto`).
+   */
+  private async debugCapture(): Promise<{ on: boolean; auto: boolean }> {
+    if (debugSyncErrorsEnabled(this.env)) return { on: true, auto: false };
+    const auto = await this.coordinator.debugAutoActive();
+    return { on: auto, auto };
+  }
+
+  /**
+   * The /read error surfaces' debug fields: the captured in-memory
+   * description when the effective gate is on, marked `debugAuto`
+   * when the auto lane opened it. Empty when the gate is off or
+   * nothing has been captured on this Object instance.
+   */
+  private async debugErrorFields(): Promise<{ debug?: string; debugAuto?: true }> {
+    const capture = await this.debugCapture();
+    if (!capture.on || !this.debugLastSyncError) return {};
+    return capture.auto
+      ? { debug: this.debugLastSyncError, debugAuto: true as const }
+      : { debug: this.debugLastSyncError };
   }
 
   readonly tenantId: TenantId;
@@ -223,6 +253,7 @@ export class AccountSyncDO implements DurableObject {
       new DOStorageAdapter(state.storage),
       Date.now,
       configFromEnv(env).collation,
+      configFromEnv(env).debugAuto,
     );
   }
 
@@ -320,7 +351,7 @@ export class AccountSyncDO implements DurableObject {
           // (§10.6), which the span records here as well.
           const errorRecord = await this.coordinator.recordSyncFailure({ error: err });
           if (errorRecord) recordSpanSyncError(errorRecord);
-          if (debugSyncErrorsEnabled(this.env)) {
+          if ((await this.debugCapture()).on) {
             this.debugLastSyncError = describeErrorForDebug(err);
           }
           await this.stashDebugError(err);
@@ -487,12 +518,20 @@ export class AccountSyncDO implements DurableObject {
         case '/health': {
           const verdict = await this.coordinator.freshness();
           const signals = await this.coordinator.getSignals();
-          // TEMPORARY diagnostic: while the gate is on, surface the
-          // last stashed sync error (any path) for the operator.
+          // TEMPORARY diagnostic: while the effective gate is on
+          // (the manual switch, or this account's auto-debug),
+          // surface the last stashed sync error (any path) for the
+          // operator. The auto lane marks the field `debugAuto` so
+          // the Worker surface passes it through its own gate.
           let debug: string | undefined;
-          if (debugSyncErrorsEnabled(this.env)) {
+          let debugAuto: boolean | undefined;
+          const capture = await this.debugCapture();
+          if (capture.on) {
             const stashed = await this.state.storage.get<string>('cmDebugLastSyncError');
-            if (typeof stashed === 'string') debug = stashed;
+            if (typeof stashed === 'string') {
+              debug = stashed;
+              if (capture.auto) debugAuto = true;
+            }
           }
           // The most recent tombstones (source IDs a sync found
           // permanently gone at fetch and treated as deleted), so a
@@ -540,6 +579,7 @@ export class AccountSyncDO implements DurableObject {
             },
             ...(recentTombstones.length > 0 ? { recentTombstones } : {}),
             ...(debug !== undefined ? { debug } : {}),
+            ...(debugAuto !== undefined ? { debugAuto } : {}),
           });
         }
         case '/revoke': {
@@ -712,11 +752,13 @@ export class AccountSyncDO implements DurableObject {
             return Response.json({ kind: 'answer', items: sealed });
           } catch (err) {
             if (isReadContractError(err)) {
-              // TEMPORARY diagnostic (Nov 30, 2026): while the gate
-              // is on, carry the sanitized fill error captured in
-              // wiring() so the operator can see the failing step.
-              if (debugSyncErrorsEnabled(this.env) && this.debugLastSyncError) {
-                return Response.json({ kind: 'error', code: err.code, debug: this.debugLastSyncError });
+              // TEMPORARY diagnostic (Nov 30, 2026): while the
+              // effective gate is on, carry the sanitized fill
+              // error captured in wiring() so the operator can see
+              // the failing step.
+              const fields = await this.debugErrorFields();
+              if (fields.debug) {
+                return Response.json({ kind: 'error', code: err.code, ...fields });
               }
               return Response.json({ kind: 'error', code: err.code });
             }
@@ -806,8 +848,9 @@ export class AccountSyncDO implements DurableObject {
             await streamReadService.preflight(feed);
           } catch (err) {
             if (isReadContractError(err)) {
-              if (debugSyncErrorsEnabled(this.env) && this.debugLastSyncError) {
-                return Response.json({ kind: 'error', code: err.code, debug: this.debugLastSyncError });
+              const fields = await this.debugErrorFields();
+              if (fields.debug) {
+                return Response.json({ kind: 'error', code: err.code, ...fields });
               }
               return Response.json({ kind: 'error', code: err.code });
             }
@@ -827,8 +870,9 @@ export class AccountSyncDO implements DurableObject {
                 feed,
               });
             } catch (err) {
-              if (debugSyncErrorsEnabled(this.env) && this.debugLastSyncError) {
-                return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', debug: this.debugLastSyncError });
+              const fields = await this.debugErrorFields();
+              if (fields.debug) {
+                return Response.json({ kind: 'error', code: 'SOMETHING_WORSE', ...fields });
               }
               return Response.json({ kind: 'error', code: 'SOMETHING_WORSE' });
             }
@@ -921,10 +965,11 @@ export class AccountSyncDO implements DurableObject {
       if (err instanceof TokenDeadError) {
         return Response.json({ kind: 'error', code: 'TOKEN_DEAD' }, { status: 409 });
       }
-      // TEMPORARY diagnostic (Nov 30, 2026): while the gate is on, a
-      // /sync failure carries the sanitized error description. The
-      // status and the minimal shape are otherwise unchanged.
-      if (url.pathname === '/sync' && debugSyncErrorsEnabled(this.env)) {
+      // TEMPORARY diagnostic (Nov 30, 2026): while the effective
+      // gate is on, a /sync failure carries the sanitized error
+      // description. The status and the minimal shape are
+      // otherwise unchanged.
+      if (url.pathname === '/sync' && (await this.debugCapture()).on) {
         return Response.json(
           { error: 'request failed', debug: describeErrorForDebug(err) },
           { status: 500 },

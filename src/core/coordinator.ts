@@ -99,6 +99,7 @@ const LAST_SYNC_ERROR_KEY = 'last-sync-error';
 const COLLATION_KEY = 'collation';
 const COLLATION_LOG_KEY = 'collation-log';
 const APPLIED_FEED_STATES_KEY = 'applied-feed-states';
+const DEBUG_AUTO_KEY = 'debug-auto';
 
 /**
  * The interval at which the full reconciliation (watch renewal +
@@ -174,6 +175,34 @@ export interface TombstoneRecord {
 /** Cap on the retained tombstone log (most recent wins). */
 export const TOMBSTONE_LOG_LIMIT = 100;
 
+/**
+ * Auto-debug policy (Dec 14, 2026): when an account's consecutive
+ * sync failures reach `threshold`, the temporary sync diagnostic
+ * (src/host/debug-error.ts) turns itself on for that account for
+ * at least `minWindowMs` — long enough for the collated retries to
+ * run inside the window and the real error text to be captured —
+ * even when the operator's manual switch is off. The manual
+ * switch still wins: on means on for every account regardless of
+ * counts; the auto rule only ADDS capture when it is off.
+ */
+export interface DebugAutoPolicy {
+  /** Consecutive failures at which auto-debug triggers. */
+  threshold: number;
+  /** Minimum on-window once triggered, in milliseconds. */
+  minWindowMs: number;
+}
+
+export const DEFAULT_DEBUG_AUTO_POLICY: DebugAutoPolicy = {
+  threshold: 5,
+  minWindowMs: 120 * 60 * 1000,
+};
+
+/** The per-account auto-debug record: fixed shape, timestamps only. */
+export interface DebugAutoState {
+  triggeredAt: number;
+  until: number;
+}
+
 const DEFAULT_SIGNALS: HealthSignals = {
   lastSuccessfulSyncAt: null,
   lastFailedSyncAt: null,
@@ -192,6 +221,7 @@ export class AccountCoordinator {
     private readonly storage: KeyValueStorage,
     private readonly now: () => number = Date.now,
     private readonly collationPolicy: CollationPolicy = DEFAULT_COLLATION_POLICY,
+    private readonly debugAutoPolicy: DebugAutoPolicy = DEFAULT_DEBUG_AUTO_POLICY,
   ) {}
 
   /**
@@ -361,6 +391,9 @@ export class AccountCoordinator {
     await this.storage.put(COLLATION_KEY, fresh);
     const signals = await this.getSignals();
     await this.storage.put(SIGNALS_KEY, { ...signals, consecutiveFailures: 0 });
+    // The reset zeroes the failure run, so the auto-debug trigger
+    // clears with it — the restart is a fresh start for both.
+    await this.storage.delete(DEBUG_AUTO_KEY);
     return fresh;
   }
 
@@ -437,6 +470,21 @@ export class AccountCoordinator {
       errorRecord = { ...classifySyncError(opts.error), at: this.now() };
       await this.storage.put(LAST_SYNC_ERROR_KEY, errorRecord);
     }
+    // The auto-debug trigger (Dec 14, 2026): the failure that
+    // reaches the threshold opens the minimum capture window. An
+    // existing record is left untouched — the window does not
+    // slide forward on each failure; debugAutoActive keeps
+    // capture on while the failure run continues past the window.
+    if (consecutiveFailures >= this.debugAutoPolicy.threshold) {
+      const existing = await this.storage.get<DebugAutoState>(DEBUG_AUTO_KEY);
+      if (!existing) {
+        const at = this.now();
+        await this.storage.put(DEBUG_AUTO_KEY, {
+          triggeredAt: at,
+          until: at + this.debugAutoPolicy.minWindowMs,
+        });
+      }
+    }
     // The same recording drives the collation scheduler (src/
     // core/collation.ts) — since the circuit breaker's removal
     // (Dec 11, 2026) it is the only failure-backoff mechanism:
@@ -462,6 +510,31 @@ export class AccountCoordinator {
   /** The persisted last-sync-error record (§10.6), or null when no failure has recorded one. */
   async getLastSyncError(): Promise<LastSyncError | null> {
     return (await this.storage.get<LastSyncError>(LAST_SYNC_ERROR_KEY)) ?? null;
+  }
+
+  /** The persisted auto-debug record, or null when auto-debug has not triggered (or has switched off). */
+  async getDebugAutoState(): Promise<DebugAutoState | null> {
+    return (await this.storage.get<DebugAutoState>(DEBUG_AUTO_KEY)) ?? null;
+  }
+
+  /**
+   * Whether auto-debug capture is on for this account right now.
+   * Inside the minimum window it is on unconditionally — a success
+   * inside the window does not switch it off, because the window
+   * exists so the collated retries land inside it. Past the
+   * window it stays on only while the failure run is still at or
+   * over the threshold; the first evaluation that finds the
+   * window past AND the run broken clears the record, so capture
+   * can never outlive the recovery that ended it.
+   */
+  async debugAutoActive(at: number = this.now()): Promise<boolean> {
+    const state = await this.getDebugAutoState();
+    if (!state) return false;
+    if (at < state.until) return true;
+    const signals = await this.getSignals();
+    if (signals.consecutiveFailures >= this.debugAutoPolicy.threshold) return true;
+    await this.storage.delete(DEBUG_AUTO_KEY);
+    return false;
   }
 
   async freshness(feedSignals?: Partial<HealthSignals>): Promise<FreshnessVerdict> {
@@ -556,6 +629,7 @@ export class AccountCoordinator {
       await this.storage.delete(COLLATION_KEY);
       await this.storage.delete(COLLATION_LOG_KEY);
       await this.storage.delete(APPLIED_FEED_STATES_KEY);
+      await this.storage.delete(DEBUG_AUTO_KEY);
     });
   }
 }
