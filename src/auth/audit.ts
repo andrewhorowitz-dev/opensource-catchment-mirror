@@ -19,6 +19,7 @@ export type AuditEventType =
   | 'collation-hold'
   | 'collation-release'
   | 'collation-reset'
+  | 'sync-resume'
   | 'purge-complete'
   | 'rebaseline'
   | 'calendar-probe'

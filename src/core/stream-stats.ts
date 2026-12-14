@@ -33,7 +33,13 @@ import type { KeyValueStorage } from './coordinator.js';
 import { FEED_IDS, type FeedId } from './types.js';
 
 /** The done reasons with their own buckets (§11.2's vocabulary, minus error). */
-export type StreamDoneBucket = 'complete' | 'revoked' | 'service-off' | 'key-rotated' | 'error';
+export type StreamDoneBucket =
+  | 'complete'
+  | 'revoked'
+  | 'service-off'
+  | 'key-rotated'
+  | 'paused'
+  | 'error';
 
 /** Why a follow's reconnect offer was issued (§11.2). */
 export type StreamReconnectBucket = 'bound' | 'token-expired';
@@ -74,7 +80,7 @@ const STORAGE_KEY = 'cmStreamStats';
 function emptyPersistedFeedStats(): PersistedFeedStats {
   return {
     served: 0,
-    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, error: 0 },
+    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, paused: 0, error: 0 },
     reconnect: { bound: 0, 'token-expired': 0 },
   };
 }
@@ -127,6 +133,7 @@ function terminalBucket(event: StreamTerminalEvent): { kind: 'done'; bucket: Str
     case 'revoked':
     case 'service-off':
     case 'key-rotated':
+    case 'paused':
       return { kind: 'done', bucket: event.reason };
     default:
       // 'error/<code>' — and anything unrecognized — groups as error.

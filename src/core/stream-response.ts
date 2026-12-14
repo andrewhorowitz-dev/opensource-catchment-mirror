@@ -186,7 +186,18 @@ export function streamReadResponse(
       // this done, carrying the service's truthful reason.
       if (result.outcome !== 'reconnect') {
         await writeRaw(
-          sseEvent('done', { kind: 'done', watermark: result.watermark, reason: result.reason }),
+          sseEvent('done', {
+            kind: 'done',
+            watermark: result.watermark,
+            reason: result.reason,
+            // A paused ending (§10.7) names its pause on the
+            // done itself — the code that engaged it and since
+            // when — so the consumer presents "paused since
+            // <time>" from the terminal event alone.
+            ...(result.pause
+              ? { pause: { code: result.pause.code, since: result.pause.since } }
+              : {}),
+          }),
         );
       }
       await reportTerminal(

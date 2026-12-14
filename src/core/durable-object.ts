@@ -87,7 +87,8 @@ import {
 } from '../host/config.js';
 import { createFirestoreStores } from '../store/firestore-rest.js';
 import { isClientSessionLive } from '../host/client-tokens.js';
-import { debugSyncErrorsEnabled, describeErrorForDebug } from '../host/debug-error.js';
+import { syncLogFloor, describeErrorForDebug } from '../host/debug-error.js';
+import { levelEnabled, moreVerboseFloor } from './log-level.js';
 import { classifySyncError } from './sync-error.js';
 import { recordSpanSyncError, setSpanAttributes } from '../host/tracing.js';
 
@@ -208,19 +209,51 @@ export class AccountSyncDO implements DurableObject {
   }
 
   /**
-   * The effective diagnostic gate for THIS account (Dec 14, 2026):
-   * the operator's manual switch (CM_DEBUG_SYNC_ERRORS=1) always
-   * wins; below it, the auto-debug rule adds capture for an
-   * account whose failure run crossed CM_DEBUG_AUTO_THRESHOLD,
-   * for at least CM_DEBUG_AUTO_MINUTES. `auto` marks which lane
-   * opened the gate, so the Worker surfaces can pass a debug
-   * field through their own manual-gate checks only when it
-   * arrived via the auto lane (the DO marks it `debugAuto`).
+   * Self-counted Firestore usage (§10.7), pending flush: the
+   * Firestore client's sink accumulates here synchronously as
+   * calls bill, and flushUsage persists the deltas into the
+   * coordinator's daily record at request boundaries (fetch
+   * entry, the /health read, the alarm's finally). Batching
+   * keeps metering off the hot path; an Object eviction between
+   * boundaries loses at most one request's counts — acceptable
+   * for a spend guard, and the loss direction is undercount,
+   * never phantom spend.
+   */
+  private usagePending = { reads: 0, writes: 0 };
+
+  private async flushUsage(): Promise<void> {
+    const { reads, writes } = this.usagePending;
+    if (reads <= 0 && writes <= 0) return;
+    this.usagePending = { reads: 0, writes: 0 };
+    try {
+      await this.coordinator.recordUsage(reads, writes);
+    } catch {
+      // Metering must never break the path it observes.
+    }
+  }
+
+  /**
+   * The effective diagnostic gate for THIS account, expressed
+   * in the log-level model (§10.8): the sync surface's
+   * configured floor (CM_LOG_LEVEL, with the legacy
+   * CM_DEBUG_SYNC_ERRORS=1 mapping layered in — syncLogFloor)
+   * is lowered to debug while this account's auto-debug window
+   * stands (the count threshold, a hard-class first failure, or
+   * a standing pause, §10.7). The capture calls sit at debug
+   * level: they run when the effective floor passes debug.
+   * `auto` marks which lane opened the gate — on, and not on
+   * from the configured floor alone — so the Worker surfaces
+   * can pass a debug field through their own manual-gate checks
+   * only when it arrived via the auto lane (the DO marks it
+   * `debugAuto`).
    */
   private async debugCapture(): Promise<{ on: boolean; auto: boolean }> {
-    if (debugSyncErrorsEnabled(this.env)) return { on: true, auto: false };
-    const auto = await this.coordinator.debugAutoActive();
-    return { on: auto, auto };
+    const configuredFloor = syncLogFloor(this.env);
+    const autoActive = await this.coordinator.debugAutoActive();
+    const floor = autoActive ? moreVerboseFloor(configuredFloor, 'debug') : configuredFloor;
+    const on = levelEnabled('debug', floor);
+    const auto = on && autoActive && !levelEnabled('debug', configuredFloor);
+    return { on, auto };
   }
 
   /**
@@ -283,6 +316,13 @@ export class AccountSyncDO implements DurableObject {
         saKeyJson: secrets.ingestSaKeyJson,
         slotName: 'CM_INGEST_SA_KEY',
         timeoutMs: cfg.httpTimeoutMs,
+        // Self-counted usage (§10.7): this Object's Firestore
+        // traffic accumulates into the pending counters the
+        // flush points persist (see usagePending).
+        onUsage: (kind, count) => {
+          if (kind === 'read') this.usagePending.reads += count;
+          else this.usagePending.writes += count;
+        },
       });
     const oauth = new GoogleOAuthClient({
       clientId: cfg.oauthClientId,
@@ -384,8 +424,9 @@ export class AccountSyncDO implements DurableObject {
   /**
    * The single choke point for automatic sync attempts. Every
    * trigger path — direct-call /sync, the collation alarm, read
-   * fills — consults this gate before any engine work. Two checks
-   * live here, in order: the operator's ingestion switch, and the
+   * fills — consults this gate before any engine work. The checks
+   * live here, in order: config coherence, the operator's
+   * ingestion switch, the hard-class pause (§10.7), and the
    * collation gate (§10.5: manual hold, then the window, then the
    * notification gate — a pending notification or a due probe)
    * — so no path can hammer the upstream API around either of
@@ -407,6 +448,7 @@ export class AccountSyncDO implements DurableObject {
         reason:
           | 'config-invalid'
           | 'ingestion-disabled'
+          | 'paused-hard-failure'
           | 'collating'
           | 'manual-hold'
           | 'no-notification';
@@ -424,6 +466,16 @@ export class AccountSyncDO implements DurableObject {
     }
     if (!cfg.ingestionEnabled) {
       return { allowed: false, reason: 'ingestion-disabled', retryAt: null };
+    }
+    // The hard-class pause (§10.7): while a pause stands, no
+    // pull runs at all — not the collation timer's, not a
+    // reader fill's, not a direct call's. The pause is checked
+    // before the collation gate: a paused account does not
+    // consume collation decisions, and its skip names the pause
+    // (with no retryAt — there is no time-based retry; resume
+    // is the operator's manual action only).
+    if ((await this.coordinator.getSyncPause()) !== null) {
+      return { allowed: false, reason: 'paused-hard-failure', retryAt: null };
     }
     const collation = await this.coordinator.collationGate();
     if (!collation.allowed) {
@@ -528,6 +580,7 @@ export class AccountSyncDO implements DurableObject {
         '/collation-hold',
         '/collation-release',
         '/collation-reset',
+        '/sync-resume',
       ].includes(url.pathname)
         ? { 'trigger.kind': 'operator' }
         : {}),
@@ -539,6 +592,9 @@ export class AccountSyncDO implements DurableObject {
     // as anything — an operator probe, a read, a push stamp —
     // touches its Object.
     await this.ensureCollationAlarm();
+    // Persist the previous requests' usage counts (§10.7) before
+    // this request adds its own.
+    await this.flushUsage();
     try {
       switch (url.pathname) {
         case '/health': {
@@ -584,6 +640,21 @@ export class AccountSyncDO implements DurableObject {
           // reconnect offers by reason. Counts only: no client IDs,
           // no token material, no content.
           const streams = await this.streamStats().snapshot();
+          // The hard-class pause (§10.7), present only while one
+          // stands: the class, the code that engaged it, and the
+          // incident start. This is the state the publisher's
+          // alert leg fires on.
+          const pause = await this.coordinator.getSyncPause();
+          // Self-counted usage (§10.7): flush first so the counts
+          // include everything up to this probe, then read
+          // today's record against the configured budget.
+          await this.flushUsage();
+          const usage = await this.coordinator.usageView(configFromEnv(this.env).usageBudget);
+          // The buffer scoreboard (§11.3): today's served /
+          // fall-through / fill counts per feed, beside the
+          // usage section — the cheap layer's ratio against the
+          // metered layer it protects.
+          const bufferStats = await this.coordinator.getBufferStats();
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
@@ -594,6 +665,9 @@ export class AccountSyncDO implements DurableObject {
             lastFailedSyncAt: signals.lastFailedSyncAt,
             consecutiveFailures: signals.consecutiveFailures,
             ...(lastSyncError !== null ? { lastSyncError } : {}),
+            ...(pause !== null ? { pause } : {}),
+            usage,
+            bufferStats,
             collation: {
               windowMs: collationState.windowMs,
               nextPullAt: collationState.nextPullAt,
@@ -960,6 +1034,23 @@ export class AccountSyncDO implements DurableObject {
           await this.rearmQuietly();
           return Response.json({ kind: 'collation-reset', collation });
         }
+        case '/sync-resume': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action only — the Worker route that reaches
+          // this is operator-key gated, like /revoke (Security S2).
+          // The manual resume (§10.7): clears a hard-class pause
+          // and resets the failure count + collation window, so
+          // the next scheduled or notification pull proceeds.
+          // There is no automatic resume anywhere in the system:
+          // this route is the only path that clears a pause.
+          const cleared = await this.coordinator.resumeSyncPause();
+          await this.rearmQuietly();
+          return Response.json({
+            kind: 'sync-resume',
+            resumed: cleared !== null,
+            ...(cleared !== null ? { pause: cleared } : {}),
+          });
+        }
         case '/schedule-reconciliation': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
           // Arm the collation timer (§10.5): the next fire lands
@@ -1106,6 +1197,14 @@ export class AccountSyncDO implements DurableObject {
       // is no reason to make the call.
       const collation = await this.coordinator.collationGate();
       if (!collation.allowed) return;
+      // The hard-class pause (§10.7): the alarm's sync leg
+      // consults the coordinator's collation gate directly, so
+      // the pause check stands here beside it — while a pause
+      // stands, the fire does its reconciliation legs above and
+      // NO pull. The timer keeps firing (the finally re-arms):
+      // the legs keep the watch alive, and the operator's
+      // resume is what restarts pulls, never a timer.
+      if ((await this.coordinator.getSyncPause()) !== null) return;
       // The sync legs are isolated per feed (Phase 2): a calendar
       // pull failing must not starve mail, and a mail failure must
       // not starve calendar — the same leg-isolation discipline
@@ -1126,6 +1225,10 @@ export class AccountSyncDO implements DurableObject {
     } catch (err) {
       await recordFailure(err);
     } finally {
+      // Persist this fire's usage counts (§10.7) whatever its
+      // outcome — a fire that failed on quota is exactly the
+      // spend the counters exist to make visible.
+      await this.flushUsage();
       try {
         if (!cfg.ingestionEnabled || revoked) {
           // Off or frozen: keep only the slow hourly wake-up, as

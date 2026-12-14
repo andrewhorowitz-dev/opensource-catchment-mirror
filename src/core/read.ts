@@ -69,6 +69,30 @@ export class ReadService {
   async read(feed: FeedId): Promise<CachedItem[]> {
     const { coordinator } = this.deps;
 
+    // The hard-class pause (§10.7): while the account's sync is
+    // paused, a read NEVER fills — the fill would spend the
+    // resource the pause exists to protect. What the local
+    // window already holds is served as it stands (the labeled
+    // staleness rides the health surface's pause record: reason
+    // code + since + the last-success watermark); an empty
+    // window answers the truthful SOMETHING_WORSE naming the
+    // pause, so consumers present "paused" instead of retrying
+    // into repeated failures.
+    const pause = await coordinator.getSyncPause();
+    if (pause) {
+      const cached = await coordinator.getWindow(feed);
+      if (cached.length > 0) {
+        // Served entirely from the buffer, pause or not (§11.3).
+        await coordinator.recordBufferOutcome(feed, 'served');
+        return cached;
+      }
+      const signals = await coordinator.getSignals();
+      throw somethingWorse(
+        `feed ${feed} sync is paused (${pause.code}) since ${pause.since}; ` +
+          `data as of ${signals.lastSuccessfulSyncAt ?? 'never'} — pulls resume only by operator action`,
+      );
+    }
+
     const verdict = await coordinator.freshness();
     if (verdict.state === 'down') {
       throw somethingWorse(`feed ${feed} is down: ${verdict.reasons.join(', ')}`);
@@ -76,11 +100,15 @@ export class ReadService {
 
     const cached = await coordinator.getWindow(feed);
     if (verdict.state === 'fresh' && cached.length > 0) {
+      // Served entirely from the buffer (§11.3).
+      await coordinator.recordBufferOutcome(feed, 'served');
       return cached;
     }
 
     // A fill is needed. Concurrent misses collapse into one fill.
+    const startsFill = !this.inflight.has(feed);
     const fillPromise = this.startFill(feed);
+    if (startsFill) await coordinator.recordBufferOutcome(feed, 'fill');
     let fillFailed = false;
     void fillPromise.catch(() => {
       fillFailed = true;
