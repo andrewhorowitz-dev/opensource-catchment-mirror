@@ -83,6 +83,13 @@ CM_CALENDAR_WINDOW_FORWARD_DAYS = "30"
 # whole minutes: POST /authenticate issues tokens that live this
 # long. Default 60 when unset.
 CM_CLIENT_TOKEN_TTL_MINUTES = "60"
+# Recent-events buffer bounds (§11.3): how much recent history
+# each account's coordinator retains in its own storage in front
+# of Firestore. The time window is in whole days, measured from
+# an item's last apply; the count cap is per feed. Defaults
+# (4 days / 200 per feed) apply when unset.
+CM_BUFFER_WINDOW_DAYS = "4"
+CM_BUFFER_PER_FEED_LIMIT = "200"
 # The read-encryption pair's PUBLIC half (§11.2): base64url raw
 # uncompressed P-256 point. It is public — a plain variable is
 # fine — and POST /authenticate serves it to authenticated

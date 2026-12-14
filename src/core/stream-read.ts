@@ -67,6 +67,25 @@
  * receives body text at all. Envelope, watermark, and dedupe are
  * unchanged; the option composes with follow.
  *
+ * TIERED READ (§11.3, Dec 14, 2026): the sweeps above read the
+ * coordinator's recent-events buffer — the hot tier. The buffer
+ * keeps a per-feed coverage floor (coordinator.getBufferFloor):
+ * the point above which it vouches every applied item is still
+ * held. A request whose watermark is at or above the floor is
+ * served from the buffer alone — the durable store is not read
+ * at all. Below the floor (an older watermark, a cold buffer),
+ * the catch-up additionally sweeps the durable store once,
+ * through the injected durableRead, merging by the same dedupe
+ * map; a follow's tail stays buffer-only. Freshness stays the
+ * contract it already was: the verdict gates the stream before
+ * it opens, a stale account triggers the one collapsed fill
+ * (through the sync gate, so collation paces it — never a retry
+ * loop), and a failed fill ends the stream with the truthful
+ * error reason and the watermark of what was actually
+ * delivered — labeled, never a silent completion. The health
+ * signals the reader jobs' gap rule reads (lastSuccessfulSyncAt,
+ * lastPullAt, the freshness verdict) are untouched by the tiers.
+ *
  * TERMINAL DISCIPLINE (§11.2): a stream never ends without the
  * truthful reason on its terminal event. Catch-up streams end
  * `done` with reason 'complete' — and a non-follow stream opened
@@ -129,6 +148,17 @@ export interface StreamReadDeps {
   coordinator: AccountCoordinator;
   /** Trigger a fill (sync) for the feed — the same fill /read uses. */
   fill: (feed: FeedId) => Promise<void>;
+  /**
+   * The durable-store fallback read (§11.3): the feed's full
+   * durable item list, swept only when the request's watermark
+   * sits below the recent-events buffer's coverage floor for
+   * the feed — the one case where the buffer alone cannot
+   * vouch for completeness. A covered request never calls it:
+   * zero durable-store reads. Absent → no fallback is wired
+   * and the buffer is the only source (the pre-§11.3 behavior,
+   * kept for embedders that wire no durable store).
+   */
+  durableRead?: (feed: FeedId) => Promise<CachedItem[]>;
   /** How long a stream waits on a fill before erroring (§11: 10s). */
   timeoutMs?: number;
   /** Poll interval while a fill is in flight. */
@@ -321,6 +351,40 @@ export class StreamReadService {
       return { sent, windowSize: items.length };
     };
 
+    // The tiered read (§11.3): the buffer's coverage floor for
+    // this feed decides whether the buffer alone can vouch for
+    // this request. At or above the floor it can — the durable
+    // store is never read. Below it (an older watermark, or a
+    // cold buffer whose floor is +Infinity), completeness needs
+    // the durable store too, and sweepDurable merges it in —
+    // once, at catch-up; a follow's tail is buffer-only, since
+    // every newly applied item lands in the buffer first and
+    // the catch-up leaves the watermark current. The dedupe map
+    // is shared, so an item held in both stores is delivered
+    // once, at its newest version seen.
+    const bufferCovered =
+      this.deps.durableRead === undefined || since >= (await coordinator.getBufferFloor(feed));
+    const sweepDurable = async (): Promise<void> => {
+      if (bufferCovered || !this.deps.durableRead) return;
+      // No ending probe here, deliberately: the durable sweep is
+      // part of catch-up's tail, which the ending discipline has
+      // never probed (the buffer sweeps bracket the fill, and a
+      // follow's push sweeps probe before every push). Probing
+      // here would let an ending that lands during catch-up
+      // consume the follow's caught-up marker — the ending
+      // belongs to the follow phase, where the next sweep ends
+      // the stream with its reason, as §11.2 specifies.
+      const items = await this.deps.durableRead(feed);
+      for (const item of items) {
+        if (item.feed !== feed) continue;
+        if (item.sourceUpdatedAt <= since) continue;
+        if (emitted.get(item.id) === item.sourceUpdatedAt) continue;
+        emitted.set(item.id, item.sourceUpdatedAt);
+        if (item.sourceUpdatedAt > watermark) watermark = item.sourceUpdatedAt;
+        await sink.item(opts.thin ? projectThinItem(item) : item);
+      }
+    };
+
     try {
       const first = await sweep();
       // The /read fill discipline, unchanged: a fresh cache with
@@ -359,6 +423,14 @@ export class StreamReadService {
           if (sent === 0) await sink.keepalive();
         }
       }
+
+      // Catch-up completes with the durable sweep when the
+      // buffer could not vouch for this watermark (§11.3): after
+      // any fill has settled, so the durable read sees the
+      // freshest durable state, and before the terminal done —
+      // or the follow's caught-up — so the delivered watermark
+      // covers everything both tiers held above the caller's.
+      await sweepDurable();
 
       if (!opts.follow) {
         return { watermark, outcome: 'done', reason: 'complete' };
