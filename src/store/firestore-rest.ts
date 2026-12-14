@@ -134,6 +134,59 @@ export interface FirestoreClientDeps {
   slotName?: string;
   /** Pre-built client (used by createFirestoreStores overload). */
   client?: FirestoreClient;
+  /**
+   * Self-counted usage sink (§10.7): called with the operation
+   * counts this client bills against Firestore — reads counted
+   * as documents read (a query that returns nothing still bills
+   * one read), writes as documents written or deleted. The sink
+   * is observation only: a throwing sink never breaks the call
+   * it observes. Optional — an unmetered client behaves exactly
+   * as before this counter existed.
+   */
+  onUsage?: (kind: 'read' | 'write', count: number) => void;
+}
+
+/**
+ * A failed Firestore call (§10.7): carries the HTTP status and,
+ * when the error body names one, the provider's canonical code
+ * (the body's `error.status` slug, e.g. RESOURCE_EXHAUSTED, or
+ * the first `error.errors[].reason`) as a machine `reason` — the
+ * shape the sync-error classifier (§10.6) already reads, so a
+ * quota failure records its CODE on health instead of the bare
+ * class "Error" it recorded when these throws were plain Errors
+ * with the body buried in the message. The message keeps the
+ * historical format (status + raw body) for the operator-gated
+ * debug surface; nothing on the always-on surfaces reads it.
+ */
+export class FirestoreApiError extends Error {
+  readonly status: number;
+  readonly reason?: string;
+
+  constructor(message: string, status: number, reason?: string) {
+    super(message);
+    this.name = 'FirestoreApiError';
+    this.status = status;
+    if (reason !== undefined) this.reason = reason;
+  }
+}
+
+/** Extract the provider's canonical code from a Firestore error body, if it names one. */
+function firestoreErrorReason(bodyText: string): string | undefined {
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: { status?: unknown; errors?: { reason?: unknown }[] };
+    };
+    const err = parsed.error;
+    if (!err || typeof err !== 'object') return undefined;
+    const listed = Array.isArray(err.errors) ? err.errors[0]?.reason : undefined;
+    if (typeof listed === 'string' && listed.length > 0 && listed.length <= 64) return listed;
+    if (typeof err.status === 'string' && err.status.length > 0 && err.status.length <= 64) {
+      return err.status;
+    }
+  } catch {
+    // Not JSON — no code to extract; the status alone still classifies.
+  }
+  return undefined;
 }
 
 interface SaKey {
@@ -212,7 +265,18 @@ export class FirestoreClient {
       signal: AbortSignal.timeout(this.deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS),
     });
     if (!res.ok) {
-      throw new Error(`token endpoint failed: ${res.status} ${await res.text()}`);
+      const text = await res.text();
+      // The token endpoint's body is {error: <slug>} — name the
+      // slug as the reason (§10.7) so a dead service-account
+      // credential classifies as what it is, not a bare Error.
+      let slug: string | undefined;
+      try {
+        const parsed = JSON.parse(text) as { error?: unknown };
+        if (typeof parsed.error === 'string' && parsed.error.length <= 64) slug = parsed.error;
+      } catch {
+        // Not JSON — the status alone still classifies.
+      }
+      throw new FirestoreApiError(`token endpoint failed: ${res.status} ${text}`, res.status, slug);
     }
     const json = (await res.json()) as Record<string, unknown>;
     if (typeof json.access_token !== 'string') {
@@ -246,6 +310,16 @@ export class FirestoreClient {
     return res;
   }
 
+  /** Report billed operations to the usage sink (§10.7); metering never breaks a call. */
+  private countUsage(kind: 'read' | 'write', count: number): void {
+    if (count <= 0 || !this.deps.onUsage) return;
+    try {
+      this.deps.onUsage(kind, count);
+    } catch {
+      // Observation only — a broken sink is not a failed call.
+    }
+  }
+
   private docFromJson(json: Record<string, unknown>): FirestoreDoc {
     const fieldsRaw = (json.fields ?? {}) as Record<string, FirestoreValue>;
     return {
@@ -256,8 +330,20 @@ export class FirestoreClient {
 
   async getDoc(path: string): Promise<Record<string, unknown> | undefined> {
     const res = await this.request(`${this.baseUrl()}/${path}`, { method: 'GET' });
-    if (res.status === 404) return undefined;
-    if (!res.ok) throw new Error(`firestore getDoc failed: ${res.status} ${await res.text()}`);
+    if (res.status === 404) {
+      // A miss still bills as one read.
+      this.countUsage('read', 1);
+      return undefined;
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      throw new FirestoreApiError(
+        `firestore getDoc failed: ${res.status} ${text}`,
+        res.status,
+        firestoreErrorReason(text),
+      );
+    }
+    this.countUsage('read', 1);
     const json = (await res.json()) as Record<string, unknown>;
     return this.docFromJson(json).fields;
   }
@@ -272,7 +358,15 @@ export class FirestoreClient {
       method: 'PATCH',
       body: JSON.stringify({ fields: encoded }),
     });
-    if (!res.ok) throw new Error(`firestore patchDoc failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) {
+      const text = await res.text();
+      throw new FirestoreApiError(
+        `firestore patchDoc failed: ${res.status} ${text}`,
+        res.status,
+        firestoreErrorReason(text),
+      );
+    }
+    this.countUsage('write', 1);
     // Consume body if any
     await res.text().catch(() => '');
   }
@@ -280,8 +374,14 @@ export class FirestoreClient {
   async deleteDoc(path: string): Promise<void> {
     const res = await this.request(`${this.baseUrl()}/${path}`, { method: 'DELETE' });
     if (!res.ok && res.status !== 404) {
-      throw new Error(`firestore deleteDoc failed: ${res.status} ${await res.text()}`);
+      const text = await res.text();
+      throw new FirestoreApiError(
+        `firestore deleteDoc failed: ${res.status} ${text}`,
+        res.status,
+        firestoreErrorReason(text),
+      );
     }
+    if (res.ok) this.countUsage('write', 1);
     await res.text().catch(() => '');
   }
 
@@ -294,9 +394,18 @@ export class FirestoreClient {
       if (pageToken) params.set('pageToken', pageToken);
       const res = await this.request(`${this.baseUrl()}/${path}?${params.toString()}`, { method: 'GET' });
       if (res.status === 404) return out;
-      if (!res.ok) throw new Error(`firestore listCollection failed: ${res.status} ${await res.text()}`);
+      if (!res.ok) {
+        const text = await res.text();
+        throw new FirestoreApiError(
+          `firestore listCollection failed: ${res.status} ${text}`,
+          res.status,
+          firestoreErrorReason(text),
+        );
+      }
       const json = (await res.json()) as Record<string, unknown>;
       const docs = Array.isArray(json.documents) ? json.documents : [];
+      // A page bills per document returned, one read minimum.
+      this.countUsage('read', Math.max(1, docs.length));
       for (const d of docs) out.push(this.docFromJson(d as Record<string, unknown>));
       pageToken = typeof json.nextPageToken === 'string' && json.nextPageToken ? json.nextPageToken : undefined;
       if (!pageToken) break;
@@ -336,7 +445,14 @@ export class FirestoreClient {
       method: 'POST',
       body: JSON.stringify({ structuredQuery }),
     });
-    if (!res.ok) throw new Error(`firestore runQuery failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) {
+      const text = await res.text();
+      throw new FirestoreApiError(
+        `firestore runQuery failed: ${res.status} ${text}`,
+        res.status,
+        firestoreErrorReason(text),
+      );
+    }
     const json = (await res.json()) as unknown;
     const rows = Array.isArray(json) ? json : [];
     const out: FirestoreDoc[] = [];
@@ -346,6 +462,10 @@ export class FirestoreClient {
         out.push(this.docFromJson(r.document as Record<string, unknown>));
       }
     }
+    // A query bills per document returned, one read minimum —
+    // this is the call whose unbounded runs drained the pool
+    // in the Dec 14, 2026 incident, so it is counted exactly.
+    this.countUsage('read', Math.max(1, out.length));
     return out;
   }
 
@@ -358,7 +478,15 @@ export class FirestoreClient {
         method: 'POST',
         body: JSON.stringify({ writes: chunk.map((name) => ({ delete: name })) }),
       });
-      if (!res.ok) throw new Error(`firestore commit failed: ${res.status} ${await res.text()}`);
+      if (!res.ok) {
+        const text = await res.text();
+        throw new FirestoreApiError(
+          `firestore commit failed: ${res.status} ${text}`,
+          res.status,
+          firestoreErrorReason(text),
+        );
+      }
+      this.countUsage('write', chunk.length);
       await res.text().catch(() => '');
     }
   }
