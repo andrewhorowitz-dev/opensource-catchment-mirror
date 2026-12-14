@@ -25,6 +25,7 @@ export type { AccountStreamStats } from '../core/stream-stats.js';
 import type { LastSyncError } from '../core/sync-error.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
+import type { ConfigIssue, ConfigValidation } from './config.js';
 
 /**
  * The collation scheduler state as carried on the health surface
@@ -100,10 +101,27 @@ export interface AccountHealth {
   debug?: string;
 }
 
+/**
+ * The config-coherence verdict as carried on the health surface
+ * (Dec 14, 2026): WHICH effective config is live (the
+ * fingerprint — a hash, never values), the hard failures sync
+ * is refusing on, and the soft warnings. Invariant names and
+ * relational details only, like everything else on this
+ * surface: the operator can see that a rule is broken and
+ * which, never a config dump.
+ */
+export interface ConfigHealth {
+  fingerprint: string;
+  hardFailures: ConfigIssue[];
+  warnings: ConfigIssue[];
+}
+
 export interface CollectorHealth {
   tenantId: TenantId;
   /** Ingestion epoch (§13.4): false = the cache is closed. */
   ingestionEnabled: boolean;
+  /** Config coherence — present when the host wires the validation in. */
+  config?: ConfigHealth;
   accounts: AccountHealth[];
   /**
    * §5.2 monitor: total accounts that have authorized this OAuth
@@ -128,6 +146,8 @@ export interface HealthDeps {
    * opened its gate, Dec 14, 2026).
    */
   debugSyncErrors?: boolean;
+  /** The config-coherence validation of the effective config, when computed. */
+  configValidation?: ConfigValidation;
   /** Per-account DO health probe. */
   probe: (tenantId: TenantId, accountId: AccountId) => Promise<{
     freshness: FreshnessVerdict;
@@ -211,6 +231,15 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
   return {
     tenantId: deps.tenantId,
     ingestionEnabled: deps.ingestionEnabled,
+    ...(deps.configValidation
+      ? {
+          config: {
+            fingerprint: deps.configValidation.fingerprint,
+            hardFailures: deps.configValidation.hard,
+            warnings: deps.configValidation.soft,
+          },
+        }
+      : {}),
     accounts: out,
     authorizedUserCount,
     unknownIdentities,

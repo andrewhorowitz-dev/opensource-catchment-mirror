@@ -82,6 +82,7 @@ import {
   configFromEnv,
   redirectUri,
   secretsFromEnv,
+  validateConfig,
   type CollectorEnv,
 } from '../host/config.js';
 import { createFirestoreStores } from '../store/firestore-rest.js';
@@ -391,11 +392,24 @@ export class AccountSyncDO implements DurableObject {
     | { allowed: true }
     | {
         allowed: false;
-        reason: 'ingestion-disabled' | 'collating' | 'manual-hold' | 'no-notification';
+        reason:
+          | 'config-invalid'
+          | 'ingestion-disabled'
+          | 'collating'
+          | 'manual-hold'
+          | 'no-notification';
         retryAt: number | null;
       }
   > {
     const cfg = configFromEnv(this.env);
+    // Config coherence (Dec 14, 2026): a hard cross-field
+    // failure refuses every sync at this same choke point —
+    // fail closed — until the operator fixes the config. The
+    // failures themselves are named on /health; reads are not
+    // gated here and keep serving the cache.
+    if (validateConfig(cfg).hard.length > 0) {
+      return { allowed: false, reason: 'config-invalid', retryAt: null };
+    }
     if (!cfg.ingestionEnabled) {
       return { allowed: false, reason: 'ingestion-disabled', retryAt: null };
     }

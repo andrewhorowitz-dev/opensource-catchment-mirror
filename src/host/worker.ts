@@ -50,6 +50,7 @@ import {
   pushEndpoint,
   redirectUri,
   secretsFromEnv,
+  validateConfig,
   type CollectorEnv,
 } from './config.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
@@ -342,6 +343,9 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             ingestionEnabled: w.cfg.ingestionEnabled,
             knownEmails: overrides.knownEmails ?? knownEmailsFromEnv(env),
             debugSyncErrors: debugSyncErrorsEnabled(env),
+            configValidation: validateConfig(w.cfg, {
+              debugSyncErrors: debugSyncErrorsEnabled(env),
+            }),
             probe: async (tenantId, accountId) => {
               const stub = w.accountStub(tenantId, accountId);
               const res = await stub.fetch('https://do/health');
