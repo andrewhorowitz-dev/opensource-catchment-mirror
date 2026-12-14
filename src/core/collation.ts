@@ -36,9 +36,13 @@
  *     +67.5s, … at the defaults): errors space attempts out
  *     instead of hammering the upstream API, faster the longer
  *     the failure run lasts. A good pull resets the run.
- *   - Each successful OR empty pull subtracts the recovery step
- *     (−10s), never below the floor: the step-down is slow, there
- *     is no snap-back to the floor on a single success.
+ *   - Each successful OR empty pull subtracts a recovery step
+ *     that grows geometrically over consecutive successes
+ *     (−15s, −18s, −21.6s, … at the defaults), never below the
+ *     floor: the step-down mirrors the step-up's logic at a
+ *     gentler ratio, so a short success run still earns little,
+ *     while a sustained run walks the window back down instead
+ *     of grinding at a flat step. A failed pull resets the run.
  *   - The window is CAPPED at the max window (7200s). The
  *     penalty itself has no separate cap — it is bounded only
  *     because the window it feeds cannot pass the max. A window
@@ -82,8 +86,19 @@ export interface CollationPolicy {
    * the step flat.
    */
   errorGrowthRatio: number;
-  /** Subtracted from the window per successful or empty pull. */
+  /** Subtracted from the window on the first consecutive successful or empty pull. */
   recoveryStepMs: number;
+  /**
+   * Growth ratio of the recovery step over consecutive
+   * successes: the n-th consecutive success subtracts
+   * recoveryStepMs × recoveryGrowthRatio^(n−1). The mirror of
+   * errorGrowthRatio, at a gentler default (1.2 against 1.5):
+   * the window climbs fast and comes down slower, but a
+   * sustained success run still accelerates the descent instead
+   * of grinding at the flat base step. A ratio of 1 keeps the
+   * step flat (the pre-ratio behavior).
+   */
+  recoveryGrowthRatio: number;
   /**
    * The longest window the account can ever reach: failed pulls
    * step the window up toward it and never past it. The capped
@@ -103,11 +118,13 @@ export interface CollationPolicy {
 /**
  * The designed defaults (Dec 11, 2026): a 10-second floor, an
  * error step that grows by 1.5 per consecutive error (+30s,
- * +45s, +67.5s, …), −10s per good pull, a 2-hour max window
- * (the longest pause), a 1-hour probe interval, up to 5 seconds
- * of jitter. At the configuration surface each value's unit
- * follows its scale: seconds for the sub-minute knobs, hours
- * for the max window and the probe interval.
+ * +45s, +67.5s, …), a recovery step that grows by 1.2 per
+ * consecutive good pull (−15s, −18s, −21.6s, …; the ratio set
+ * Dec 14, 2026), a 2-hour max window (the longest pause), a
+ * 1-hour probe interval, up to 5 seconds of jitter. At the
+ * configuration surface each value's unit follows its scale:
+ * seconds for the sub-minute knobs, hours for the max window
+ * and the probe interval.
  * A deployment may override any of them with the CM_COLLATE_*
  * Worker vars (src/host/config.ts); an absent or unparseable
  * var falls back to these.
@@ -116,7 +133,8 @@ export const DEFAULT_COLLATION_POLICY: CollationPolicy = {
   floorMs: 10_000,
   errorStepMs: 30_000,
   errorGrowthRatio: 1.5,
-  recoveryStepMs: 10_000,
+  recoveryStepMs: 15_000,
+  recoveryGrowthRatio: 1.2,
   maxWindowMs: 7_200_000,
   probeAfterMs: 3_600_000,
   jitterMaxMs: 5_000,
@@ -153,6 +171,16 @@ export interface CollationState {
    */
   consecutiveErrors?: number;
   /**
+   * Consecutive successful or empty pulls since the last
+   * failed pull. It drives the geometric recovery step: the
+   * n-th consecutive success subtracts
+   * recoveryStepMs × recoveryGrowthRatio^(n−1). Optional for
+   * the same reason as consecutiveErrors: states persisted
+   * before the ratio change carry no count, and transitions
+   * treat an absent count as 0.
+   */
+  consecutiveSuccesses?: number;
+  /**
    * Epoch ms of the EARLIEST notification that arrived since
    * the last pull, or null when no notification is pending.
    * Notifications collate down to this one marker: later
@@ -185,6 +213,7 @@ export function initialCollationState(policy: CollationPolicy = DEFAULT_COLLATIO
     manualHold: false,
     lastReconcileAt: null,
     consecutiveErrors: 0,
+    consecutiveSuccesses: 0,
     pendingNotificationAt: null,
     lastNotificationAt: null,
     lastPullAt: null,
@@ -249,25 +278,31 @@ export function probeDue(state: CollationState, now: number, policy: CollationPo
 
 /**
  * Record a successful or empty pull: the window steps DOWN by
- * the recovery step, never below the floor, and the next pull
- * is due one (new) window from now. Success and empty are the
- * same outcome class here by design — both prove the upstream
- * is answering and the account is caught up. Either also
- * resets the consecutive-error count to zero.
+ * the recovery step for this success's position in the
+ * consecutive-success run — the n-th consecutive success
+ * subtracts recoveryStepMs × recoveryGrowthRatio^(n−1), so at
+ * the defaults the steps are −15s, −18s, −21.6s, −25.92s, … —
+ * never below the floor, and the next pull is due one (new)
+ * window from now. Success and empty are the same outcome
+ * class here by design — both prove the upstream is answering
+ * and the account is caught up. Either also resets the
+ * consecutive-error count to zero: a good pull ends the
+ * failure run, and the next failure starts again at the base
+ * error step.
  */
 export function applyPullSuccess(
   state: CollationState,
   now: number,
   policy: CollationPolicy,
 ): { state: CollationState; entries: CollationLogEntry[] } {
-  const windowMs = Math.max(policy.floorMs, state.windowMs - policy.recoveryStepMs);
+  const consecutiveSuccesses = (state.consecutiveSuccesses ?? 0) + 1;
+  const stepMs = Math.round(policy.recoveryStepMs * Math.pow(policy.recoveryGrowthRatio, consecutiveSuccesses - 1));
+  const windowMs = Math.max(policy.floorMs, state.windowMs - stepMs);
   const entries: CollationLogEntry[] = [];
   if (windowMs !== state.windowMs) {
     entries.push({ at: now, kind: 'window-down', fromMs: state.windowMs, toMs: windowMs });
   }
-  // A good pull ends the failure run: the next failure starts
-  // again at the base error step.
-  return { state: { ...state, windowMs, consecutiveErrors: 0, nextPullAt: now + windowMs }, entries };
+  return { state: { ...state, windowMs, consecutiveErrors: 0, consecutiveSuccesses, nextPullAt: now + windowMs }, entries };
 }
 
 /**
@@ -294,7 +329,9 @@ export function applyPullFailure(
   if (windowMs !== state.windowMs) {
     entries.push({ at: now, kind: 'window-up', fromMs: state.windowMs, toMs: windowMs });
   }
-  return { state: { ...state, windowMs, consecutiveErrors, nextPullAt: now + windowMs }, entries };
+  // A failed pull ends the success run: the next success starts
+  // again at the base recovery step.
+  return { state: { ...state, windowMs, consecutiveErrors, consecutiveSuccesses: 0, nextPullAt: now + windowMs }, entries };
 }
 
 export type CollationGateDecision =

@@ -266,6 +266,7 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_COLLATE_ERROR_STEP_SECONDS?: string;
   /** Dimensionless (may be fractional); below 1 → the default. */
   CM_COLLATE_ERROR_GROWTH_RATIO?: string;
+  CM_COLLATE_RECOVERY_GROWTH_RATIO?: string;
   CM_COLLATE_RECOVERY_STEP_SECONDS?: string;
   CM_COLLATE_MAX_WINDOW_HOURS?: string;
   CM_COLLATE_PROBE_AFTER_HOURS?: string;
@@ -441,6 +442,7 @@ function collationFromEnv(env: CollectorEnv): CollationPolicy {
     errorStepMs: secondsVar(env.CM_COLLATE_ERROR_STEP_SECONDS, d.errorStepMs),
     errorGrowthRatio: ratioVar(env.CM_COLLATE_ERROR_GROWTH_RATIO, d.errorGrowthRatio),
     recoveryStepMs: secondsVar(env.CM_COLLATE_RECOVERY_STEP_SECONDS, d.recoveryStepMs),
+    recoveryGrowthRatio: ratioVar(env.CM_COLLATE_RECOVERY_GROWTH_RATIO, d.recoveryGrowthRatio),
     maxWindowMs: hoursVar(env.CM_COLLATE_MAX_WINDOW_HOURS, d.maxWindowMs, 1),
     probeAfterMs: hoursVar(env.CM_COLLATE_PROBE_AFTER_HOURS, d.probeAfterMs, 1),
     jitterMaxMs: secondsVar(env.CM_COLLATE_JITTER_MAX_SECONDS, d.jitterMaxMs),
