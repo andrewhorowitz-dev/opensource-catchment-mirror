@@ -22,7 +22,7 @@ describe('stream stats tracker (§11.2 counters)', () => {
       expect(snap[feed]).toEqual({
         activeFollowers: 0,
         served: 0,
-        done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, error: 0 },
+        done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, paused: 0, error: 0 },
         reconnect: { bound: 0, 'token-expired': 0 },
       });
     }
@@ -206,25 +206,25 @@ const STREAMS: AccountStreamStats = {
   mail: {
     activeFollowers: 1,
     served: 4,
-    done: { complete: 2, revoked: 0, 'service-off': 0, 'key-rotated': 0, error: 1 },
+    done: { complete: 2, revoked: 0, 'service-off': 0, 'key-rotated': 0, paused: 0, error: 1 },
     reconnect: { bound: 1, 'token-expired': 0 },
   },
   calendar: {
     activeFollowers: 0,
     served: 0,
-    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, error: 0 },
+    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, paused: 0, error: 0 },
     reconnect: { bound: 0, 'token-expired': 0 },
   },
   tasks: {
     activeFollowers: 0,
     served: 0,
-    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, error: 0 },
+    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, paused: 0, error: 0 },
     reconnect: { bound: 0, 'token-expired': 0 },
   },
   notes: {
     activeFollowers: 0,
     served: 0,
-    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, error: 0 },
+    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, paused: 0, error: 0 },
     reconnect: { bound: 0, 'token-expired': 0 },
   },
 };

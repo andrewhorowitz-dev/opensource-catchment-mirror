@@ -38,6 +38,13 @@
  *     captures its own error text. Surfaces opened by the auto
  *     lane are marked `debugAuto`, which is what lets the Worker
  *     layer pass them through its manual-gate checks.
+ *   - The gate itself is now the log-level model (§10.8): the
+ *     surface's effective floor is CM_LOG_LEVEL, lowered to
+ *     debug by the legacy switch above (the transition mapping)
+ *     or by an active auto window — the auto lane's hard-class
+ *     trigger (§10.7) included. debugSyncErrorsEnabled below is
+ *     the configured half of that floor; the Durable Object
+ *     composes it with the per-account auto state.
  *
  * Sanitization is the safety-critical part. Only the error's NAME
  * and a scrubbed message are surfaced:
@@ -60,11 +67,34 @@
  * to the minimal surface.
  */
 
-import type { CollectorEnv } from './config.js';
+import { configFromEnv, type CollectorEnv } from './config.js';
+import { legacyDebugFloor, levelEnabled, moreVerboseFloor, type LogLevel } from '../core/log-level.js';
 
-/** The gate: exactly "1", nothing else (fail closed, like the rest). */
+/**
+ * The sync surface's CONFIGURED log floor (§10.8): the
+ * CM_LOG_LEVEL floor, lowered to debug when the legacy switch
+ * is set — the transition mapping (CM_DEBUG_SYNC_ERRORS=1
+ * reads as a debug floor for this surface). The auto-debug
+ * window's raise is per-account state and layers on top of
+ * this at the coordinator call site; this function is the
+ * deployment-wide half only.
+ */
+export function syncLogFloor(env: CollectorEnv): LogLevel {
+  const configured = configFromEnv(env).logLevel;
+  const legacy = legacyDebugFloor(env.CM_DEBUG_SYNC_ERRORS);
+  return legacy === null ? configured : moreVerboseFloor(configured, legacy);
+}
+
+/**
+ * Whether debug-level capture calls pass the sync surface's
+ * configured floor (§10.8). Under the pre-level boolean model
+ * this was exactly CM_DEBUG_SYNC_ERRORS === '1'; the mapping
+ * keeps that setting's meaning (a set switch still enables the
+ * surface) and adds the model's own spelling: CM_LOG_LEVEL at
+ * debug or trace enables it too. Fail closed otherwise.
+ */
 export function debugSyncErrorsEnabled(env: CollectorEnv): boolean {
-  return env.CM_DEBUG_SYNC_ERRORS === '1';
+  return levelEnabled('debug', syncLogFloor(env));
 }
 
 const MAX_MESSAGE_CHARS = 200;

@@ -18,6 +18,7 @@
  *   POST /collation/hold    set an account's manual pull hold (operator-key auth)
  *   POST /collation/release release an account's manual pull hold (operator-key auth)
  *   POST /collation/reset   reset an account's collation state to fresh (operator-key auth)
+ *   POST /sync/resume       clear an account's hard-class sync pause (operator-key auth)
  *
  * Plus the daily scheduled watch-renewal sweep (§3.1, extended to
  * calendar channels in Phase 2), which reaches each account's
@@ -55,7 +56,14 @@ import {
 } from './config.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
-import { buildHealth, type AccountCollationHealth, type AccountStreamStats } from './health.js';
+import {
+  buildHealth,
+  type AccountCollationHealth,
+  type AccountStreamStats,
+  type BufferStatsView,
+  type SyncPauseState,
+  type UsageView,
+} from './health.js';
 import type { LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
@@ -355,6 +363,9 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 lastFailedSyncAt: number | null;
                 consecutiveFailures: number;
                 lastSyncError?: LastSyncError | null;
+                pause?: SyncPauseState | null;
+                usage?: UsageView;
+                bufferStats?: BufferStatsView;
                 collation?: AccountCollationHealth;
                 streams?: AccountStreamStats;
                 recentTombstones?: { id: string; at: number }[];
@@ -520,6 +531,48 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             detail: { via: 'operator' },
           });
           return Response.json({ kind: 'collation-reset', accountId: body.accountId, collation: payload.collation });
+        }
+        case '/sync/resume': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action: the OPERATOR key only, under exactly
+          // the /revoke discipline (Security S2) — resuming an
+          // account restarts its pulls against a resource whose
+          // exhaustion a human has judged recovered, so a
+          // read-only reader key must never authorize it. Fail
+          // closed when the operator slot is not deposited. This
+          // route is the ONLY resume path (§10.7): no timer, no
+          // probe, no automatic caller exists.
+          if (!w.secrets.operatorKey) {
+            return Response.json({ kind: 'error', code: 'OPERATOR_KEY_NOT_SET' }, { status: 503 });
+          }
+          const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer /, '');
+          const presentedHash = await sha256Hex(presented);
+          const expectedHash = await sha256Hex(w.secrets.operatorKey);
+          if (
+            !presented ||
+            !timingSafeEqual(new TextEncoder().encode(presentedHash), new TextEncoder().encode(expectedHash))
+          ) {
+            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          }
+          const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
+          if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const res = await stub.fetch('https://do/sync-resume', { method: 'POST' });
+          if (!res.ok) return Response.json({ kind: 'error', code: 'RESUME_FAILED' }, { status: 502 });
+          const payload = (await res.json()) as { resumed?: boolean; pause?: unknown };
+          await w.stores.writer.auditLog.append({
+            type: 'sync-resume',
+            tenantId: w.cfg.tenantId,
+            accountId: body.accountId,
+            at: Date.now(),
+            detail: { via: 'operator' },
+          });
+          return Response.json({
+            kind: 'sync-resume',
+            accountId: body.accountId,
+            resumed: payload.resumed === true,
+            ...(payload.pause !== undefined ? { pause: payload.pause } : {}),
+          });
         }
         default:
           return new Response('not found', { status: 404 });

@@ -529,6 +529,8 @@ function cfg(): CollectorConfig {
     calendarWindowForwardMs: 30 * 24 * 60 * 60 * 1000,
     calendarIds: [],
     clientTokenTtlMs: 60 * 60 * 1000,
+    logLevel: 'info',
+    usageBudget: { dailyReads: 50_000, dailyWrites: 20_000 },
   };
 }
 

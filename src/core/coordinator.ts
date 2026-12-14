@@ -21,15 +21,16 @@
  * inputs, so every trigger path paces the account identically.
  */
 
-import type {
-  AccountId,
-  CachedItem,
-  Change,
-  FeedId,
-  FeedState,
-  HealthSignals,
-  SyncCursors,
-  TenantId,
+import {
+  FEED_IDS,
+  type AccountId,
+  type CachedItem,
+  type Change,
+  type FeedId,
+  type FeedState,
+  type HealthSignals,
+  type SyncCursors,
+  type TenantId,
 } from './types.js';
 import { computeFreshness, type FreshnessVerdict } from './freshness.js';
 import {
@@ -46,7 +47,12 @@ import {
   type CollationPolicy,
   type CollationState,
 } from './collation.js';
-import { classifySyncError, type LastSyncError } from './sync-error.js';
+import {
+  classifyFailureClass,
+  classifySyncError,
+  failureCode,
+  type LastSyncError,
+} from './sync-error.js';
 
 export type { LastSyncError } from './sync-error.js';
 export type { CollationGateDecision, CollationLogEntry, CollationPolicy, CollationState } from './collation.js';
@@ -102,6 +108,9 @@ const COLLATION_KEY = 'collation';
 const COLLATION_LOG_KEY = 'collation-log';
 const APPLIED_FEED_STATES_KEY = 'applied-feed-states';
 const DEBUG_AUTO_KEY = 'debug-auto';
+const PAUSE_KEY = 'sync-pause';
+const USAGE_KEY = 'usage-counters';
+const BUFFER_STATS_KEY = 'buffer-stats';
 
 /**
  * The interval at which the full reconciliation (watch renewal +
@@ -310,6 +319,76 @@ export const DEFAULT_DEBUG_AUTO_POLICY: DebugAutoPolicy = {
 export interface DebugAutoState {
   triggeredAt: number;
   until: number;
+}
+
+/**
+ * The hard-failure pause record (§10.7): written by the FIRST
+ * failure of a hard class (quota / auth) and cleared only by the
+ * operator's manual resume. While it stands, the sync gate
+ * refuses every pull for the account — no collation retries, no
+ * reader fills — because a hard failure does not heal on retry
+ * timescales and every retry spends the resource that is gone.
+ * Codes and timestamps only, like every health record.
+ */
+export interface SyncPauseState {
+  /** The hard failure class that engaged the pause. */
+  failureClass: 'quota' | 'auth';
+  /** The failure's machine code (e.g. RESOURCE_EXHAUSTED). */
+  code: string;
+  /** When the pause engaged (epoch ms) — the incident start. */
+  since: number;
+}
+
+/** The daily Firestore budget the usage view is measured against (§10.7). */
+export interface UsageBudget {
+  dailyReads: number;
+  dailyWrites: number;
+}
+
+/** One UTC day's self-counted Firestore operations for this account (§10.7). */
+export interface UsageCounters {
+  /** The UTC day the counts belong to, `YYYY-MM-DD`. */
+  day: string;
+  reads: number;
+  writes: number;
+}
+
+/** The usage section carried on health (§10.7): today's counts, the budget, the headroom flag. */
+export interface UsageView extends UsageCounters {
+  readBudget: number;
+  writeBudget: number;
+  /** True once today's reads cross 80% of the read budget. */
+  headroomWarning: boolean;
+}
+
+/** The UTC day key a timestamp's usage counts belong to. */
+export function usageDay(at: number): string {
+  return new Date(at).toISOString().slice(0, 10);
+}
+
+/** One feed's buffer outcomes for a day (§11.3): the cheap layer's scoreboard. */
+export interface BufferFeedStats {
+  /** Requests served entirely from the buffer — no fill, no durable read. */
+  served: number;
+  /** Requests that fell through to a durable (Firestore) read. */
+  fallThrough: number;
+  /** Fills (sync pulls) the read paths triggered. */
+  fills: number;
+}
+
+/**
+ * The buffer hit/miss counters (§11.3, Dec 14, 2026): per feed,
+ * how today's read/stream requests were served — entirely from
+ * the recent-events buffer (the cheap, DO-local layer), by
+ * falling through to the durable store (the metered layer), or
+ * by triggering a fill. The served-vs-fall-through ratio is the
+ * buffer's whole justification, readable at a glance next to
+ * the usage counters it exists to keep down. Day-keyed like
+ * the usage record: the rollover is the reset.
+ */
+export interface BufferStatsView {
+  day: string;
+  feeds: Record<FeedId, BufferFeedStats>;
 }
 
 const DEFAULT_SIGNALS: HealthSignals = {
@@ -576,16 +655,47 @@ export class AccountCoordinator {
     // stays identifiable after the fact; only purge clears it.
     // Returns the record after this call, for the tracing surface.
     let errorRecord: LastSyncError | null = null;
+    let hardClass: 'quota' | 'auth' | null = null;
     if (opts.error !== undefined) {
-      errorRecord = { ...classifySyncError(opts.error), at: this.now() };
+      const marker = classifySyncError(opts.error);
+      const failureClass = classifyFailureClass(marker);
+      const code = failureCode(marker);
+      errorRecord = {
+        class: marker.class,
+        ...(code !== undefined ? { code } : {}),
+        failureClass,
+        at: this.now(),
+      };
       await this.storage.put(LAST_SYNC_ERROR_KEY, errorRecord);
+      if (failureClass === 'quota' || failureClass === 'auth') hardClass = failureClass;
+    }
+    // The hard-class pause (§10.7): the FIRST failure of a hard
+    // class engages the pause — quota exhaustion and dead
+    // credentials do not heal on retry timescales, so there is
+    // no threshold to reach first. An already-standing pause
+    // keeps its original record: its `since` is the incident
+    // start the alert leg dedupes on. The pause is cleared only
+    // by the operator's manual resume (resumeSyncPause).
+    if (hardClass !== null) {
+      const existingPause = await this.storage.get<SyncPauseState>(PAUSE_KEY);
+      if (!existingPause) {
+        await this.storage.put(PAUSE_KEY, {
+          failureClass: hardClass,
+          code: errorRecord?.code ?? hardClass,
+          since: this.now(),
+        });
+      }
     }
     // The auto-debug trigger (Dec 14, 2026): the failure that
     // reaches the threshold opens the minimum capture window. An
     // existing record is left untouched — the window does not
     // slide forward on each failure; debugAutoActive keeps
     // capture on while the failure run continues past the window.
-    if (consecutiveFailures >= this.debugAutoPolicy.threshold) {
+    // A HARD-class failure opens the window from the FIRST such
+    // failure, regardless of the count threshold (§10.7): the
+    // failures that pause an account are exactly the ones whose
+    // error text the operator will need.
+    if (consecutiveFailures >= this.debugAutoPolicy.threshold || hardClass !== null) {
       const existing = await this.storage.get<DebugAutoState>(DEBUG_AUTO_KEY);
       if (!existing) {
         const at = this.now();
@@ -638,6 +748,12 @@ export class AccountCoordinator {
    * can never outlive the recovery that ended it.
    */
   async debugAutoActive(at: number = this.now()): Promise<boolean> {
+    // While a hard-class pause stands, capture stays on (§10.7):
+    // the effective log floor is raised to debug for at least the
+    // auto window OR the pause, whichever lasts longer. The pause
+    // check comes first so the lazy clear below can never switch
+    // capture off mid-incident.
+    if ((await this.getSyncPause()) !== null) return true;
     const state = await this.getDebugAutoState();
     if (!state) return false;
     if (at < state.until) return true;
@@ -645,6 +761,108 @@ export class AccountCoordinator {
     if (signals.consecutiveFailures >= this.debugAutoPolicy.threshold) return true;
     await this.storage.delete(DEBUG_AUTO_KEY);
     return false;
+  }
+
+  /** The standing hard-class pause (§10.7), or null when the account is not paused. */
+  async getSyncPause(): Promise<SyncPauseState | null> {
+    return (await this.storage.get<SyncPauseState>(PAUSE_KEY)) ?? null;
+  }
+
+  /**
+   * The operator's manual resume (§10.7): clear the pause, zero
+   * the consecutive-failure count, and reset the collation window
+   * to fresh (preserving a manual hold, exactly as
+   * resetCollationState does) so the next scheduled or
+   * notification pull proceeds immediately rather than waiting
+   * out a backoff the pause made moot. Returns the pause record
+   * that stood, or null when the account was not paused. There
+   * is deliberately no automatic caller of this method: resume
+   * is a human decision, taken through the operator route only.
+   * The last-error record stays — it is history, not state.
+   */
+  async resumeSyncPause(): Promise<SyncPauseState | null> {
+    const pause = await this.getSyncPause();
+    if (pause === null) return null;
+    await this.storage.delete(PAUSE_KEY);
+    const signals = await this.getSignals();
+    await this.storage.put(SIGNALS_KEY, { ...signals, consecutiveFailures: 0 });
+    const current = await this.getCollationState();
+    const fresh: CollationState = {
+      ...initialCollationState(this.collationPolicy),
+      manualHold: current.manualHold,
+    };
+    await this.storage.put(COLLATION_KEY, fresh);
+    return pause;
+  }
+
+  /**
+   * Add self-counted Firestore operations to today's record
+   * (§10.7). The record is keyed by UTC day: a write whose day
+   * differs from the stored record starts a fresh day — the
+   * daily reset is the rollover itself, no timer needed.
+   */
+  async recordUsage(reads: number, writes: number, at: number = this.now()): Promise<void> {
+    if (reads <= 0 && writes <= 0) return;
+    const day = usageDay(at);
+    const current = await this.storage.get<UsageCounters>(USAGE_KEY);
+    const base: UsageCounters =
+      current && current.day === day ? current : { day, reads: 0, writes: 0 };
+    await this.storage.put(USAGE_KEY, {
+      day,
+      reads: base.reads + Math.max(0, Math.floor(reads)),
+      writes: base.writes + Math.max(0, Math.floor(writes)),
+    });
+  }
+
+  /** Today's self-counted usage (§10.7); a stale-day record reads as a fresh day. */
+  async getUsage(at: number = this.now()): Promise<UsageCounters> {
+    const day = usageDay(at);
+    const current = await this.storage.get<UsageCounters>(USAGE_KEY);
+    if (current && current.day === day) return current;
+    return { day, reads: 0, writes: 0 };
+  }
+
+  /** Today's usage measured against the budget (§10.7): the health surface's usage section. */
+  async usageView(budget: UsageBudget, at: number = this.now()): Promise<UsageView> {
+    const counters = await this.getUsage(at);
+    return {
+      ...counters,
+      readBudget: budget.dailyReads,
+      writeBudget: budget.dailyWrites,
+      headroomWarning: counters.reads >= Math.ceil(budget.dailyReads * 0.8),
+    };
+  }
+
+  /**
+   * Record one read/stream request's buffer outcome (§11.3).
+   * The read services call this at their decision points: a
+   * request counts exactly one of 'served' (answered entirely
+   * from the buffer) or neither — 'fall-through' and 'fill' are
+   * counted additionally as they happen, so a request that fell
+   * through AND filled shows in both of those columns and never
+   * in 'served'.
+   */
+  async recordBufferOutcome(
+    feed: FeedId,
+    outcome: 'served' | 'fall-through' | 'fill',
+    at: number = this.now(),
+  ): Promise<void> {
+    const view = await this.getBufferStats(at);
+    const stats = view.feeds[feed];
+    if (outcome === 'served') stats.served += 1;
+    else if (outcome === 'fall-through') stats.fallThrough += 1;
+    else stats.fills += 1;
+    await this.storage.put(BUFFER_STATS_KEY, view);
+  }
+
+  /** Today's buffer counters (§11.3), every feed present; a stale-day record reads as a fresh day. */
+  async getBufferStats(at: number = this.now()): Promise<BufferStatsView> {
+    const day = usageDay(at);
+    const current = await this.storage.get<BufferStatsView>(BUFFER_STATS_KEY);
+    if (current && current.day === day) return current;
+    const feeds = {} as Record<FeedId, BufferFeedStats>;
+    for (const feed of FEED_IDS) feeds[feed] = { served: 0, fallThrough: 0, fills: 0 };
+    return { day, feeds };
   }
 
   async freshness(feedSignals?: Partial<HealthSignals>): Promise<FreshnessVerdict> {
@@ -807,6 +1025,9 @@ export class AccountCoordinator {
       await this.storage.delete(COLLATION_LOG_KEY);
       await this.storage.delete(APPLIED_FEED_STATES_KEY);
       await this.storage.delete(DEBUG_AUTO_KEY);
+      await this.storage.delete(PAUSE_KEY);
+      await this.storage.delete(USAGE_KEY);
+      await this.storage.delete(BUFFER_STATS_KEY);
     });
   }
 }

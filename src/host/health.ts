@@ -18,7 +18,15 @@
  */
 
 import { computeFreshness, type FreshnessVerdict } from '../core/freshness.js';
-import type { CollationLogEntry, TombstoneRecord } from '../core/coordinator.js';
+import type {
+  BufferStatsView,
+  CollationLogEntry,
+  SyncPauseState,
+  TombstoneRecord,
+  UsageView,
+} from '../core/coordinator.js';
+
+export type { BufferStatsView, SyncPauseState, UsageView } from '../core/coordinator.js';
 import type { AccountStreamStats } from '../core/stream-stats.js';
 
 export type { AccountStreamStats } from '../core/stream-stats.js';
@@ -66,6 +74,31 @@ export interface AccountHealth {
    * successes, so a recovered failure stays identifiable.
    */
   lastSyncError?: LastSyncError;
+  /**
+   * The account's hard-class pause (§10.7) — present only while
+   * a pause stands: the failure class, the code that engaged
+   * it, and the incident start. While it stands, no pull runs
+   * for the account; resume is the operator's manual action
+   * only. This is the state the publisher's alert leg fires on.
+   */
+  pause?: SyncPauseState;
+  /**
+   * The account's self-counted Firestore usage for the current
+   * UTC day (§10.7) — present when the probe reports it: the
+   * day's reads and writes against the configured budget, with
+   * the headroom warning once reads cross 80% of the budget.
+   * Counts only, like everything on this surface.
+   */
+  usage?: UsageView;
+  /**
+   * The account's buffer hit/miss counters (§11.3) — present
+   * when the probe reports them: per feed, today's requests
+   * served entirely from the recent-events buffer, requests
+   * that fell through to a durable read, and fills triggered.
+   * The served-vs-fall-through ratio beside the usage section
+   * is the buffer's justification, readable at a glance.
+   */
+  bufferStats?: BufferStatsView;
   /**
    * The account's collation scheduler state (§10.5) — present
    * when the probe reports it: the current pull window, the
@@ -122,6 +155,15 @@ export interface CollectorHealth {
   ingestionEnabled: boolean;
   /** Config coherence — present when the host wires the validation in. */
   config?: ConfigHealth;
+  /**
+   * Tenant-wide self-counted Firestore usage (§10.7): the sum
+   * of the per-account counters (every account's Object counts
+   * its own traffic against the one project pool, so the sum
+   * is the pool's draw), against the configured budget, with
+   * the headroom warning on the sum. Present when at least one
+   * account's probe reported usage.
+   */
+  usage?: UsageView;
   accounts: AccountHealth[];
   /**
    * §5.2 monitor: total accounts that have authorized this OAuth
@@ -155,6 +197,9 @@ export interface HealthDeps {
     lastFailedSyncAt: number | null;
     consecutiveFailures: number;
     lastSyncError?: LastSyncError | null;
+    pause?: SyncPauseState | null;
+    usage?: UsageView;
+    bufferStats?: BufferStatsView;
     collation?: AccountCollationHealth;
     streams?: AccountStreamStats;
     recentTombstones?: TombstoneRecord[];
@@ -192,6 +237,9 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         lastFailedSyncAt: probeResult.lastFailedSyncAt,
         consecutiveFailures: probeResult.consecutiveFailures,
         ...(probeResult.lastSyncError ? { lastSyncError: probeResult.lastSyncError } : {}),
+        ...(probeResult.pause ? { pause: probeResult.pause } : {}),
+        ...(probeResult.usage !== undefined ? { usage: probeResult.usage } : {}),
+        ...(probeResult.bufferStats !== undefined ? { bufferStats: probeResult.bufferStats } : {}),
         ...(probeResult.collation !== undefined ? { collation: probeResult.collation } : {}),
         ...(probeResult.streams !== undefined ? { streams: probeResult.streams } : {}),
         ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0
@@ -228,9 +276,34 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
     }
   }
 
+  // The tenant usage aggregate (§10.7): every account's Object
+  // counts its own Firestore traffic against the one project
+  // pool, so the pool's draw is the sum. The budget and the
+  // headroom threshold are tenant-wide config — read them off
+  // the first reporting account and recompute the warning on
+  // the sum (a per-account warning is not the pool's warning).
+  const reporting = out.filter((a) => a.usage !== undefined);
+  const tenantUsage: UsageView | undefined =
+    reporting.length > 0
+      ? (() => {
+          const first = reporting[0]!.usage!;
+          const reads = reporting.reduce((sum, a) => sum + a.usage!.reads, 0);
+          const writes = reporting.reduce((sum, a) => sum + a.usage!.writes, 0);
+          return {
+            day: first.day,
+            reads,
+            writes,
+            readBudget: first.readBudget,
+            writeBudget: first.writeBudget,
+            headroomWarning: reads >= Math.ceil(first.readBudget * 0.8),
+          };
+        })()
+      : undefined;
+
   return {
     tenantId: deps.tenantId,
     ingestionEnabled: deps.ingestionEnabled,
+    ...(tenantUsage ? { usage: tenantUsage } : {}),
     ...(deps.configValidation
       ? {
           config: {

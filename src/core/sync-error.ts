@@ -43,8 +43,66 @@ export interface LastSyncError {
    * reason names the failure more precisely). Never a message.
    */
   code?: string;
+  /**
+   * The failure class (§10.7): 'quota' and 'auth' are the HARD
+   * classes that pause the account's sync on first occurrence;
+   * 'transient' is everything else and keeps the ordinary
+   * collation discipline. Absent on records written before the
+   * taxonomy existed.
+   */
+  failureClass?: SyncFailureClass;
   /** Epoch ms of the failure. */
   at: number;
+}
+
+/**
+ * The failure taxonomy (§10.7). A failure is HARD when retrying
+ * on any collation timescale cannot heal it: the provider says
+ * the resource pool is exhausted (quota), or the credential is
+ * dead (auth). Everything else is transient — per-minute rate
+ * throttles included: Gmail's rateLimitExceeded /
+ * userRateLimitExceeded clear on their own and must never pause
+ * an account.
+ */
+export type SyncFailureClass = 'quota' | 'auth' | 'transient';
+
+/** Provider reason slugs that mean the resource pool is gone. */
+const QUOTA_REASONS: ReadonlySet<string> = new Set(['RESOURCE_EXHAUSTED', 'quotaExceeded']);
+
+/** Provider reason slugs that mean the credential is dead. */
+const AUTH_REASONS: ReadonlySet<string> = new Set(['invalid_grant', 'UNAUTHENTICATED']);
+
+/**
+ * Classify a failure into the §10.7 taxonomy from the sanitized
+ * class marker alone — the same inputs classifySyncError already
+ * sanitizes (class name, reason slug, HTTP status; never the
+ * message). TokenDeadError is the vault's dead-refresh-token
+ * signal: an auth failure whose code is invalid_grant by
+ * construction. An HTTP 401 from any Google surface is an auth
+ * failure; a quota-named reason is a quota failure (a bare 429
+ * with no reason is a throttle — transient).
+ */
+export function classifyFailureClass(marker: { class: string; code?: string }): SyncFailureClass {
+  if (marker.class === 'TokenDeadError') return 'auth';
+  const code = marker.code;
+  if (code !== undefined) {
+    if (QUOTA_REASONS.has(code)) return 'quota';
+    if (AUTH_REASONS.has(code)) return 'auth';
+    if (code === '401') return 'auth';
+  }
+  return 'transient';
+}
+
+/**
+ * The code recorded for a failure: the marker's own code, with
+ * the one synthesized case — a dead token IS invalid_grant, so
+ * the record names the code even though TokenDeadError carries
+ * no reason property of its own.
+ */
+export function failureCode(marker: { class: string; code?: string }): string | undefined {
+  if (marker.code !== undefined) return marker.code;
+  if (marker.class === 'TokenDeadError') return 'invalid_grant';
+  return undefined;
 }
 
 /**

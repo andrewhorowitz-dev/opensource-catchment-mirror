@@ -101,7 +101,7 @@
  * (the caller gets the plain HTTP error, via preflight).
  */
 
-import type { AccountCoordinator } from './coordinator.js';
+import type { AccountCoordinator, SyncPauseState } from './coordinator.js';
 import { somethingWorse, workInProgress } from './errors.js';
 import { projectThinItem } from './thin.js';
 import type { CachedItem, FeedId } from './types.js';
@@ -212,7 +212,14 @@ export type SessionEnding = 'revoked' | 'service-off' | 'key-rotated';
 export interface StreamResult {
   watermark: number;
   outcome: StreamOutcome;
-  reason: 'complete' | SessionEnding | FollowEndReason;
+  reason: 'complete' | SessionEnding | FollowEndReason | 'paused';
+  /**
+   * The pause detail, present when the reason is 'paused'
+   * (§10.7): the hard-class code that engaged the pause and
+   * when — rendered onto the terminal done event so a consumer
+   * can present "paused since <time>" without a second call.
+   */
+  pause?: SyncPauseState;
 }
 
 /**
@@ -262,9 +269,12 @@ export class StreamReadService {
    * The pre-stream check: throws ReadContractError (SOMETHING_WORSE)
    * when the feed is down, so the caller can refuse with the plain
    * HTTP contract before any stream opens. Mirrors the first step of
-   * ReadService.read.
+   * ReadService.read. A paused account (§10.7) never refuses here:
+   * the stream itself serves the buffer and ends done/'paused', so
+   * a paused account cannot surface as repeated pre-stream 500s.
    */
   async preflight(feed: FeedId): Promise<void> {
+    if ((await this.deps.coordinator.getSyncPause()) !== null) return;
     const verdict = await this.deps.coordinator.freshness();
     if (verdict.state === 'down') {
       throw somethingWorse(`feed ${feed} is down: ${verdict.reasons.join(', ')}`);
@@ -313,8 +323,15 @@ export class StreamReadService {
   ): Promise<StreamResult> {
     const { coordinator } = this.deps;
 
+    // The hard-class pause (§10.7) is consulted before the down
+    // verdict: a paused account may also read as down (its
+    // failure count crossed the freshness threshold before the
+    // pause stopped the pulls), and the pause outcome — serve
+    // the buffer, end done/'paused' — is the truthful one; the
+    // down refusal would surface as repeated 500s instead.
+    const pause = await coordinator.getSyncPause();
     const verdict = await coordinator.freshness();
-    if (verdict.state === 'down') {
+    if (!pause && verdict.state === 'down') {
       throw somethingWorse(`feed ${feed} is down: ${verdict.reasons.join(', ')}`);
     }
 
@@ -364,8 +381,14 @@ export class StreamReadService {
     // once, at its newest version seen.
     const bufferCovered =
       this.deps.durableRead === undefined || since >= (await coordinator.getBufferFloor(feed));
+    let fellThrough = false;
     const sweepDurable = async (): Promise<void> => {
       if (bufferCovered || !this.deps.durableRead) return;
+      // The fall-through (§11.3): this request's completeness
+      // needed the durable store — count it, once per request
+      // (the durable sweep runs once, at catch-up).
+      fellThrough = true;
+      await coordinator.recordBufferOutcome(feed, 'fall-through');
       // No ending probe here, deliberately: the durable sweep is
       // part of catch-up's tail, which the ending discipline has
       // never probed (the buffer sweeps bracket the fill, and a
@@ -387,10 +410,24 @@ export class StreamReadService {
 
     try {
       const first = await sweep();
+      if (pause) {
+        // Paused (§10.7): the buffer sweep above is all the
+        // stream serves — no fill (a fill spends the resource
+        // the pause protects) and no durable sweep (it spends
+        // Firestore reads for the same reason) — and the stream
+        // ends done with the truthful reason, follow or not: a
+        // follow has nothing to wait for until an operator
+        // resumes the account. Buffer-served by construction.
+        await coordinator.recordBufferOutcome(feed, 'served');
+        return { watermark, outcome: 'done', reason: 'paused', pause };
+      }
       // The /read fill discipline, unchanged: a fresh cache with
       // anything in it answers as it stands; anything else fills.
+      let fillStarted = false;
       if (!(verdict.state === 'fresh' && first.windowSize > 0)) {
+        fillStarted = !this.inflight.has(feed);
         const fillPromise = this.startFill(feed);
+        if (fillStarted) await coordinator.recordBufferOutcome(feed, 'fill');
         let fillSettled = false;
         let fillFailed = false;
         void fillPromise.then(
@@ -431,6 +468,15 @@ export class StreamReadService {
       // or the follow's caught-up — so the delivered watermark
       // covers everything both tiers held above the caller's.
       await sweepDurable();
+
+      // The buffer scoreboard (§11.3): a request that neither
+      // filled nor fell through was served entirely from the
+      // buffer — count it once, here at catch-up completion
+      // (a follow's tail sweeps are the same request, not new
+      // ones).
+      if (!fillStarted && !fellThrough) {
+        await coordinator.recordBufferOutcome(feed, 'served');
+      }
 
       if (!opts.follow) {
         return { watermark, outcome: 'done', reason: 'complete' };

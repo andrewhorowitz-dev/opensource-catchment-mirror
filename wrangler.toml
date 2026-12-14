@@ -90,6 +90,21 @@ CM_CLIENT_TOKEN_TTL_MINUTES = "60"
 # (4 days / 200 per feed) apply when unset.
 CM_BUFFER_WINDOW_DAYS = "4"
 CM_BUFFER_PER_FEED_LIMIT = "200"
+# Minimum log level (§10.8): the floor of the ladder
+# trace < debug < info < warn < error at or above which gated
+# logging/debug-capture calls run. "debug" is the old boolean
+# model's "debug on". Default "info" when unset. (The legacy
+# CM_DEBUG_SYNC_ERRORS=1 setting still reads as a debug floor
+# for the sync surface — the transition mapping, §10.8.)
+CM_LOG_LEVEL = "info"
+# Daily Firestore budgets (§10.7): the reference line the
+# Worker's self-counted usage is measured against on health —
+# the read default is the old Spark free-tier pool, kept as a
+# spend guard on Blaze. Crossing 80% of the read budget raises
+# the headroom warning on health. Defaults (50000 / 20000)
+# apply when unset.
+CM_DAILY_READ_BUDGET = "50000"
+CM_DAILY_WRITE_BUDGET = "20000"
 # The read-encryption pair's PUBLIC half (§11.2): base64url raw
 # uncompressed P-256 point. It is public — a plain variable is
 # fine — and POST /authenticate serves it to authenticated
