@@ -124,7 +124,8 @@ export interface CollectorConfig {
    * notifications collect before a pull, how the window adapts to
    * failures and successes, the max window that caps it (the
    * capped window is the pause), the probe interval that bounds
-   * notification silence, and the per-fire jitter. From the
+   * how old the cursor may grow before a pull runs regardless
+   * of notifications, and the per-fire jitter. From the
    * CM_COLLATE_* vars; each var falls back to the designed
    * default when absent or unparseable.
    */

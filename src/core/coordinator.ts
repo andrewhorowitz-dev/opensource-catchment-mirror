@@ -587,10 +587,12 @@ export class AccountCoordinator {
   /**
    * Record a change notification's arrival for this account
    * (src/core/collation.ts): the pending marker keeps the
-   * earliest unconsumed arrival, and the arrival re-anchors the
-   * probe interval's silence measurement. Called by the
-   * Object's /notify route (the push webhook stamps arrivals as
-   * they land) and by the /sync route for push-derived work.
+   * earliest unconsumed arrival. The arrival does NOT re-anchor
+   * the probe — since the Dec 14, 2026 ruling the probe
+   * measures from the last pull alone, so arrivals can never
+   * extend it. Called by the Object's /notify route (the push
+   * webhook stamps arrivals as they land) and by the /sync
+   * route for push-derived work.
    */
   async noteNotification(): Promise<void> {
     const state = await this.getCollationState();

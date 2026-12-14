@@ -11,12 +11,18 @@
  *      collate down to one — the earliest unconsumed arrival is
  *      the pending marker — because one pull covers everything
  *      since the cursor, however many notifications announced it.
- *   2. PROBE. The silence since the last activity (the later of
- *      the last pull and the last notification) reaches the
- *      probe interval: if Pub/Sub has gone quiet — dead watch,
- *      dropped pushes — the account still checks in once per
- *      probe interval instead of never. "If it's been over an
- *      hour with no notifications, check regardless."
+ *   2. PROBE. The time since the last pull — the last moment
+ *      the sync cursors advanced — reaches the probe interval:
+ *      if Pub/Sub has gone quiet — dead watch, dropped pushes —
+ *      the account still checks in once per probe interval
+ *      instead of never. "If the cursor is over an hour old,
+ *      check regardless." The anchor is the cursor's age
+ *      against now, NEVER notification arrivals (Dec 14, 2026
+ *      ruling): an arrival is evidence the push channel lives,
+ *      not that data moved, and anchoring the probe on arrivals
+ *      let every notification push a stalled account's recovery
+ *      an hour further out — the probe slid forever and the
+ *      account never healed.
  *
  * No notification and no probe due means the timer fire does
  * nothing external at all: there is no reason to make the call.
@@ -106,9 +112,10 @@ export interface CollationPolicy {
    */
   maxWindowMs: number;
   /**
-   * The probe interval: at or over this much silence since the
-   * last activity (the later of the last pull and the last
-   * notification), a pull runs regardless of notifications.
+   * The probe interval: at or over this long since the last
+   * pull (the last advance of the sync cursors), a pull runs
+   * regardless of notifications. Notification arrivals never
+   * extend it (Dec 14, 2026 ruling).
    */
   probeAfterMs: number;
   /** Each timer fire adds a uniform random delay in [0, jitterMaxMs). */
@@ -193,9 +200,11 @@ export interface CollationState {
   pendingNotificationAt?: number | null;
   /**
    * Epoch ms of the most recent notification arrival, or null
-   * when none has ever been recorded. Together with lastPullAt
-   * it anchors the probe interval's silence measurement.
-   * Optional for the same pre-gating reason as above.
+   * when none has ever been recorded. Retained as a record (it
+   * rides the health surface); since the Dec 14, 2026 ruling it
+   * no longer anchors the probe — the probe measures from the
+   * last pull alone, so arrivals cannot extend it. Optional
+   * for the same pre-gating reason as above.
    */
   lastNotificationAt?: number | null;
   /**
@@ -256,24 +265,30 @@ export function applyNotification(
 }
 
 /**
- * The anchor of the probe interval's silence measurement: the
- * later of the last pull and the last notification. Absent
- * activity (a fresh or pre-gating state) anchors at the epoch,
- * which makes the probe due — a new account checks in rather
- * than waiting for a first notification that may never come.
+ * The anchor of the probe interval: the last admitted pull —
+ * the moment the sync cursors last advanced. Notification
+ * arrivals NEVER move it (Dec 14, 2026 ruling): an arrival
+ * proves the push channel lives, not that data moved, and the
+ * pre-ruling anchor (the later of the last pull and the last
+ * notification) let a steady stream of arrivals slide a
+ * stalled account's probe an hour out per arrival, forever.
+ * No pull on record (a fresh or pre-gating state) anchors at
+ * the epoch, which makes the probe due — a new account checks
+ * in rather than waiting for a first notification that may
+ * never come.
  */
-export function lastActivityAt(state: CollationState): number {
-  return Math.max(state.lastPullAt ?? 0, state.lastNotificationAt ?? 0);
+export function probeAnchorAt(state: CollationState): number {
+  return state.lastPullAt ?? 0;
 }
 
 /** Epoch ms at which the probe next comes due for this state. */
 export function probeDueAt(state: CollationState, policy: CollationPolicy): number {
-  return lastActivityAt(state) + policy.probeAfterMs;
+  return probeAnchorAt(state) + policy.probeAfterMs;
 }
 
-/** True when the silence since the last activity reaches the probe interval. */
+/** True when the cursor's age against now reaches the probe interval. */
 export function probeDue(state: CollationState, now: number, policy: CollationPolicy): boolean {
-  return now - lastActivityAt(state) >= policy.probeAfterMs;
+  return now - probeAnchorAt(state) >= policy.probeAfterMs;
 }
 
 /**

@@ -42,7 +42,8 @@
  * notification is pending (notifications collect here as they
  * arrive — the push webhook stamps them through /notify, and a
  * drained push hint re-stamps its own arrival) or when the
- * probe interval has elapsed in silence; otherwise the fire
+ * probe interval has elapsed since the last pull (the cursor's
+ * age — arrivals never extend it, Dec 14, 2026); otherwise the fire
  * makes no external call at all. The window paces the pulls
  * that do run and adapts per pull outcome through the
  * coordinator's success / failure recordings; capped at the max
@@ -551,18 +552,39 @@ export class AccountSyncDO implements DurableObject {
   }
 
   /**
-   * The moment the collation timer should next fire: the
-   * earliest moment anything could become due — the end of the
+   * The moment the collation timer should next fire, plus one
+   * jitter sample so accounts never fire in lockstep. The
+   * candidates are the moments worth firing at: the end of the
    * current collation window (a pending notification becomes
-   * pullable there), the probe deadline (a pull becomes
-   * admissible there even in silence), or the hourly
-   * reconciliation's due time (its ungated legs run there) —
-   * plus one jitter sample so accounts never fire in lockstep.
-   * While manually held, nothing can become due: a slow
-   * re-check at the max window (the release route re-arms
-   * anyway). When every candidate is already past, something is
-   * due now and the fire is one window out, as the schedule has
-   * always armed an already-due account.
+   * pullable there, and one that lands during the window is
+   * consumed at its end), the probe deadline (a pull becomes
+   * admissible there even in silence), and the hourly
+   * reconciliation's due time (its ungated legs run there).
+   *
+   * When a pull is admissible RIGHT NOW — the window has
+   * elapsed and a notification is pending or the probe is due —
+   * the fire clamps to now, the earliest alarm opportunity:
+   * a past-due probe deadline is never discarded in favor of a
+   * later candidate and never re-anchored into the future
+   * (Dec 14, 2026 ruling). The pre-ruling computation filtered
+   * past candidates out and fell back to one window out when
+   * all were past: a stalled account whose one due fire was
+   * lost saw its past-due window end dropped on every re-arm,
+   * while its probe deadline — then anchored on notification
+   * arrivals — slid an hour per arrival, so no recovery fire
+   * ever landed (Dec 14, 2026: the fourpshot account sat dead
+   * ~4 hours on exactly this chain). The probe now anchors on
+   * the last pull (the cursor's age), so its deadline is fixed
+   * the moment a pull lands; arrivals cannot slide it.
+   *
+   * Otherwise the earliest future candidate wins, as before.
+   * When no candidate is future and no pull is admissible —
+   * only the reconciliation is overdue (its legs failed and
+   * stay due) — the legacy pacing holds: one window out, so a
+   * persistently failing leg retries at window pace instead of
+   * spinning the alarm. While manually held, nothing can
+   * become due: a slow re-check at the max window (the release
+   * route re-arms anyway).
    */
   private async collationAlarmTime(): Promise<number> {
     const policy = configFromEnv(this.env).collation;
@@ -571,9 +593,17 @@ export class AccountSyncDO implements DurableObject {
     if (state.manualHold) {
       return now + policy.maxWindowMs + collationJitterMs(policy);
     }
+    const probeAt = probeDueAt(state, policy);
+    const pullDueAt =
+      (state.pendingNotificationAt ?? null) !== null
+        ? state.nextPullAt
+        : Math.max(state.nextPullAt, probeAt);
+    if (pullDueAt <= now) {
+      return now + collationJitterMs(policy);
+    }
     const candidates = [
       state.nextPullAt,
-      probeDueAt(state, policy),
+      probeAt,
       (state.lastReconcileAt ?? 0) + RECONCILE_INTERVAL_MS,
     ].filter((t) => t > now);
     const at = candidates.length > 0 ? Math.min(...candidates) : now + state.windowMs;

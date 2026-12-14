@@ -40,7 +40,7 @@ import type { ConfigIssue, ConfigValidation } from './config.js';
  * (§10.5): the account's current pull window, when the next pull
  * is due, its manual-hold flag, the notification markers (the
  * earliest pending arrival, the most recent arrival, the most
- * recent pull — the probe interval's anchors), and the most
+ * recent pull — the probe interval's anchor), and the most
  * recent window transitions. Codes, counts, and timestamps
  * only — a window that keeps climbing is visible here, which is
  * the point of logging every change.
