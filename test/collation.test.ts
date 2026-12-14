@@ -755,7 +755,7 @@ async function doHealth(instance: AccountSyncDO) {
 }
 
 describe('Durable Object collation timer', () => {
-  it('schedule-reconciliation arms the alarm at the floor window plus bounded jitter', async () => {
+  it('schedule-reconciliation arms a due account at the earliest opportunity plus bounded jitter', async () => {
     const { instance, storage } = makeDO();
     const before = Date.now();
 
@@ -765,8 +765,14 @@ describe('Durable Object collation timer', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { nextReconciliationAt: number };
     expect(body.nextReconciliationAt).toBe(storage.alarmAt);
-    expect(body.nextReconciliationAt).toBeGreaterThanOrEqual(before + 10 * SECOND);
-    expect(body.nextReconciliationAt).toBeLessThan(after + 15 * SECOND);
+    // A fresh account's pull is already due — no pull on record,
+    // so the probe is due at once and the window has elapsed —
+    // and a due pull arms at the earliest opportunity (Dec 14,
+    // 2026 ruling): now, plus one bounded jitter sample. Before
+    // the ruling the all-past fallback armed one floor window
+    // out instead.
+    expect(body.nextReconciliationAt).toBeGreaterThanOrEqual(before);
+    expect(body.nextReconciliationAt).toBeLessThan(after + 5 * SECOND);
   });
 
   it('a sync inside the collation window skips as collating', async () => {
@@ -1167,8 +1173,12 @@ describe('Durable Object collation timer arming', () => {
 
     expect(res.status).toBe(200);
     expect(storage.alarmAt).not.toBeNull();
-    expect(storage.alarmAt!).toBeGreaterThanOrEqual(before + 10 * SECOND);
-    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 15 * SECOND);
+    // The account's pull is already due (fresh state: probe due
+    // at once, window elapsed), so the heal arms at the
+    // earliest opportunity — now plus bounded jitter (Dec 14,
+    // 2026 ruling).
+    expect(storage.alarmAt!).toBeGreaterThanOrEqual(before);
+    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 5 * SECOND);
   });
 
   it('a dormant account carrying only a legacy hourly alarm is pulled onto the collation cadence by a fetch', async () => {
@@ -1183,8 +1193,10 @@ describe('Durable Object collation timer arming', () => {
     const after = Date.now();
 
     expect(res.status).toBe(200);
-    expect(storage.alarmAt!).toBeGreaterThanOrEqual(before + 10 * SECOND);
-    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 15 * SECOND);
+    // Pulled from an hour out to the earliest opportunity: the
+    // pull is due now (Dec 14, 2026 ruling).
+    expect(storage.alarmAt!).toBeGreaterThanOrEqual(before);
+    expect(storage.alarmAt!).toBeLessThanOrEqual(after + 5 * SECOND);
   });
 
   it('a fetch leaves a scheduler-set alarm in place', async () => {
