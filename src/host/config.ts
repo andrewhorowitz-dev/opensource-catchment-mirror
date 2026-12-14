@@ -28,7 +28,16 @@ import {
   DEFAULT_RECENT_BUFFER_POLICY,
   type DebugAutoPolicy,
   type RecentBufferPolicy,
+  type UsageBudget,
 } from '../core/coordinator.js';
+import {
+  DEFAULT_LOG_LEVEL,
+  isLogLevel,
+  parseLogLevel,
+  type LogLevel,
+} from '../core/log-level.js';
+
+export type { LogLevel } from '../core/log-level.js';
 import {
   DAY_MS,
   MAIL_RETENTION_DEFAULT_MS,
@@ -147,6 +156,34 @@ export interface CollectorConfig {
    * items per feed.
    */
   recentBuffer: RecentBufferPolicy;
+  /**
+   * The minimum log level (§10.8, Dec 14, 2026): the floor of
+   * the standard ladder (trace < debug < info < warn < error)
+   * at or above which gated logging and debug-capture calls
+   * run; below the floor they return immediately. From
+   * CM_LOG_LEVEL; absent or unrecognized falls back to the
+   * designed default (info). The old boolean "debug on" state
+   * is a floor of `debug`. Per-surface raises sit on top of
+   * this floor and can only widen capture: the legacy
+   * CM_DEBUG_SYNC_ERRORS=1 switch reads as a debug floor for
+   * the sync surface (the transition mapping, §10.8), and an
+   * active auto-debug window (§10.7) raises the sync surface's
+   * effective floor to debug for its duration.
+   */
+  logLevel: LogLevel;
+  /**
+   * The daily Firestore budget (§10.7, Dec 14, 2026): the
+   * reference line the Worker's self-counted usage is measured
+   * against on the health surface — the old Spark free-tier
+   * pool (50,000 reads/day), kept as a spend guard now that the
+   * project is on Blaze. From CM_DAILY_READ_BUDGET /
+   * CM_DAILY_WRITE_BUDGET; each falls back to its designed
+   * default when absent or unparseable. The budget gates
+   * nothing by itself: crossing 80% of the read budget raises
+   * the headroom warning on health, and the publisher alerts
+   * on it — the Worker never refuses work on its own counts.
+   */
+  usageBudget: UsageBudget;
   /**
    * The one-hour pull cap (spec §3.1) in milliseconds: no pull
    * ever reaches back further than this. From
@@ -363,6 +400,11 @@ export interface CollectorEnv extends Record<string, unknown> {
    * (src/host/debug-error.ts). Removed with the diagnostic. A live
    * setting since Dec 14, 2026: flipped via the Worker's settings,
    * never by a code deploy, and deploys preserve the live value.
+   * Under the log-level model (§10.8) this var is the legacy
+   * spelling of a debug floor for the sync surface: exactly "1"
+   * reads as CM_LOG_LEVEL=debug for that surface, layered over
+   * the configured floor — the transition mapping that keeps the
+   * live setting's meaning across the model change.
    */
   CM_DEBUG_SYNC_ERRORS?: string;
   /**
@@ -386,6 +428,22 @@ export interface CollectorEnv extends Record<string, unknown> {
    */
   CM_BUFFER_WINDOW_DAYS?: string;
   CM_BUFFER_PER_FEED_LIMIT?: string;
+  /**
+   * Minimum log level (§10.8) — a plain var, never a secret:
+   * one of trace | debug | info | warn | error (case-insensitive).
+   * Absent or unrecognized falls back to the designed default
+   * (info); parsing never throws.
+   */
+  CM_LOG_LEVEL?: string;
+  /**
+   * Daily Firestore budgets (§10.7) — plain vars, never
+   * secrets. Counts of operations per UTC day. Each falls back
+   * to its designed default (50000 reads — the old Spark pool;
+   * 20000 writes) when absent or unparseable; parsing never
+   * throws.
+   */
+  CM_DAILY_READ_BUDGET?: string;
+  CM_DAILY_WRITE_BUDGET?: string;
 }
 
 const DEFAULT_PROJECT_ID_PLACEHOLDER = 'PROJECT_ID_UNSET';
@@ -535,6 +593,11 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
       ),
       maxBytes: DEFAULT_RECENT_BUFFER_POLICY.maxBytes,
     },
+    logLevel: parseLogLevel(env.CM_LOG_LEVEL, DEFAULT_LOG_LEVEL),
+    usageBudget: {
+      dailyReads: parseBoundedInt(env.CM_DAILY_READ_BUDGET, 50_000, 1),
+      dailyWrites: parseBoundedInt(env.CM_DAILY_WRITE_BUDGET, 20_000, 1),
+    },
     cursorMaxAgeMs: fractionalHoursVar(env.CM_CURSOR_MAX_AGE_HOURS, MAX_PULL_WINDOW_MS),
     pullBatchSize: parseBoundedInt(env.CM_PULL_BATCH_SIZE, DEFAULT_PULL_BATCH_SIZE, 1),
     pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),
@@ -664,6 +727,9 @@ export function configFingerprint(cfg: CollectorConfig): string {
     cfg.calendarWindowForwardMs,
     cfg.calendarIds.join(','),
     cfg.clientTokenTtlMs,
+    cfg.logLevel,
+    cfg.usageBudget.dailyReads,
+    cfg.usageBudget.dailyWrites,
   ]);
   let hash = 0x811c9dc5;
   for (let i = 0; i < canonical.length; i++) {
@@ -678,9 +744,10 @@ export function configFingerprint(cfg: CollectorConfig): string {
  * Pure and total: any CollectorConfig — parsed from env or
  * built by hand — gets a verdict, never a throw. `opts`
  * carries the one coherence input that is not part of
- * CollectorConfig: the operator's manual debug switch
- * (CM_DEBUG_SYNC_ERRORS), which the debug coherence family
- * reads.
+ * CollectorConfig: whether a debug floor is in effect for the
+ * sync surface (CM_LOG_LEVEL at debug or below, or the legacy
+ * CM_DEBUG_SYNC_ERRORS=1 mapping, §10.8), which the debug
+ * coherence family reads.
  */
 export function validateConfig(
   cfg: CollectorConfig,
@@ -817,6 +884,31 @@ export function validateConfig(
       invariant: 'debug_manual_vs_auto',
       detail:
         'the auto-debug minimum window is shorter than the max collation window: an account pinned at the cap may run no retry inside the capture window',
+    });
+  }
+
+  // usage_budget_positive (§10.7): the headroom computation is
+  // a ratio against the daily budgets — a non-positive budget
+  // makes the ratio meaningless and the warning state a lie in
+  // one direction or the other. The env parser's floors
+  // guarantee positivity for parsed configs; the invariant
+  // guards the config object itself.
+  if (cfg.usageBudget.dailyReads <= 0 || cfg.usageBudget.dailyWrites <= 0) {
+    hard.push({
+      invariant: 'usage_budget_positive',
+      detail: 'a daily Firestore budget is not positive: the headroom ratio has no denominator',
+    });
+  }
+
+  // log_level_valid (§10.8): the floor must be a rung of the
+  // ladder — an off-ladder floor would silently enable or
+  // suppress capture depending on how comparisons fell out.
+  // The env parser falls back to the default for unrecognized
+  // values; the invariant guards hand-built configs.
+  if (!isLogLevel(cfg.logLevel)) {
+    hard.push({
+      invariant: 'log_level_valid',
+      detail: 'the minimum log level is not a rung of the trace/debug/info/warn/error ladder',
     });
   }
 
