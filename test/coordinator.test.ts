@@ -179,7 +179,12 @@ describe('last sync error record (§10.6)', () => {
     const record = await c.recordSyncFailure({
       error: new GmailApiError('list', 403, 'rateLimitExceeded'),
     });
-    expect(record).toEqual({ class: 'GmailApiError', code: 'rateLimitExceeded', at: NOW });
+    expect(record).toEqual({
+      class: 'GmailApiError',
+      code: 'rateLimitExceeded',
+      failureClass: 'transient',
+      at: NOW,
+    });
     expect(await c.getLastSyncError()).toEqual(record);
   });
 
@@ -200,7 +205,12 @@ describe('last sync error record (§10.6)', () => {
     await c.recordSyncFailure({ error: new GmailApiError('list', 403, 'rateLimitExceeded') });
     t = NOW + 60_000;
     await c.recordSyncFailure({ error: new GmailApiError('get', 404) });
-    expect(await c.getLastSyncError()).toEqual({ class: 'GmailApiError', code: '404', at: NOW + 60_000 });
+    expect(await c.getLastSyncError()).toEqual({
+      class: 'GmailApiError',
+      code: '404',
+      failureClass: 'transient',
+      at: NOW + 60_000,
+    });
   });
 
   it('survives a later success — the record is the most recent failure, not the current state', async () => {
@@ -208,7 +218,7 @@ describe('last sync error record (§10.6)', () => {
     await c.recordSyncFailure({ error: new Error('boom') });
     await c.recordSyncSuccess();
     expect((await c.getSignals()).consecutiveFailures).toBe(0);
-    expect(await c.getLastSyncError()).toEqual({ class: 'Error', at: NOW });
+    expect(await c.getLastSyncError()).toEqual({ class: 'Error', failureClass: 'transient', at: NOW });
   });
 
   it('purgeLocal clears the record with the rest of local state', async () => {
