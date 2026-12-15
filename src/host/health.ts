@@ -34,7 +34,7 @@ import type { LastSyncError } from '../core/sync-error.js';
 import type { AccountId, FeedState, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
 import type { CalendarCoverage } from '../feeds/calendar/calendar.js';
-import type { ConfigIssue, ConfigValidation } from './config.js';
+import type { ConfigIssue, ConfigValidation, EffectiveFeedState } from './config.js';
 
 export type { CalendarCoverage } from '../feeds/calendar/calendar.js';
 
@@ -132,13 +132,31 @@ export interface AccountHealth {
    */
   config?: AccountConfigHealth;
   /**
+   * The account's EFFECTIVE per-feed states (§19, Dec 15,
+   * 2026) — present when the probe reports them: for each feed
+   * the state this account's sync paths actually run under
+   * (the global var composed with the account's CM_ACCOUNT_FEEDS
+   * entry and, for calendar, its scope grant), with the layer
+   * that set it when it is not an unimpeded 'on' — 'global',
+   * 'account', or 'scope'. This is the per-account companion to
+   * the deployment-wide states on the config section: an
+   * account whose calendar is off says WHICH layer turned it
+   * off, so a config-off feed is never misread as a failure.
+   */
+  feeds?: { mail: EffectiveFeedState; calendar: EffectiveFeedState };
+  /**
    * The account's calendar coverage (Dec 15, 2026) — present
    * when the probe reports it: every calendar the account can
    * see — name, Google calendar ID, accessRole, primary flag,
    * and its effective status under the live configuration
-   * (mirrored / excluded) — computed at read time from the
-   * live calendar list, plus the selection warnings from the
-   * same computation. No event content. This is the published
+   * (mirrored / excluded / not-collecting / disabled-by-config),
+   * its richer disposition (collected / real-but-empty /
+   * skipped-by-class attribution / push status / cached-event
+   * count), and the account-level listState that separates a
+   * genuinely empty list from a scope refusal or a config
+   * disablement — computed at read time from the live calendar
+   * list, plus the selection warnings from the same
+   * computation. No event content. This is the published
    * derived calendar list for fleet consumers (travel logic,
    * the tracker, status pages read it rather than re-deriving
    * the selection), and the per-calendar signal whose absence
@@ -264,6 +282,7 @@ export interface HealthDeps {
     usage?: UsageView;
     bufferStats?: BufferStatsView;
     config?: AccountConfigHealth;
+    feeds?: { mail: EffectiveFeedState; calendar: EffectiveFeedState };
     calendars?: CalendarCoverage;
     collation?: AccountCollationHealth;
     streams?: AccountStreamStats;
@@ -306,6 +325,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         ...(probeResult.usage !== undefined ? { usage: probeResult.usage } : {}),
         ...(probeResult.bufferStats !== undefined ? { bufferStats: probeResult.bufferStats } : {}),
         ...(probeResult.config !== undefined ? { config: probeResult.config } : {}),
+        ...(probeResult.feeds !== undefined ? { feeds: probeResult.feeds } : {}),
         ...(probeResult.calendars !== undefined ? { calendars: probeResult.calendars } : {}),
         ...(probeResult.collation !== undefined ? { collation: probeResult.collation } : {}),
         ...(probeResult.streams !== undefined ? { streams: probeResult.streams } : {}),

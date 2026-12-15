@@ -51,10 +51,20 @@ export function renderHealthHtml(health: CollectorHealth): string {
     parts.push(
       `<p>Freshness: ${esc(account.freshness.state)} · consecutive failures ${account.consecutiveFailures}</p>`,
     );
+    if (account.feeds) {
+      const feedText = (label: string, feed: { state: string; limitedBy: string | null }) =>
+        `${label} ${esc(feed.state)}${feed.limitedBy ? ` (off at the ${esc(feed.limitedBy)} layer)` : ''}`;
+      parts.push(
+        `<p>Feeds: ${feedText('mail', account.feeds.mail)} · ${feedText('calendar', account.feeds.calendar)}</p>`,
+      );
+    }
     if (account.calendars) {
       parts.push('<h3>Calendars</h3>');
+      if (account.calendars.listState) {
+        parts.push(`<p>Calendar list: ${esc(account.calendars.listState.replace(/-/g, ' '))}</p>`);
+      }
       parts.push(
-        '<table><thead><tr><th>Calendar</th><th>ID</th><th>Access</th><th>Class</th><th>Primary</th><th>Status</th><th>Updates</th></tr></thead><tbody>',
+        '<table><thead><tr><th>Calendar</th><th>ID</th><th>Access</th><th>Class</th><th>Primary</th><th>Status</th><th>Disposition</th><th>Updates</th></tr></thead><tbody>',
       );
       for (const cal of account.calendars.calendars) {
         parts.push(
@@ -62,7 +72,8 @@ export function renderHealthHtml(health: CollectorHealth): string {
             `<td>${esc(cal.name ?? '')}</td><td><code>${esc(cal.calendarId)}</code></td>` +
             `<td>${esc(cal.accessRole ?? '')}</td><td>${esc(cal.accessClass.replace('-', ' '))}</td><td>${cal.primary ? 'yes' : ''}</td>` +
             `<td>${esc(cal.status)}</td>` +
-            `<td>${cal.status === 'excluded' ? '' : cal.pushUnsupported ? 'polling (push unsupported)' : 'push'}</td></tr>`,
+            `<td>${cal.coverageStatus ? esc(cal.coverageStatus.replace(/-/g, ' ')) : ''}${cal.cachedEventCount !== undefined ? ` · ${cal.cachedEventCount} cached` : ''}</td>` +
+            `<td>${cal.status === 'excluded' ? '' : cal.pushStatus === 'skipped-by-class' ? 'push skipped by class (polling)' : cal.pushUnsupported ? 'polling (push unsupported)' : 'push'}</td></tr>`,
         );
       }
       parts.push('</tbody></table>');

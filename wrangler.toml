@@ -72,6 +72,14 @@ CM_INGESTION_ENABLED = "false"
 # watch/channels renewed.
 CM_MAIL_STATE = "on"
 CM_CALENDAR_STATE = "off"
+# Per-account feed overrides (§19, Dec 15, 2026): entries
+# separated by ';', each `email:feed=state,feed=state` — e.g.
+# "a@example.com:calendar=off;b@example.com:mail=hold". The
+# map can only NARROW the global states above (never widen),
+# an unlisted account or feed follows the global state, and a
+# malformed value is a hard config failure — never a silent
+# default. Empty = no per-account overrides.
+CM_ACCOUNT_FEEDS = ""
 # Calendar window-sync edges (§3.2), in whole days: the initial
 # baseline and the re-sync after a 410 list events from this many
 # days before now to this many days after now. The defaults are
