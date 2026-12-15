@@ -119,6 +119,13 @@ class FakeStorage {
     return this.map.delete(key);
   }
   async setAlarm(): Promise<void> {}
+  async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+    const out = new Map<string, unknown>();
+    for (const [k, v] of this.map) {
+      if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
+    }
+    return out;
+  }
   async getAlarm(): Promise<number | null> {
     return null;
   }
@@ -176,8 +183,25 @@ describe('DO diagnostic surface', () => {
     expect(await res.json()).toEqual({ error: 'request failed' });
   });
 
-  it('a failing read fill carries the debug field on the /read error while the gate is on', async () => {
+  it('a /read error carries the debug field while the gate is on (§11.4: the capture comes from the failing stream fill — reads no longer fill)', async () => {
     const instance = makeFailingDO('1');
+    // Establish the (empty) mirror, then fail a stream fill:
+    // the fill's throw is captured in-Object while the gate is
+    // on. Revoking then makes the feed read as down, and the
+    // /read refusal carries the captured description.
+    await instance.fetch(new Request('https://do/mirror-rebuild', { method: 'POST' }));
+    // Consume the stream body: the fill runs as the stream is
+    // delivered, and its failure is what captures the debug
+    // description.
+    const streamRes = await instance.fetch(
+      new Request('https://do/read/stream', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ feed: 'mail', since: 0 }),
+      }),
+    );
+    await streamRes.text();
+    await instance.fetch(new Request('https://do/revoke', { method: 'POST' }));
     const res = await instance.fetch(
       new Request('https://do/read', {
         method: 'POST',
@@ -448,8 +472,21 @@ describe('auto-debug — DO surface', () => {
     expect(body.debugAuto).toBeUndefined();
   });
 
-  it('with the manual gate off and threshold 1, the first failing read fill carries debug with the debugAuto marker', async () => {
+  it('with the manual gate off and threshold 1, the first failing stream fill arms auto-debug and the /read error carries debug with the debugAuto marker', async () => {
     const instance = makeAutoDO('1');
+    await instance.fetch(new Request('https://do/mirror-rebuild', { method: 'POST' }));
+    // Consume the stream body: the fill runs as the stream is
+    // delivered, and its failure is what captures the debug
+    // description.
+    const streamRes = await instance.fetch(
+      new Request('https://do/read/stream', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ feed: 'mail', since: 0 }),
+      }),
+    );
+    await streamRes.text();
+    await instance.fetch(new Request('https://do/revoke', { method: 'POST' }));
     const res = await instance.fetch(
       new Request('https://do/read', {
         method: 'POST',

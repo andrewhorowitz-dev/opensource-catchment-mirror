@@ -130,6 +130,13 @@ class FakeStorage {
     return this.map.delete(key);
   }
   async setAlarm(): Promise<void> {}
+  async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+    const out = new Map<string, unknown>();
+    for (const [k, v] of this.map) {
+      if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
+    }
+    return out;
+  }
   async getAlarm(): Promise<number | null> {
     return null;
   }
@@ -326,7 +333,30 @@ async function bindAccount(ctx: Awaited<ReturnType<typeof setup>>) {
 
 describe('collector worker — end to end (fakes at every boundary)', () => {
   /** Token-first step 1 (§11.2): the reader key exchanges for a client token at /authenticate. */
-  async function authenticate(ctx: Awaited<ReturnType<typeof setup>>) {
+  /**
+ * Establish the account's mirror through the operator route
+ * (§11.4): POST /mirror/rebuild with the operator key until
+ * the rebuild reports done — the one-time establishment after
+ * which write-through keeps the mirror exact.
+ */
+async function rebuildMirror(ctx: Awaited<ReturnType<typeof setup>>) {
+  for (let i = 0; i < 10; i++) {
+    const res = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/mirror/rebuild', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${OPERATOR_KEY}` },
+        body: JSON.stringify({ accountId: SUB }),
+      }),
+      ctx.env,
+    );
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as { done?: boolean };
+    if (payload.done) return;
+  }
+  throw new Error('rebuild did not complete in 10 passes');
+}
+
+async function authenticate(ctx: Awaited<ReturnType<typeof setup>>) {
     const res = await ctx.handlers.fetch(
       new Request('https://collector.example.com/authenticate', {
         method: 'POST',
@@ -347,6 +377,7 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     // reconciliation legs and the initial backfill pull (a fresh
     // account is probe-due immediately).
     await ctx.runAlarm();
+    await rebuildMirror(ctx);
     const auth = await authenticate(ctx);
     const read = () =>
       ctx.handlers.fetch(
@@ -478,6 +509,7 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     await ctx.runAlarm();
     expect(ctx.calendarCalls.some((u) => u.includes('/calendars/cal-primary/events'))).toBe(true);
 
+    await rebuildMirror(ctx);
     const auth = await authenticate(ctx);
     const read = await ctx.handlers.fetch(
       new Request('https://collector.example.com/read', {
@@ -554,6 +586,7 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     const ctx = await setupSplitBundles();
     await bindAccount(ctx);
     await ctx.runAlarm();
+    await rebuildMirror(ctx);
 
     // With the reader bundle wired as the token store (the bug),
     // issuance's first write throws and this returns 500.
@@ -583,6 +616,7 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     const ctx = await setup({ CM_CALENDAR_RETENTION_DAYS: '30' });
     await bindAccount(ctx);
     await ctx.runAlarm();
+    await rebuildMirror(ctx);
 
     const auth = await authenticate(ctx);
     const read = await ctx.handlers.fetch(

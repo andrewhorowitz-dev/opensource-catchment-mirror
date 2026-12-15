@@ -61,6 +61,7 @@ function makeModule(
     store,
     stateStore,
     coordinator: coordinator(),
+    mirrorItems: async (feed) => store.listByAccount('tenant-1', 'sub-123', feed),
     now: () => NOW,
     newChannelId: () => 'chan-fixed',
     ...(extra.excludedCalendarNames ? { excludedCalendarNames: extra.excludedCalendarNames } : {}),

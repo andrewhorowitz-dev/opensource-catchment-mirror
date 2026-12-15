@@ -788,6 +788,13 @@ class FakeStorage {
     return this.map.delete(key);
   }
   async setAlarm(): Promise<void> {}
+  async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+    const out = new Map<string, unknown>();
+    for (const [k, v] of this.map) {
+      if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
+    }
+    return out;
+  }
   async getAlarm(): Promise<number | null> {
     return null;
   }
@@ -867,6 +874,16 @@ async function encryptedE2eSetup() {
   const instance = instances.get(`${TENANT}:${SUB}`);
   if (!instance) throw new Error('account Object was not created by the bind');
   await instance.alarm();
+  // §11.4: establish the mirror through the operator rebuild
+  // (the DO route; the Worker route's operator gate is covered
+  // by its own tests) so the reads below answer from the mirror.
+  for (let i = 0; i < 5; i++) {
+    const res = await instance.fetch(new Request('https://do/mirror-rebuild', { method: 'POST' }));
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as { done?: boolean };
+    if (payload.done) break;
+    if (i === 4) throw new Error('rebuild did not complete in 5 passes');
+  }
 
   const authenticate = async () => {
     const res = await handlers.fetch(

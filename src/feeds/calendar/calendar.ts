@@ -86,7 +86,7 @@
  * pass can never block another account's.)
  */
 
-import type { CachedItem, FeedState } from '../../core/types.js';
+import type { CachedItem, FeedId, FeedState } from '../../core/types.js';
 import type { AccountCoordinator } from '../../core/coordinator.js';
 import type { TenantStore } from '../../store/firestore.js';
 import type {
@@ -330,6 +330,14 @@ export interface CalendarModuleDeps {
    * CALENDAR_FILL_PAGE_BUDGET_DEFAULT.
    */
   fillPageBudget?: number;
+  /**
+   * The Durable Object mirror's items for a feed (§11.4): the
+   * ONLY source coverage counts are computed from. The health
+   * path is a read path — it never reads Firestore, and there
+   * is deliberately no fallback to the store here: the host
+   * wires this to the coordinator's mirror, always.
+   */
+  mirrorItems: (feed: FeedId) => Promise<CachedItem[]>;
   now?: () => number;
   /** Channel ID generator; injectable for tests. Defaults to crypto.randomUUID. */
   newChannelId?: () => string;
@@ -727,8 +735,10 @@ export class CalendarModule implements FeedModule {
     // Live cached-event counts per calendar (tombstones are
     // not events): the difference between a calendar that is
     // real but empty and one whose contents simply have not
-    // been established yet.
-    const cachedItems = await this.deps.store.listByAccount(ctx.tenantId, ctx.accountId, 'calendar');
+    // been established yet. Counts come from the mirror
+    // (§11.4) — this is a read path and never touches
+    // Firestore.
+    const cachedItems = await this.deps.mirrorItems('calendar');
     const cachedEventCounts = new Map<string, number>();
     for (const item of cachedItems) {
       const payload = item.payload as { status?: unknown } | null;

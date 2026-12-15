@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { TokenDeadError } from '../src/auth/token-vault.js';
 import {
   AccountCoordinator,
+  EMPTY_MIRROR_FEED_STATE,
   MemoryStorage,
   type SyncPauseState,
 } from '../src/core/coordinator.js';
@@ -360,10 +361,11 @@ function collectSink() {
 }
 
 describe('reads while paused (§10.7)', () => {
-  it('a read while paused serves the window and never triggers a fill', async () => {
+  it('a read while paused serves the mirror and never triggers a fill', async () => {
     const clock = manualClock();
     const c = coordinator(clock.now);
-    await c.applyChange({ kind: 'create', item: makeItem('mail', { id: 'm1' }) });
+    await c.putMirrorState('mail', { ...EMPTY_MIRROR_FEED_STATE, coverageStart: NOW });
+    await c.mirrorPut(makeItem('mail', { id: 'm1' }));
     await c.recordSyncSuccess();
     await c.recordSyncFailure({ error: QUOTA_ERROR() });
     let fills = 0;
@@ -400,22 +402,17 @@ describe('reads while paused (§10.7)', () => {
     expect(contractErr.message).toContain('RESOURCE_EXHAUSTED');
   });
 
-  it('a stream while paused serves the buffer and ends done/paused, no fill, no durable read', async () => {
+  it('a stream while paused serves the mirror and ends done/paused, no fill', async () => {
     const clock = manualClock();
     const c = coordinator(clock.now);
-    await c.applyChange({ kind: 'create', item: makeItem('mail', { id: 'm1' }) });
+    await c.mirrorPut(makeItem('mail', { id: 'm1' }));
     await c.recordSyncSuccess();
     await c.recordSyncFailure({ error: QUOTA_ERROR() });
     let fills = 0;
-    let durableCalls = 0;
     const reader = new StreamReadService({
       coordinator: c,
       fill: async () => {
         fills++;
-      },
-      durableRead: async () => {
-        durableCalls++;
-        return [];
       },
       sleep: clock.sleep,
       now: clock.now,
@@ -431,7 +428,6 @@ describe('reads while paused (§10.7)', () => {
       since: NOW,
     });
     expect(fills).toBe(0);
-    expect(durableCalls).toBe(0);
   });
 
   it('preflight does not refuse a paused account, even one that also reads as down', async () => {
@@ -577,6 +573,13 @@ class FakeStorage {
     return this.map.delete(key);
   }
   async setAlarm(): Promise<void> {}
+  async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+    const out = new Map<string, unknown>();
+    for (const [k, v] of this.map) {
+      if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
+    }
+    return out;
+  }
   async getAlarm(): Promise<number | null> {
     return null;
   }
@@ -784,78 +787,97 @@ describe('worker /sync/resume route (§10.7)', () => {
 
 // --- Buffer counters ---------------------------------------------------------------------
 
-describe('buffer counters (§11.3)', () => {
-  it('a covered stream request increments buffer-served and not fall-through', async () => {
+describe('buffer counters (§11.3, as amended by §11.4)', () => {
+  async function establish(c: AccountCoordinator, coverageStart: number) {
+    await c.putMirrorState('mail', { ...EMPTY_MIRROR_FEED_STATE, coverageStart });
+  }
+
+  it('a covered stream request increments mirror-served and not fall-through', async () => {
     const clock = manualClock();
     const c = coordinator(clock.now);
-    await c.applyChange({ kind: 'create', item: makeItem('mail', { id: 'm1' }) });
+    await establish(c, NOW);
+    await c.mirrorPut(makeItem('mail', { id: 'm1' }));
     await c.recordSyncSuccess();
-    let durableCalls = 0;
     const reader = new StreamReadService({
       coordinator: c,
       fill: async () => {
         throw new Error('a covered request must not fill');
       },
-      durableRead: async () => {
-        durableCalls++;
-        return [];
-      },
       sleep: clock.sleep,
       now: clock.now,
     });
     const { sink } = collectSink();
-    // The first apply set the feed's floor at NOW: a request at
-    // the floor is vouched for by the buffer alone.
+    // The mirror's coverage start is NOW: a request at the
+    // coverage start is vouched for by the mirror alone.
     const result = await reader.stream('mail', NOW, sink);
     expect(result.reason).toBe('complete');
-    expect(durableCalls).toBe(0);
     const stats = await c.getBufferStats(clock.now());
     expect(stats.feeds.mail).toEqual({ served: 1, fallThrough: 0, fills: 0 });
   });
 
-  it('an uncovered request increments fall-through, and a fill when one triggers', async () => {
+  it('a request the mirror cannot vouch for counts no fall-through and no fill — it records the backfill signal instead (§11.4)', async () => {
     const clock = manualClock();
     const c = coordinator(clock.now);
     let fills = 0;
-    let durableCalls = 0;
     const reader = new StreamReadService({
       coordinator: c,
       fill: async () => {
         fills++;
-        await c.applyChange({ kind: 'create', item: makeItem('mail', { id: 'filled' }) });
-        await c.recordSyncSuccess();
-      },
-      durableRead: async () => {
-        durableCalls++;
-        return [];
       },
       sleep: clock.sleep,
       now: clock.now,
     });
     const { sink } = collectSink();
-    // Cold buffer: the floor is +Infinity, so no watermark is covered.
+    // Unestablished mirror: no watermark is vouched for. Under
+    // §11.3 this request fell through to Firestore and counted
+    // a fall-through; under §11.4 there is no fall-through to
+    // count — the stream ends mirror-incomplete and the
+    // backfill signal is the record.
     const result = await reader.stream('mail', 0, sink);
-    expect(result.reason).toBe('complete');
-    expect(fills).toBe(1);
-    expect(durableCalls).toBe(1);
+    expect(result.reason).toBe('mirror-incomplete');
+    expect(fills).toBe(0);
     const stats = await c.getBufferStats(clock.now());
-    expect(stats.feeds.mail).toEqual({ served: 0, fallThrough: 1, fills: 1 });
+    expect(stats.feeds.mail).toEqual({ served: 0, fallThrough: 0, fills: 0 });
+    expect((await c.getMirrorState('mail')).backfillSignals).toBe(1);
   });
 
-  it('a read served from the window increments buffer-served; a read that fills increments fills', async () => {
+  it('a stream that fills counts the fill', async () => {
     const clock = manualClock();
-    const warm = coordinator(clock.now);
-    await warm.applyChange({ kind: 'create', item: makeItem('mail', { id: 'm1' }) });
-    await warm.recordSyncSuccess();
-    const warmReader = new ReadService({
-      coordinator: warm,
+    const c = coordinator(clock.now);
+    await establish(c, 0);
+    let fills = 0;
+    const reader = new StreamReadService({
+      coordinator: c,
       fill: async () => {
-        throw new Error('a warm read must not fill');
+        fills++;
+        await c.mirrorPut(makeItem('mail', { id: 'filled' }));
+        await c.recordSyncSuccess();
       },
       sleep: clock.sleep,
       now: clock.now,
     });
-    await warmReader.read('mail');
+    const { sink, items } = collectSink();
+    const result = await reader.stream('mail', 0, sink);
+    expect(result.reason).toBe('complete');
+    expect(items.map((i) => i.id)).toEqual(['filled']);
+    expect(fills).toBe(1);
+    const stats = await c.getBufferStats(clock.now());
+    expect(stats.feeds.mail).toEqual({ served: 0, fallThrough: 0, fills: 1 });
+  });
+
+  it('a read served from the mirror increments served; a read on an unestablished mirror refuses and counts nothing (§11.4: reads never fill)', async () => {
+    const clock = manualClock();
+    const warm = coordinator(clock.now);
+    await warm.putMirrorState('mail', { ...EMPTY_MIRROR_FEED_STATE, coverageStart: NOW });
+    await warm.mirrorPut(makeItem('mail', { id: 'm1' }));
+    await warm.recordSyncSuccess();
+    const warmReader = new ReadService({
+      coordinator: warm,
+      sleep: clock.sleep,
+      now: clock.now,
+    });
+    const items = await warmReader.read('mail');
+    expect(items.map((i) => i.id)).toEqual(['m1']);
     expect((await warm.getBufferStats(clock.now())).feeds.mail).toEqual({
       served: 1,
       fallThrough: 0,
@@ -865,30 +887,27 @@ describe('buffer counters (§11.3)', () => {
     const cold = coordinator(clock.now);
     const coldReader = new ReadService({
       coordinator: cold,
-      fill: async () => {
-        await cold.applyChange({ kind: 'create', item: makeItem('mail', { id: 'filled' }) });
-        await cold.recordSyncSuccess();
-      },
       sleep: clock.sleep,
       now: clock.now,
     });
-    await coldReader.read('mail');
+    await expect(coldReader.read('mail')).rejects.toMatchObject({ code: 'SOMETHING_WORSE' });
     expect((await cold.getBufferStats(clock.now())).feeds.mail).toEqual({
       served: 0,
       fallThrough: 0,
-      fills: 1,
+      fills: 0,
     });
+    expect((await cold.getMirrorState('mail')).backfillSignals).toBe(1);
   });
 
   it('buffer counters survive across requests within a day and reset on rollover', async () => {
     const clock = manualClock();
     const c = coordinator(clock.now);
-    await c.applyChange({ kind: 'create', item: makeItem('mail', { id: 'm1' }) });
+    await establish(c, NOW);
+    await c.mirrorPut(makeItem('mail', { id: 'm1' }));
     await c.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator: c,
       fill: async () => {},
-      durableRead: async () => [],
       sleep: clock.sleep,
       now: clock.now,
     });

@@ -76,6 +76,14 @@ export interface KeyValueStorage {
   get<T>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<boolean>;
+  /**
+   * List keys under a prefix (the mirror store's enumeration). The
+   * Durable Object adapter maps this to storage.list; the in-memory
+   * adapter scans its map. Optional so older embedders' adapters
+   * keep compiling — the mirror methods throw a clear error when
+   * an adapter cannot list, rather than silently under-serving.
+   */
+  listKeys?(prefix: string): Promise<string[]>;
 }
 
 /** In-memory KeyValueStorage, for tests and local development. */
@@ -89,6 +97,13 @@ export class MemoryStorage implements KeyValueStorage {
   }
   async delete(key: string): Promise<boolean> {
     return this.map.delete(key);
+  }
+  async listKeys(prefix: string): Promise<string[]> {
+    return [...this.map.keys()].filter((k) => k.startsWith(prefix)).sort();
+  }
+  /** Test hook: every key currently held. */
+  keys(): string[] {
+    return [...this.map.keys()];
   }
 }
 
@@ -125,6 +140,8 @@ const PAUSE_KEY = 'sync-pause';
 const USAGE_KEY = 'usage-counters';
 const BUFFER_STATS_KEY = 'buffer-stats';
 const CONFIG_STATE_KEY = 'config-state';
+const MIRROR_STATE_KEY = 'mirror-state';
+const REBUILD_KEY = 'mirror-rebuild';
 const PULL_GATE_KEY = 'pull-gate';
 
 /**
@@ -444,6 +461,76 @@ export interface BufferFeedStats {
 export interface BufferStatsView {
   day: string;
   feeds: Record<FeedId, BufferFeedStats>;
+}
+
+/**
+ * One feed's mirror state (§11.4): what the Durable Object mirror
+ * holds for the feed and how it got there — counts and timestamps
+ * only, like every health record. `coverageStart` is the earliest
+ * sourceUpdatedAt the mirror vouches for (set by the rebuild that
+ * established the mirror; null = the mirror has never been
+ * established for this feed and vouches for nothing — reads that
+ * need older coverage are answered as incomplete, never by
+ * reaching for Firestore). `verification` is the last rebuild's
+ * mirror-vs-Firestore comparison verdict for this feed.
+ */
+export interface MirrorFeedState {
+  /** Items currently held for this feed (computed from the keyspace on read). */
+  itemCount: number;
+  /** Earliest sourceUpdatedAt the mirror vouches for, or null when unestablished. */
+  coverageStart: number | null;
+  /** When the last write-through (put or delete) landed in the mirror. */
+  lastWriteThroughAt: number | null;
+  /** When a rebuild last copied this feed. */
+  lastRebuildAt: number | null;
+  /** The last rebuild verification verdict for this feed. */
+  verification: { at: number; ok: boolean; firestoreCount: number; mirrorCount: number } | null;
+  /** Reader requests that signaled a coverage gap in this feed. */
+  backfillSignals: number;
+  /** The most recent backfill signal, when one has been recorded. */
+  lastBackfillSignal: { at: number; since: number; reason: string } | null;
+}
+
+export const EMPTY_MIRROR_FEED_STATE: MirrorFeedState = {
+  itemCount: 0,
+  coverageStart: null,
+  lastWriteThroughAt: null,
+  lastRebuildAt: null,
+  verification: null,
+  backfillSignals: 0,
+  lastBackfillSignal: null,
+};
+
+/**
+ * The rebuild state (§11.4): the operator rebuild's progress,
+ * persisted so a bounded pass resumes where it stopped — a
+ * rebuild of a large tenant is many passes, never one unbounded
+ * sweep. `phase` walks copying → verifying → complete (or
+ * failed); while the phase is not complete/failed the account's
+ * pulls are paused (the rebuild owns the mirror). The frontier
+ * is the next feed + item ID to copy.
+ */
+export interface RebuildState {
+  phase: 'copying' | 'verifying' | 'complete' | 'failed';
+  startedAt: number;
+  updatedAt: number;
+  /** Feeds still to copy, in rotation order; the head is being copied. */
+  pendingFeeds: FeedId[];
+  /** The item ID the current feed's copy resumes after (exclusive), or null. */
+  frontierId: string | null;
+  /** Items copied so far, across all passes of this rebuild. */
+  copiedItems: number;
+  /** The verification verdict once the verifying phase lands. */
+  verification: { at: number; ok: boolean; detail: string } | null;
+  /** Why the rebuild failed, when it did (class/code only). */
+  failure: string | null;
+}
+
+/** The health surface's mirror section (§11.4): every feed's state plus the rebuild record. */
+export interface MirrorView {
+  feeds: Record<FeedId, MirrorFeedState>;
+  totalItems: number;
+  rebuild: RebuildState | null;
 }
 
 const DEFAULT_SIGNALS: HealthSignals = {
@@ -938,6 +1025,159 @@ export class AccountCoordinator {
   }
 
   // ------------------------------------------------------------------
+  // The Durable Object mirror (§11.4, Dec 15, 2026 — Andrew's
+  // strict-mirror ruling, superseding §11.3's tiered buffer).
+  //
+  // The mirror is a COMPLETE clone of this account's Firestore
+  // item set, held in this Object's own storage, one storage key
+  // per item (`mirror:<feed>:<id>`), plus the per-feed mirror
+  // state record below. Every item write lands in Firestore
+  // first and is written through to the mirror in the same
+  // operation (the host's MirrorWriter owns that pairing and its
+  // rollback); every read in the system is served from the
+  // mirror — no read path touches Firestore, and there is no
+  // fall-through. The ONLY Firestore item reads in the system
+  // happen inside the operator rebuild (src/core/rebuild.ts),
+  // which pauses the account, re-copies, verifies, and unpauses.
+  //
+  // The recent window above remains what it always was — the
+  // hot working set the pull bookkeeping (floors, stamps) runs
+  // on — but it no longer decides what a read may serve: reads
+  // enumerate the mirror.
+  // ------------------------------------------------------------------
+
+  /** The mirror item key for one item. */
+  private mirrorItemKey(feed: FeedId, id: string): string {
+    return `mirror:${feed}:${id}`;
+  }
+
+  private async listMirrorKeys(feed?: FeedId): Promise<string[]> {
+    if (!this.storage.listKeys) {
+      throw new Error('mirror storage adapter cannot list keys (listKeys not implemented)');
+    }
+    return this.storage.listKeys(feed ? `mirror:${feed}:` : 'mirror:');
+  }
+
+  /** Write one item into the mirror (the write-through's second half). */
+  async mirrorPut(item: CachedItem): Promise<void> {
+    await this.storage.put(this.mirrorItemKey(item.feed, item.id), item);
+    const state = await this.getMirrorState(item.feed);
+    await this.putMirrorState(item.feed, { ...state, lastWriteThroughAt: this.now() });
+  }
+
+  /** Remove one item from the mirror (the write-through delete's second half). */
+  async mirrorDelete(feed: FeedId, id: string): Promise<boolean> {
+    const existed = await this.storage.delete(this.mirrorItemKey(feed, id));
+    if (existed) {
+      const state = await this.getMirrorState(feed);
+      await this.putMirrorState(feed, { ...state, lastWriteThroughAt: this.now() });
+    }
+    return existed;
+  }
+
+  /** One mirrored item, or undefined when the mirror does not hold it. */
+  async mirrorGet(feed: FeedId, id: string): Promise<CachedItem | undefined> {
+    return this.storage.get<CachedItem>(this.mirrorItemKey(feed, id));
+  }
+
+  /** Every mirrored item for one feed (the read paths' enumeration). */
+  async mirrorList(feed: FeedId): Promise<CachedItem[]> {
+    const keys = await this.listMirrorKeys(feed);
+    const out: CachedItem[] = [];
+    for (const key of keys) {
+      const item = await this.storage.get<CachedItem>(key);
+      if (item) out.push(item);
+    }
+    return out;
+  }
+
+  /** The mirror's item IDs for one feed, without loading the items. */
+  async mirrorIds(feed: FeedId): Promise<string[]> {
+    const prefix = `mirror:${feed}:`;
+    const keys = await this.listMirrorKeys(feed);
+    return keys.map((k) => k.slice(prefix.length));
+  }
+
+  /** The per-feed mirror state record (§11.4): counts and markers only. */
+  async getMirrorState(feed: FeedId): Promise<MirrorFeedState> {
+    const states = await this.storage.get<Partial<Record<FeedId, MirrorFeedState>>>(MIRROR_STATE_KEY);
+    return states?.[feed] ?? { ...EMPTY_MIRROR_FEED_STATE };
+  }
+
+  /** Persist one feed's mirror state record. */
+  async putMirrorState(feed: FeedId, state: MirrorFeedState): Promise<void> {
+    const states =
+      (await this.storage.get<Partial<Record<FeedId, MirrorFeedState>>>(MIRROR_STATE_KEY)) ?? {};
+    await this.storage.put(MIRROR_STATE_KEY, { ...states, [feed]: state });
+  }
+
+  /** Every feed's mirror state (the health surface's mirror section). */
+  async getMirrorView(): Promise<MirrorView> {
+    const feeds = {} as Record<FeedId, MirrorFeedState>;
+    let totalItems = 0;
+    for (const feed of FEED_IDS) {
+      // The count is computed from the keyspace, never trusted
+      // from a counter: the health surface must report what the
+      // mirror actually holds.
+      const count = (await this.listMirrorKeys(feed)).length;
+      const state = await this.getMirrorState(feed);
+      feeds[feed] = { ...state, itemCount: count };
+      totalItems += count;
+    }
+    const rebuild = await this.getRebuildState();
+    return { feeds, totalItems, rebuild };
+  }
+
+  /**
+   * Record that a reader asked for coverage the mirror cannot
+   * vouch for (§11.4): the backfill signal. The reader is answered
+   * from mirror-held state (known-empty / known-failure /
+   * incomplete) — the signal is how the sync machinery and the
+   * operator learn the mirror wants attention; it never turns
+   * into a reader-side Firestore read. The latest signal per feed
+   * is kept, with a running count.
+   */
+  async recordBackfillSignal(feed: FeedId, since: number, reason: string): Promise<void> {
+    const state = await this.getMirrorState(feed);
+    await this.putMirrorState(feed, {
+      ...state,
+      backfillSignals: state.backfillSignals + 1,
+      lastBackfillSignal: { at: this.now(), since, reason },
+    });
+  }
+
+  /** The rebuild state record (§11.4), or null when no rebuild has ever run. */
+  async getRebuildState(): Promise<RebuildState | null> {
+    return (await this.storage.get<RebuildState>(REBUILD_KEY)) ?? null;
+  }
+
+  /** Persist the rebuild state record. */
+  async putRebuildState(state: RebuildState | null): Promise<void> {
+    if (state === null) {
+      await this.storage.delete(REBUILD_KEY);
+      return;
+    }
+    await this.storage.put(REBUILD_KEY, state);
+  }
+
+  /** True while a rebuild holds the account paused (§11.4). */
+  async rebuildActive(): Promise<boolean> {
+    const state = await this.getRebuildState();
+    return state !== null && state.phase !== 'complete' && state.phase !== 'failed';
+  }
+
+  /** Drop every mirrored item (purge / rebuild restart). Returns how many were dropped. */
+  async mirrorClear(): Promise<number> {
+    const keys = await this.listMirrorKeys();
+    let dropped = 0;
+    for (const key of keys) {
+      if (await this.storage.delete(key)) dropped++;
+    }
+    await this.storage.delete(MIRROR_STATE_KEY);
+    return dropped;
+  }
+
+  // ------------------------------------------------------------------
   // The per-feed pull gate (Dec 15, 2026, src/core/pull-gate.ts):
   // the probe cadence and the failure record the health surface
   // serves. Persisted per feed in this Object's storage — the
@@ -1162,6 +1402,11 @@ export class AccountCoordinator {
    */
   async purgeLocal(): Promise<void> {
     await this.serialize(async () => {
+      // The mirror is part of the local state (§11.4): a purge
+      // drops every mirrored item and the rebuild record with
+      // the rest — the durable half is purged by the caller.
+      await this.mirrorClear();
+      await this.storage.delete(REBUILD_KEY);
       await this.storage.delete(WINDOW_KEY);
       await this.storage.delete(BUFFER_FLOORS_KEY);
       await this.storage.delete(BUFFER_APPLIED_KEY);

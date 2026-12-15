@@ -13,6 +13,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AccountCoordinator,
+  EMPTY_MIRROR_FEED_STATE,
   MemoryStorage,
   type RecentBufferPolicy,
 } from '../src/core/coordinator.js';
@@ -161,33 +162,23 @@ describe('recent-events buffer — coverage floor (§11.3)', () => {
   });
 });
 
-describe('tiered stream read (§11.3)', () => {
-  it('a covered request serves from the buffer with no durable read and no fill', async () => {
+describe('mirror stream read (§11.4 — supersedes the §11.3 tiered read)', () => {
+  async function establish(c: AccountCoordinator, feed: 'mail', coverageStart: number) {
+    await c.putMirrorState(feed, { ...EMPTY_MIRROR_FEED_STATE, coverageStart });
+  }
+
+  it('a covered request serves from the mirror with no fill', async () => {
     const clock = manualClock();
     const c = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), clock.now);
-    await c.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'old', sourceUpdatedAt: NOW }),
-    });
+    await establish(c, 'mail', NOW);
+    await c.mirrorPut(makeItem('mail', { id: 'old', sourceUpdatedAt: NOW }));
     await c.recordSyncSuccess();
-    clock.advance(500);
-    await c.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'new', sourceUpdatedAt: NOW + 400 }),
-    });
-    // The floor is the first apply's epoch (NOW); since == the
-    // floor is covered by definition.
-    expect(await c.getBufferFloor('mail')).toBe(NOW);
-    let durableReads = 0;
+    await c.mirrorPut(makeItem('mail', { id: 'new', sourceUpdatedAt: NOW + 400 }));
     let fills = 0;
     const reader = new StreamReadService({
       coordinator: c,
       fill: async () => {
         fills++;
-      },
-      durableRead: async () => {
-        durableReads++;
-        return [];
       },
       sleep: clock.sleep,
       now: clock.now,
@@ -197,80 +188,70 @@ describe('tiered stream read (§11.3)', () => {
     expect(items.map((i) => i.id)).toEqual(['new']);
     expect(watermark).toBe(NOW + 400);
     expect(reason).toBe('complete');
-    expect(durableReads).toBe(0);
     expect(fills).toBe(0);
   });
 
-  it('an uncovered request falls back to the durable store, deduped against the buffer', async () => {
+  it('a request below the coverage start is answered from mirror state: held items swept, the gap signaled, the end labeled mirror-incomplete', async () => {
     const clock = manualClock();
     const c = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), clock.now);
-    await c.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'buffered', sourceUpdatedAt: NOW - 100 }),
-    });
+    await c.mirrorPut(makeItem('mail', { id: 'mirrored', sourceUpdatedAt: NOW - 100 }));
     await c.recordSyncSuccess();
-    let durableReads = 0;
+    await c.mirrorPut(makeItem('mail', { id: 'mirror-only', sourceUpdatedAt: NOW - 5000 }));
+    await establish(c, 'mail', NOW);
+    let fills = 0;
     const reader = new StreamReadService({
       coordinator: c,
-      fill: async () => {},
-      durableRead: async () => {
-        durableReads++;
-        return [
-          makeItem('mail', { id: 'durable-only', sourceUpdatedAt: NOW - 5000 }),
-          // The same item the buffer holds, at the same version:
-          // delivered once, from the buffer sweep.
-          makeItem('mail', { id: 'buffered', sourceUpdatedAt: NOW - 100 }),
-          // Below the caller's watermark: never delivered.
-          makeItem('mail', { id: 'ancient', sourceUpdatedAt: NOW - 20000 }),
-        ];
+      fill: async () => {
+        fills++;
       },
       sleep: clock.sleep,
       now: clock.now,
     });
     const { sink, items } = collectSink();
-    // since (NOW-10000) is below the floor (the epoch, NOW):
-    // the buffer alone cannot vouch for this window.
-    const { watermark } = await reader.stream('mail', NOW - 10000, sink);
-    expect(items.map((i) => i.id)).toEqual(['buffered', 'durable-only']);
+    // since (NOW-10000) is below the coverage start (NOW): the
+    // mirror cannot vouch for the whole window. The read does
+    // NOT reach for Firestore — it sweeps what the mirror
+    // holds, records the backfill signal, and ends labeled.
+    const { watermark, reason } = await reader.stream('mail', NOW - 10000, sink);
+    // Mirror enumeration is key-ordered (storage list order);
+    // delivery order is not part of the contract — the
+    // watermark and the id set are.
+    expect(items.map((i) => i.id)).toEqual(['mirror-only', 'mirrored']);
     expect(watermark).toBe(NOW - 100);
-    expect(durableReads).toBe(1);
+    expect(reason).toBe('mirror-incomplete');
+    expect(fills).toBe(0);
+    const state = await c.getMirrorState('mail');
+    expect(state.backfillSignals).toBe(1);
+    expect(state.lastBackfillSignal?.reason).toBe('mirror-incomplete');
   });
 
-  it('a cold buffer falls back to the durable store', async () => {
+  it('an unestablished mirror vouches for nothing: held items are served but the stream ends mirror-incomplete', async () => {
     const clock = manualClock();
     const c = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), clock.now);
     await c.recordSyncSuccess();
-    let durableReads = 0;
+    await c.mirrorPut(makeItem('mail', { id: 'held-1', sourceUpdatedAt: NOW - 100 }));
     const reader = new StreamReadService({
       coordinator: c,
       fill: async () => {},
-      durableRead: async () => {
-        durableReads++;
-        return [makeItem('mail', { id: 'durable-1', sourceUpdatedAt: NOW - 100 })];
-      },
       sleep: clock.sleep,
       now: clock.now,
     });
     const { sink, items } = collectSink();
     const { watermark, reason } = await reader.stream('mail', 0, sink);
-    expect(items.map((i) => i.id)).toEqual(['durable-1']);
+    expect(items.map((i) => i.id)).toEqual(['held-1']);
     expect(watermark).toBe(NOW - 100);
-    expect(reason).toBe('complete');
-    expect(durableReads).toBe(1);
+    expect(reason).toBe('mirror-incomplete');
   });
 
-  it("a follow's catch-up takes the durable sweep once; its tail stays buffer-only", async () => {
+  it("a follow's catch-up sweeps the mirror; its tail stays mirror-only", async () => {
     const clock = manualClock();
     const c = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), clock.now);
     await c.recordSyncSuccess();
-    let durableReads = 0;
+    await establish(c, 'mail', 0);
+    await c.mirrorPut(makeItem('mail', { id: 'mirrored-1', sourceUpdatedAt: NOW - 100 }));
     const reader = new StreamReadService({
       coordinator: c,
       fill: async () => {},
-      durableRead: async () => {
-        durableReads++;
-        return [makeItem('mail', { id: 'durable-1', sourceUpdatedAt: NOW - 100 })];
-      },
       sleep: clock.sleep,
       now: clock.now,
       followPollMs: 100,
@@ -279,17 +260,15 @@ describe('tiered stream read (§11.3)', () => {
     });
     const { sink, items } = collectSink();
     const { outcome, reason } = await reader.stream('mail', 0, sink, { follow: true });
-    expect(items.map((i) => i.id)).toEqual(['durable-1']);
+    expect(items.map((i) => i.id)).toEqual(['mirrored-1']);
     expect(outcome).toBe('reconnect');
     expect(reason).toBe('bound');
-    // Many follow sweeps ran; the durable store was read once,
-    // at catch-up.
-    expect(durableReads).toBe(1);
   });
 
-  it('a stale account triggers exactly one pull; its failure ends labeled, and the health signals stand', async () => {
+  it('a stale account with an established mirror triggers exactly one pull; its failure ends labeled, and the health signals stand', async () => {
     const clock = manualClock();
     const c = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), clock.now);
+    await establish(c, 'mail', 0);
     // Never synced: the verdict is stale (unknown, not down).
     expect((await c.freshness()).state).toBe('stale');
     let fills = 0;

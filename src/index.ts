@@ -15,6 +15,8 @@ export * from './core/jitter.js';
 export * from './core/freshness.js';
 export * from './core/queue.js';
 export * from './core/coordinator.js';
+export * from './core/mirror-writer.js';
+export * from './core/rebuild.js';
 export * from './core/read.js';
 export * from './core/stream-read.js';
 export * from './core/stream-response.js';

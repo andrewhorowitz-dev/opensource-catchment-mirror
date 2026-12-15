@@ -1,90 +1,69 @@
 /**
- * The read contract, implemented (spec §11).
+ * The read contract, implemented (spec §11, as amended by §11.4).
  *
- * Callers see one interface and no layers. Every read is served from
- * the cache; a caller never reads the bottom layer (Google) directly,
- * and values found by a bottom-layer pull land in the cache first —
- * the caller is then served from there. A fill makes a read slower,
- * never different in shape. Concurrent misses for one account collapse
- * into a single fill.
+ * Callers see one interface and no layers. Every read is served
+ * from the account Object's MIRROR — the complete Durable Object
+ * clone of the account's Firestore item set (§11.4). A read NEVER
+ * touches Firestore: there is no fall-through and no read-side
+ * fill in this path at all. Freshness is the pull machinery's
+ * business (the collation schedule and push notifications pace
+ * the pulls, exactly as before); a read answers with what the
+ * mirror holds and the freshness verdict names how current that
+ * is — labeled, never silent.
  *
- * Outcomes: an answer, or a thrown ReadContractError whose code is
- * WORK_IN_PROGRESS (fill underway; retry soon) or SOMETHING_WORSE
- * (system-health problem; retry later). Never a fake or empty answer.
+ * Outcomes: an answer, or a thrown ReadContractError whose code
+ * is SOMETHING_WORSE (the feed is down, or the mirror cannot
+ * vouch for the feed — unestablished or mid-rebuild). Never a
+ * fake or empty answer dressed as completeness: an unestablished
+ * mirror refuses rather than answering an empty set as if it
+ * were the account's data. (WORK_IN_PROGRESS survives in the
+ * error vocabulary for the stream's fill wait, §11.1; this path
+ * no longer produces it, because this path no longer fills.)
  */
 
 import type { CachedItem, FeedId } from './types.js';
 import type { AccountCoordinator } from './coordinator.js';
-import { somethingWorse, workInProgress } from './errors.js';
+import { somethingWorse } from './errors.js';
 
 export interface ReadServiceDeps {
   coordinator: AccountCoordinator;
   /**
-   * Trigger a fill (sync) for the account+feed. Injected: production
-   * wiring runs the sync directly; tests inject fakes. Must resolve
-   * when the fill has landed its results in the cache.
+   * Retained for wiring compatibility: the fill the read paths
+   * used to trigger (§11.3) no longer exists on this path —
+   * reads never pull. The dep is accepted and ignored so the
+   * Object's wiring (which still builds the fill for the stream
+   * service's freshness discipline) does not change shape.
    */
-  fill: (feed: FeedId) => Promise<void>;
-  /** How long a read waits for an in-flight fill before timing out. */
+  fill?: (feed: FeedId) => Promise<void>;
   timeoutMs?: number;
-  /** Injectable sleep, for tests. */
   sleep?: (ms: number) => Promise<void>;
-  /** Poll interval while waiting for a fill. */
   pollMs?: number;
   now?: () => number;
 }
 
-const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_POLL_MS = 50;
-
 export class ReadService {
-  private readonly inflight = new Map<FeedId, Promise<void>>();
-  private readonly timeoutMs: number;
-  private readonly pollMs: number;
-  private readonly sleep: (ms: number) => Promise<void>;
-  private readonly now: () => number;
-
-  constructor(private readonly deps: ReadServiceDeps) {
-    this.timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.pollMs = deps.pollMs ?? DEFAULT_POLL_MS;
-    this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
-    this.now = deps.now ?? Date.now;
-  }
-
-  /** Start a fill if none is in flight for this feed; returns the shared promise. */
-  private startFill(feed: FeedId): Promise<void> {
-    const existing = this.inflight.get(feed);
-    if (existing) return existing;
-    const p = this.deps.fill(feed).finally(() => {
-      this.inflight.delete(feed);
-    });
-    this.inflight.set(feed, p);
-    return p;
-  }
+  constructor(private readonly deps: ReadServiceDeps) {}
 
   /**
-   * Read the caller's own cached items for a feed, per the contract.
-   * Throws ReadContractError (WORK_IN_PROGRESS | SOMETHING_WORSE).
+   * Read the caller's own mirrored items for a feed, per the
+   * contract. Throws ReadContractError (SOMETHING_WORSE).
    */
   async read(feed: FeedId): Promise<CachedItem[]> {
     const { coordinator } = this.deps;
 
     // The hard-class pause (§10.7): while the account's sync is
-    // paused, a read NEVER fills — the fill would spend the
-    // resource the pause exists to protect. What the local
-    // window already holds is served as it stands (the labeled
-    // staleness rides the health surface's pause record: reason
-    // code + since + the last-success watermark); an empty
-    // window answers the truthful SOMETHING_WORSE naming the
-    // pause, so consumers present "paused" instead of retrying
-    // into repeated failures.
+    // paused, the mirror is served as it stands — the labeled
+    // staleness rides the health surface's pause record — and an
+    // unestablished mirror answers the truthful SOMETHING_WORSE
+    // naming the pause, so consumers present "paused" instead of
+    // retrying into repeated failures.
     const pause = await coordinator.getSyncPause();
     if (pause) {
-      const cached = await coordinator.getWindow(feed);
-      if (cached.length > 0) {
-        // Served entirely from the buffer, pause or not (§11.3).
+      const state = await coordinator.getMirrorState(feed);
+      if (state.coverageStart !== null) {
+        const items = await coordinator.mirrorList(feed);
         await coordinator.recordBufferOutcome(feed, 'served');
-        return cached;
+        return items;
       }
       const signals = await coordinator.getSignals();
       throw somethingWorse(
@@ -93,44 +72,36 @@ export class ReadService {
       );
     }
 
+    // A rebuild in flight (§11.4) owns the mirror: it is being
+    // re-copied and vouches for nothing until it verifies. The
+    // refusal names the rebuild — the reader is never handed a
+    // half-copied mirror as if it were complete.
+    if (await coordinator.rebuildActive()) {
+      throw somethingWorse(
+        `feed ${feed} mirror rebuild is in progress — the mirror vouches for nothing until it verifies`,
+      );
+    }
+
     const verdict = await coordinator.freshness();
     if (verdict.state === 'down') {
       throw somethingWorse(`feed ${feed} is down: ${verdict.reasons.join(', ')}`);
     }
 
-    const cached = await coordinator.getWindow(feed);
-    if (verdict.state === 'fresh' && cached.length > 0) {
-      // Served entirely from the buffer (§11.3).
-      await coordinator.recordBufferOutcome(feed, 'served');
-      return cached;
+    // The mirror-completeness gate (§11.4): a feed whose mirror
+    // was never established (no rebuild has run for it) cannot be
+    // answered — an empty answer would be silence-as-data. The
+    // refusal records the backfill signal: the mirror wants the
+    // operator rebuild, and the health surface shows the signal.
+    const state = await coordinator.getMirrorState(feed);
+    if (state.coverageStart === null) {
+      await coordinator.recordBackfillSignal(feed, 0, 'mirror-unestablished');
+      throw somethingWorse(
+        `feed ${feed} mirror is not established — the operator rebuild has not run for this account`,
+      );
     }
 
-    // A fill is needed. Concurrent misses collapse into one fill.
-    const startsFill = !this.inflight.has(feed);
-    const fillPromise = this.startFill(feed);
-    if (startsFill) await coordinator.recordBufferOutcome(feed, 'fill');
-    let fillFailed = false;
-    void fillPromise.catch(() => {
-      fillFailed = true;
-    });
-
-    const deadline = this.now() + this.timeoutMs;
-    for (;;) {
-      await this.sleep(this.pollMs);
-      const nowVerdict = await coordinator.freshness();
-      if (nowVerdict.state === 'down') {
-        throw somethingWorse(`feed ${feed} went down during fill: ${nowVerdict.reasons.join(', ')}`);
-      }
-      const items = await coordinator.getWindow(feed);
-      if (items.length > 0 && nowVerdict.state === 'fresh') {
-        return items;
-      }
-      if (fillFailed) {
-        throw somethingWorse(`fill for feed ${feed} failed`);
-      }
-      if (this.now() >= deadline) {
-        throw workInProgress(`fill for feed ${feed} is still in flight`);
-      }
-    }
+    const items = await coordinator.mirrorList(feed);
+    await coordinator.recordBufferOutcome(feed, 'served');
+    return items;
   }
 }
