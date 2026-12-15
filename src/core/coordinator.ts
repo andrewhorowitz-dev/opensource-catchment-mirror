@@ -526,6 +526,17 @@ export interface RebuildState {
   verification: { at: number; ok: boolean; detail: string } | null;
   /** Why the rebuild failed, when it did (class/code only). */
   failure: string | null;
+  /**
+   * When the currently-running pass began, or null between
+   * passes. A pass stamps it on entry and clears it on exit; a
+   * pass that finds it still standing knows its predecessor
+   * died mid-flight (an isolate reset records nothing) and
+   * records the interruption before resuming (§11.4). Absent on
+   * records written before the field existed.
+   */
+  passInFlightAt?: number | null;
+  /** How many passes of this rebuild died mid-flight. */
+  interruptedPasses?: number;
 }
 
 /** The health surface's mirror section (§11.4): every feed's state plus the rebuild record. */
@@ -1089,6 +1100,22 @@ export class AccountCoordinator {
     for (const key of keys) {
       const item = await this.storage.get<CachedItem>(key);
       if (item) out.push(item);
+    }
+    return out;
+  }
+
+  /**
+   * One feed's (id, sourceUpdatedAt) pairs — the rebuild
+   * verification's fingerprint input — gathered one item at a
+   * time, so verifying a large mirror never holds the whole
+   * feed's payloads in memory at once.
+   */
+  async mirrorPairs(feed: FeedId): Promise<{ id: string; sourceUpdatedAt: number }[]> {
+    const keys = await this.listMirrorKeys(feed);
+    const out: { id: string; sourceUpdatedAt: number }[] = [];
+    for (const key of keys) {
+      const item = await this.storage.get<CachedItem>(key);
+      if (item) out.push({ id: item.id, sourceUpdatedAt: item.sourceUpdatedAt });
     }
     return out;
   }

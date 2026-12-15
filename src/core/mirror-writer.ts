@@ -112,6 +112,24 @@ export class MirrorWriter implements TenantStore {
     return this.store.listByAccount(tenantId, accountId, feed);
   }
 
+  /** Paged listing (§11.4): delegate the store's keyset page when it has one. */
+  async listByAccountAfter(
+    tenantId: TenantId,
+    accountId: AccountId,
+    feed: FeedId,
+    afterId: string | null,
+    limit: number,
+  ): Promise<CachedItem[]> {
+    if (this.store.listByAccountAfter) {
+      return this.store.listByAccountAfter(tenantId, accountId, feed, afterId, limit);
+    }
+    const all = await this.store.listByAccount(tenantId, accountId, feed);
+    return all
+      .filter((item) => afterId === null || item.id > afterId)
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .slice(0, limit);
+  }
+
   /** Purge: the durable purge, then the mirror's local clear. */
   async purgeAccount(tenantId: TenantId, accountId: AccountId): Promise<number> {
     const purged = await this.store.purgeAccount(tenantId, accountId);

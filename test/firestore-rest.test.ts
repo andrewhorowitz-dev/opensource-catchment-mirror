@@ -43,6 +43,11 @@ function b64UrlDecodeJson(part: string): Record<string, unknown> {
 interface Captured {
   lastAssertion?: string;
   tokenCalls: number;
+  lastQuery?: {
+    orderBy?: unknown;
+    startAt?: { values: { referenceValue: string }[]; before: boolean };
+    limit?: number;
+  };
 }
 
 function makeFakeFetch(docs: Map<string, Record<string, FirestoreValue>>, captured: Captured): typeof fetch {
@@ -88,8 +93,12 @@ function makeFakeFetch(docs: Map<string, Record<string, FirestoreValue>>, captur
         structuredQuery: {
           from: { collectionId: string }[];
           where?: unknown;
+          orderBy?: unknown;
+          startAt?: { values: { referenceValue: string }[]; before: boolean };
+          limit?: number;
         };
       };
+      captured.lastQuery = body.structuredQuery;
       const collectionId = body.structuredQuery.from[0]!.collectionId;
       // collect filters
       type FF = { fieldFilter: { field: { fieldPath: string }; op: string; value: FirestoreValue } };
@@ -113,7 +122,12 @@ function makeFakeFetch(docs: Map<string, Record<string, FirestoreValue>>, captur
           const actual = fields[f.fieldFilter.field.fieldPath];
           if (JSON.stringify(actual) !== JSON.stringify(f.fieldFilter.value)) { ok = false; break; }
         }
-        if (ok) out.push({ document: docJson(name) });
+        if (!ok) continue;
+        // Keyset cursor: strictly after the named document.
+        const startAt = body.structuredQuery.startAt;
+        if (startAt && name <= startAt.values[0]!.referenceValue) continue;
+        out.push({ document: docJson(name) });
+        if (body.structuredQuery.limit !== undefined && out.length >= body.structuredQuery.limit) break;
       }
       return jsonRes(out);
     }
@@ -241,6 +255,32 @@ describe('firestore-rest', () => {
     expect(await stores.tenantStore.deleteItem('tenant-1', 'mail', 'M1')).toBe(true);
     expect(await stores.tenantStore.getItem('tenant-1', 'mail', 'M1')).toBeUndefined();
     expect(await stores.tenantStore.deleteItem('tenant-1', 'mail', 'M1')).toBe(false);
+  });
+
+  it('listByAccountAfter pages by keyset: ordered, exclusive, capped, resumable', async () => {
+    const { stores, captured } = await setup();
+    for (const id of ['M1', 'M2', 'M3', 'M4', 'M5']) {
+      await stores.tenantStore.putItem('tenant-1', makeItem('mail', { id }));
+    }
+    const page1 = await stores.tenantStore.listByAccountAfter!('tenant-1', 'sub-123', 'mail', null, 2);
+    expect(page1.map((i) => i.id)).toEqual(['M1', 'M2']);
+    // The query itself carries the keyset shape: name order + cap.
+    expect(captured.lastQuery?.limit).toBe(2);
+    expect(captured.lastQuery?.orderBy).toEqual([
+      { field: { fieldPath: '__name__' }, direction: 'ASCENDING' },
+    ]);
+    expect(captured.lastQuery?.startAt).toBeUndefined();
+    const page2 = await stores.tenantStore.listByAccountAfter!('tenant-1', 'sub-123', 'mail', 'M2', 2);
+    expect(page2.map((i) => i.id)).toEqual(['M3', 'M4']);
+    // The cursor is the frontier document's full resource name.
+    expect(captured.lastQuery?.startAt?.values[0]?.referenceValue).toBe(
+      `projects/test-project/databases/(default)/documents/${itemPath('tenant-1', 'mail', 'M2')}`,
+    );
+    expect(captured.lastQuery?.startAt?.before).toBe(false);
+    const page3 = await stores.tenantStore.listByAccountAfter!('tenant-1', 'sub-123', 'mail', 'M4', 2);
+    expect(page3.map((i) => i.id)).toEqual(['M5']);
+    const page4 = await stores.tenantStore.listByAccountAfter!('tenant-1', 'sub-123', 'mail', 'M5', 2);
+    expect(page4).toEqual([]);
   });
 
   it('cross-tenant isolation: tenant B cannot see or purge tenant A items', async () => {

@@ -3,9 +3,10 @@ import {
   AccountCoordinator,
   EMPTY_MIRROR_FEED_STATE,
   MemoryStorage,
+  type RebuildState,
 } from '../src/core/coordinator.js';
 import { MirrorWriter, MirrorWriteError } from '../src/core/mirror-writer.js';
-import { MirrorRebuild } from '../src/core/rebuild.js';
+import { MirrorRebuild, REBUILD_COPY_CHUNK } from '../src/core/rebuild.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { createMemoryStores } from '../src/store/memory.js';
 import type { TenantStore } from '../src/store/firestore.js';
@@ -237,6 +238,111 @@ describe('MirrorRebuild — pause, bounded copy, verify, unpause', () => {
     const mailState = await coordinator.getMirrorState('mail');
     expect(mailState.coverageStart).toBeNull();
     expect(mailState.verification?.ok).toBe(false);
+  });
+
+  it('copy and verification page the durable set — the whole-feed listing is never used when the store can page', async () => {
+    const stores = await seedStore(5);
+    const coordinator = setupCoordinator();
+    // A store that pages, and whose whole-feed listing throws:
+    // if any rebuild step still listed a feed whole, this fails.
+    const paged: TenantStore = {
+      putItem: (t, i) => stores.tenantStore.putItem(t, i),
+      getItem: (t, f, id) => stores.tenantStore.getItem(t, f, id),
+      deleteItem: (t, f, id) => stores.tenantStore.deleteItem(t, f, id),
+      listByAccount: async () => {
+        throw new Error('whole-feed listing must not be used when paging exists');
+      },
+      listByAccountAfter: (t, a, f, after, limit) =>
+        stores.tenantStore.listByAccountAfter!(t, a, f, after, limit),
+      purgeAccount: (t, a) => stores.tenantStore.purgeAccount(t, a),
+    };
+    const rebuild = new MirrorRebuild({
+      coordinator,
+      store: paged,
+      tenantId: TENANT,
+      accountId: ACCOUNT,
+      passItemCap: 2,
+      now: () => NOW,
+    });
+    let result = await rebuild.advance();
+    for (let i = 0; i < 10 && !result.done; i++) result = await rebuild.advance();
+    expect(result.state.phase).toBe('complete');
+    expect(result.state.verification?.ok).toBe(true);
+    expect(await coordinator.mirrorIds('mail')).toHaveLength(5);
+  });
+
+  it('a pass banks its frontier after every chunk, not only at the end of the pass', async () => {
+    class RecordingCoordinator extends AccountCoordinator {
+      banked: number[] = [];
+      override async putRebuildState(state: RebuildState | null): Promise<void> {
+        if (state) this.banked.push(state.copiedItems);
+        return super.putRebuildState(state);
+      }
+    }
+    const coordinator = new RecordingCoordinator(
+      'tenant-1',
+      'sub-123',
+      new MemoryStorage(),
+      () => NOW,
+    );
+    const stores = await seedStore(REBUILD_COPY_CHUNK * 2 + 20);
+    const rebuild = new MirrorRebuild({
+      coordinator,
+      store: stores.tenantStore,
+      tenantId: TENANT,
+      accountId: ACCOUNT,
+      now: () => NOW,
+    });
+    const result = await rebuild.advance();
+    expect(result.state.phase).toBe('complete');
+    // The recorded copiedItems climb chunk by chunk INSIDE the
+    // one pass — a mid-pass death would resume from a banked
+    // chunk frontier, not from the pass's starting point.
+    expect(coordinator.banked).toContain(REBUILD_COPY_CHUNK);
+    expect(coordinator.banked).toContain(REBUILD_COPY_CHUNK * 2);
+    expect(coordinator.banked[coordinator.banked.length - 1]).toBe(REBUILD_COPY_CHUNK * 2 + 20);
+  });
+
+  it('a pass that died mid-flight is recorded as interrupted, and the next pass resumes from the banked frontier', async () => {
+    const stores = await seedStore(9);
+    const coordinator = setupCoordinator();
+    const rebuild = new MirrorRebuild({
+      coordinator,
+      store: stores.tenantStore,
+      tenantId: TENANT,
+      accountId: ACCOUNT,
+      passItemCap: 2,
+      now: () => NOW,
+    });
+    const first = await rebuild.advance();
+    expect(first.state.copiedItems).toBe(2);
+    expect(first.state.frontierId).toBe('m001');
+    // Simulate the Dec 15, 2026 stall: a pass began (in-flight
+    // stamp standing), banked one more item, then the isolate
+    // was reset — nothing about the pass was ever recorded.
+    await coordinator.mirrorPut(makeItem('mail', { id: 'm002' }));
+    const standing = await coordinator.getRebuildState();
+    await coordinator.putRebuildState({
+      ...standing!,
+      frontierId: 'm002',
+      copiedItems: 3,
+      passInFlightAt: NOW,
+    });
+    const resumed = await rebuild.advance();
+    // The interruption is on record, the stamp is cleared, and
+    // the copy resumed strictly after the banked frontier.
+    expect(resumed.state.interruptedPasses).toBe(1);
+    expect(resumed.state.failure).toBe('pass-interrupted');
+    expect(resumed.state.passInFlightAt).toBeNull();
+    expect(resumed.state.copiedItems).toBe(5);
+    expect(resumed.state.frontierId).toBe('m004');
+    let result = resumed;
+    for (let i = 0; i < 10 && !result.done; i++) result = await rebuild.advance();
+    expect(result.state.phase).toBe('complete');
+    expect(result.state.copiedItems).toBe(9);
+    // The interruption stays on the record after completion.
+    expect(result.state.interruptedPasses).toBe(1);
+    expect(await coordinator.mirrorIds('mail')).toHaveLength(9);
   });
 });
 
