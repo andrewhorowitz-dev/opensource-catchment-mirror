@@ -88,12 +88,14 @@ import { fetchGoogleOAuthHttp } from '../host/google-http.js';
 import {
   configFingerprint,
   configFromEnv,
+  effectiveFeedState,
   redirectUri,
   secretsFromEnv,
   validateConfig,
   type CollectorEnv,
   type ConfigValidation,
 } from '../host/config.js';
+import { CALENDAR_SCOPES } from '../feeds/calendar/calendar.js';
 import { createFirestoreStores } from '../store/firestore-rest.js';
 import { isClientSessionLive } from '../host/client-tokens.js';
 import { syncLogFloor, describeErrorForDebug } from '../host/debug-error.js';
@@ -768,18 +770,54 @@ export class AccountSyncDO implements DurableObject {
             hardFailures: configState.validation.hard,
             warnings: configState.validation.soft,
           };
+          // The account's EFFECTIVE per-feed states (§19,
+          // Dec 15, 2026): the global vars composed with this
+          // account's CM_ACCOUNT_FEEDS entry and — for
+          // calendar — its recorded scope grant, each with the
+          // layer that set it. Computed from the registry
+          // record the same way the engine computes it, so the
+          // surface reports the states the sync paths run
+          // under: an account-config-off or scope-off feed
+          // names its layer here instead of looking broken.
+          const feedCfg = configFromEnv(this.env);
+          let feeds:
+            | {
+                mail: ReturnType<typeof effectiveFeedState>;
+                calendar: ReturnType<typeof effectiveFeedState>;
+              }
+            | undefined;
+          try {
+            const accountRecord = await this.wiring().stores.registry.getAccount(
+              this.tenantId,
+              this.accountId,
+            );
+            const grantedScopes = accountRecord?.grantedScopes ?? [];
+            feeds = {
+              mail: effectiveFeedState(feedCfg, 'mail', accountRecord?.email),
+              calendar: effectiveFeedState(feedCfg, 'calendar', accountRecord?.email, {
+                scopeGranted: CALENDAR_SCOPES.every((scope) => grantedScopes.includes(scope)),
+              }),
+            };
+          } catch {
+            // Best-effort like the coverage block below: a
+            // failed registry read omits the section rather
+            // than failing health.
+            feeds = undefined;
+          }
           // The calendar coverage (Dec 15, 2026): every calendar
           // the account can see with its effective status under
           // the live configuration, computed at read time from
           // the live calendar list — the per-calendar signal
           // whose absence let a coverage hole sit behind green
           // freshness. Best-effort by construction: a failed
-          // list read (or an account that never granted the
-          // scope) omits the section rather than failing health.
+          // list read omits the section rather than failing
+          // health; an account that never granted the scope
+          // still answers, with listState 'scope-not-granted'
+          // naming why its list is empty.
           let calendars: CalendarCoverage | undefined;
           try {
             const { engine } = this.wiring();
-            calendars = (await engine.calendarCoverage()) ?? undefined;
+            calendars = await engine.calendarCoverage();
           } catch {
             calendars = undefined;
           }
@@ -797,6 +835,7 @@ export class AccountSyncDO implements DurableObject {
             usage,
             bufferStats,
             config,
+            ...(feeds !== undefined ? { feeds } : {}),
             collation: {
               windowMs: collationState.windowMs,
               nextPullAt: collationState.nextPullAt,

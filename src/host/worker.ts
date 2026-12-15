@@ -53,6 +53,7 @@ import {
   secretsFromEnv,
   validateConfig,
   type CollectorEnv,
+  type EffectiveFeedState,
 } from './config.js';
 import { fetchGoogleOAuthHttp } from './google-http.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
@@ -384,6 +385,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 usage?: UsageView;
                 bufferStats?: BufferStatsView;
                 config?: AccountConfigHealth;
+                feeds?: { mail: EffectiveFeedState; calendar: EffectiveFeedState };
                 calendars?: CalendarCoverage;
                 collation?: AccountCollationHealth;
                 streams?: AccountStreamStats;

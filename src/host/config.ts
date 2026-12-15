@@ -19,7 +19,7 @@
  * placeholder as a real address.
  */
 
-import type { FeedState, TenantId } from '../core/types.js';
+import { FEED_IDS, type FeedId, type FeedState, type TenantId } from '../core/types.js';
 
 export type { FeedState } from '../core/types.js';
 import { DEFAULT_COLLATION_POLICY, type CollationPolicy } from '../core/collation.js';
@@ -119,6 +119,42 @@ export interface CollectorConfig {
    */
   mailState: FeedState;
   calendarState: FeedState;
+  /**
+   * The operator's own account emails (CM_KNOWN_EMAILS,
+   * comma-separated, lowercased at parse): the deployment's
+   * account universe — the §5.2 health monitor's known set,
+   * and the list the per-account feed map below is validated
+   * against (an entry naming an account outside it is a hard
+   * config failure: a typo must fail loudly, never silently
+   * widen or narrow collection).
+   */
+  knownEmails: readonly string[];
+  /**
+   * The per-account feed map (Dec 15, 2026, §19): for each
+   * named account, the feeds whose state the operator
+   * overrides for that account alone, from CM_ACCOUNT_FEEDS.
+   * Keyed by lowercased account email. The map can only
+   * NARROW: the effective state of an account's feed is the
+   * more restrictive of the global feed state above and the
+   * account's entry, and a feed the map does not mention for
+   * an account — and every feed of an account the map does
+   * not name at all — follows the global state, so adding an
+   * account never silently disables anything for it. The
+   * calendar scope gate (§14.4) still applies on top: the map
+   * is config intent, the grant is capability, and the
+   * effective state is the two (and the global switch)
+   * composed — see effectiveFeedState.
+   */
+  accountFeeds: ReadonlyMap<string, Partial<Record<FeedId, FeedState>>>;
+  /**
+   * Relational descriptions of any malformed CM_ACCOUNT_FEEDS
+   * entries (entry positions only — like every config issue,
+   * never a config value). Parsing never throws: the issues
+   * land here and validateConfig turns each into a HARD
+   * failure, so a typo'd map refuses sync at the gate
+   * (config-invalid) and names itself on /health until fixed.
+   */
+  accountFeedsIssues: readonly string[];
   /**
    * The collation scheduler policy (spec §10.5): how long change
    * notifications collect before a pull, how the window adapts to
@@ -336,6 +372,21 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_MAIL_STATE?: string;
   CM_CALENDAR_STATE?: string;
   /**
+   * Per-account feed overrides (Dec 15, 2026, §19) — a plain
+   * var, never a secret. The form is operator-readable:
+   * entries separated by ';', each entry
+   * `email:feed=state,feed=state` — for example
+   * `a@example.com:calendar=off;b@example.com:mail=hold,calendar=off`.
+   * States are the feed-state vocabulary (on | hold | off).
+   * The map can only narrow the global feed states; absent
+   * means no per-account overrides. Unlike the scalar knobs,
+   * a malformed value does NOT degrade silently: the parse
+   * issues become hard failures in validateConfig, because a
+   * typo here would otherwise silently change what is
+   * collected for an account.
+   */
+  CM_ACCOUNT_FEEDS?: string;
+  /**
    * Collation scheduler knobs (spec §10.5) — plain vars, never
    * secrets. Each knob's unit follows its scale: seconds for the
    * sub-minute values, hours for the hour-scale ones. Each falls
@@ -552,6 +603,153 @@ function feedStateVar(raw: string | undefined, fallback: FeedState): FeedState {
   return value === 'on' || value === 'hold' || value === 'off' ? value : fallback;
 }
 
+const FEED_STATE_VALUES: readonly FeedState[] = ['on', 'hold', 'off'];
+
+/** The operator's known-account list (CM_KNOWN_EMAILS): trimmed, lowercased, empties dropped. */
+function parseKnownEmails(raw: string | undefined): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((email) => email.trim().toLowerCase())
+    .filter((email) => email.length > 0);
+}
+
+/**
+ * Parse CM_ACCOUNT_FEEDS (Dec 15, 2026, §19). The form:
+ * entries separated by ';', each `email:feed=state,feed=state`.
+ * Parsing never throws — the house rule — but unlike the
+ * scalar knobs, a malformed entry does not degrade to a
+ * default: each problem is recorded as a relational issue
+ * (entry position only, never the value) and validateConfig
+ * makes it a hard failure, because this map decides what is
+ * collected per account and a silent misread would widen or
+ * narrow collection without anyone seeing it. Well-formed
+ * entries land in the map even when a sibling entry is
+ * malformed; the hard failure refuses sync until the whole
+ * value is clean, so the partial map is never acted on.
+ */
+export function parseAccountFeeds(raw: string | undefined): {
+  map: Map<string, Partial<Record<FeedId, FeedState>>>;
+  issues: string[];
+} {
+  const map = new Map<string, Partial<Record<FeedId, FeedState>>>();
+  const issues: string[] = [];
+  if (raw === undefined) return { map, issues };
+  const entries = raw.split(';');
+  entries.forEach((rawEntry, index) => {
+    const entry = rawEntry.trim();
+    if (entry.length === 0) return;
+    const n = index + 1;
+    const colon = entry.indexOf(':');
+    if (colon < 0 || colon !== entry.lastIndexOf(':')) {
+      issues.push(`entry ${n} of CM_ACCOUNT_FEEDS is not in the form email:feed=state`);
+      return;
+    }
+    const email = entry.slice(0, colon).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+      issues.push(`entry ${n} of CM_ACCOUNT_FEEDS does not start with an account email`);
+      return;
+    }
+    if (map.has(email)) {
+      issues.push(`entry ${n} of CM_ACCOUNT_FEEDS names an account an earlier entry already named`);
+      return;
+    }
+    const record: Partial<Record<FeedId, FeedState>> = {};
+    let malformed = false;
+    for (const pair of entry.slice(colon + 1).split(',')) {
+      const eq = pair.indexOf('=');
+      if (eq < 0) {
+        issues.push(`entry ${n} of CM_ACCOUNT_FEEDS has an assignment that is not feed=state`);
+        malformed = true;
+        break;
+      }
+      const feed = pair.slice(0, eq).trim().toLowerCase();
+      const state = pair.slice(eq + 1).trim().toLowerCase();
+      if (!(FEED_IDS as readonly string[]).includes(feed)) {
+        issues.push(`entry ${n} of CM_ACCOUNT_FEEDS names a feed the collector does not have`);
+        malformed = true;
+        break;
+      }
+      if (!(FEED_STATE_VALUES as readonly string[]).includes(state)) {
+        issues.push(`entry ${n} of CM_ACCOUNT_FEEDS gives a feed a state that is not on, hold, or off`);
+        malformed = true;
+        break;
+      }
+      if (record[feed as FeedId] !== undefined) {
+        issues.push(`entry ${n} of CM_ACCOUNT_FEEDS sets the same feed twice`);
+        malformed = true;
+        break;
+      }
+      record[feed as FeedId] = state as FeedState;
+    }
+    if (!malformed) map.set(email, record);
+  });
+  return { map, issues };
+}
+
+/** Restrictiveness order over feed states: 'off' restricts most, 'on' least. */
+const FEED_STATE_RESTRICTIVENESS: Record<FeedState, number> = { on: 0, hold: 1, off: 2 };
+
+/** The global (deployment-wide) state of a feed: the CM_*_STATE vars; feeds without one are 'on'. */
+export function globalFeedState(cfg: CollectorConfig, feed: FeedId): FeedState {
+  if (feed === 'mail') return cfg.mailState;
+  if (feed === 'calendar') return cfg.calendarState;
+  return 'on';
+}
+
+/** The config-or-capability layer that set an account feed's effective state. */
+export type FeedLimitLayer = 'global' | 'account' | 'scope';
+
+export interface EffectiveFeedState {
+  state: FeedState;
+  /**
+   * The layer responsible for the state when it is more
+   * restrictive than an unimpeded 'on': 'global' (the
+   * deployment-wide feed var), 'account' (the CM_ACCOUNT_FEEDS
+   * entry for this account), or 'scope' (the account's grant
+   * lacks the feed's scope, §14.4). Null when nothing limits
+   * the feed. When two layers restrict equally, the global
+   * layer is named — it is the master switch.
+   */
+  limitedBy: FeedLimitLayer | null;
+}
+
+/**
+ * The effective state of one account's feed (Dec 15, 2026,
+ * §19): the composition the engine gates on and /health
+ * reports. The global feed state is the master; the
+ * per-account map can only narrow it; an unlisted feed or
+ * account defaults to the global state. The scope layer
+ * applies only when the caller passes scopeGranted — the
+ * calendar feed's §14.4 gate: a missing grant turns an
+ * otherwise-'on' feed off with the scope named as the reason,
+ * and never masks a config layer that already restricts it.
+ */
+export function effectiveFeedState(
+  cfg: CollectorConfig,
+  feed: FeedId,
+  accountEmail: string | undefined,
+  opts?: { scopeGranted?: boolean },
+): EffectiveFeedState {
+  const global = globalFeedState(cfg, feed);
+  const account =
+    accountEmail !== undefined
+      ? cfg.accountFeeds.get(accountEmail.trim().toLowerCase())?.[feed]
+      : undefined;
+  let state = global;
+  let limitedBy: FeedLimitLayer | null = global !== 'on' ? 'global' : null;
+  if (
+    account !== undefined &&
+    FEED_STATE_RESTRICTIVENESS[account] > FEED_STATE_RESTRICTIVENESS[global]
+  ) {
+    state = account;
+    limitedBy = 'account';
+  }
+  if (opts?.scopeGranted === false && state === 'on') {
+    return { state: 'off', limitedBy: 'scope' };
+  }
+  return { state, limitedBy };
+}
+
 /** The collation policy from the CM_COLLATE_* vars (§10.5). */
 function collationFromEnv(env: CollectorEnv): CollationPolicy {
   const d = DEFAULT_COLLATION_POLICY;
@@ -568,6 +766,7 @@ function collationFromEnv(env: CollectorEnv): CollationPolicy {
 }
 
 export function configFromEnv(env: CollectorEnv): CollectorConfig {
+  const accountFeeds = parseAccountFeeds(env.CM_ACCOUNT_FEEDS);
   const projectId = env.CM_PROJECT_ID ?? DEFAULT_PROJECT_ID_PLACEHOLDER;
   const sa = (local: string) =>
     projectId === DEFAULT_PROJECT_ID_PLACEHOLDER
@@ -589,6 +788,9 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     ingestionEnabled: env.CM_INGESTION_ENABLED !== 'false',
     mailState: feedStateVar(env.CM_MAIL_STATE, 'on'),
     calendarState: feedStateVar(env.CM_CALENDAR_STATE, 'off'),
+    knownEmails: parseKnownEmails(env.CM_KNOWN_EMAILS),
+    accountFeeds: accountFeeds.map,
+    accountFeedsIssues: accountFeeds.issues,
     collation: collationFromEnv(env),
     debugAuto: {
       threshold: parseBoundedInt(
@@ -730,6 +932,17 @@ export function configFingerprint(cfg: CollectorConfig): string {
     cfg.ingestionEnabled,
     cfg.mailState,
     cfg.calendarState,
+    cfg.knownEmails.join(','),
+    [...cfg.accountFeeds.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(
+        ([email, feeds]) =>
+          `${email}:${FEED_IDS.filter((feed) => feeds[feed] !== undefined)
+            .map((feed) => `${feed}=${feeds[feed]}`)
+            .join(',')}`,
+      )
+      .join(';'),
+    cfg.accountFeedsIssues.join(';'),
     cfg.collation.floorMs,
     cfg.collation.errorStepMs,
     cfg.collation.errorGrowthRatio,
@@ -926,6 +1139,37 @@ export function validateConfig(
       invariant: 'usage_budget_positive',
       detail: 'a daily Firestore budget is not positive: the headroom ratio has no denominator',
     });
+  }
+
+  // account_feeds_valid (Dec 15, 2026, §19): the per-account
+  // feed map parsed clean. A malformed entry is HARD, unlike
+  // the scalar knobs' degrade-to-default: this map decides
+  // what is collected for each account, so a typo silently
+  // degrading would widen or narrow collection invisibly.
+  // The parse issues are relational (entry positions), never
+  // values, like every issue on this surface.
+  for (const issue of cfg.accountFeedsIssues) {
+    hard.push({ invariant: 'account_feeds_valid', detail: issue });
+  }
+
+  // account_feeds_known_accounts (Dec 15, 2026, §19): every
+  // account the map names is on the operator's known-accounts
+  // list (CM_KNOWN_EMAILS) — the deployment's account
+  // universe, the same list the §5.2 monitor checks binds
+  // against. A name outside it is a typo or a stranger; with
+  // no known list configured at all, every named account is
+  // unknown. Hard for the same reason as above.
+  if (cfg.accountFeeds.size > 0) {
+    const known = new Set(cfg.knownEmails.map((email) => email.toLowerCase()));
+    for (const email of cfg.accountFeeds.keys()) {
+      if (!known.has(email)) {
+        hard.push({
+          invariant: 'account_feeds_known_accounts',
+          detail:
+            'the per-account feed map names an account that is not on the known-accounts list (CM_KNOWN_EMAILS)',
+        });
+      }
+    }
   }
 
   // log_level_valid (§10.8): the floor must be a rung of the

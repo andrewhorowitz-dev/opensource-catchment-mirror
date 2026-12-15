@@ -21,6 +21,19 @@ sequenced after the operator console steps (Calendar API
 enabled; scope added to the consent screen) and the fresh
 consent each connected account already granted (Dec 1, 2026).
 
+**Per-account disablement (Dec 15, 2026).** Enablement is also
+per-account: the operator's CM_ACCOUNT_FEEDS configuration
+(§19) can switch a single account's calendar feed off while
+the deployment-wide feed stays on, and the switch is
+narrowing-only — it can never enable a feed the global switch
+or the account's own consent leaves off. In this deployment,
+calendar collection is disabled altogether for
+andrewhorowitz3@gmail.com and andrew@andrewdhorowitz.com —
+accounts that hold no calendars of their own: no calendar data
+is collected from them, while their mail collection under the
+mail module statement is unaffected. fourpshot@gmail.com
+remains calendar-enabled.
+
 ## What is cached
 
 For each connected Google account with the calendar feed enabled,

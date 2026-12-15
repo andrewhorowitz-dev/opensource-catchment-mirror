@@ -230,8 +230,16 @@ export interface CalendarModuleDeps {
    * zeros — the coverage surface must not be able to say
    * 'mirrored' for a feed that cannot collect). Defaults to
    * 'on' when the host does not wire it.
+   *
+   * The host may instead pass a resolver for the ACCOUNT's
+   * effective state (the global var composed with the
+   * per-account feed map, CM_ACCOUNT_FEEDS — §19): coverage
+   * then reports against the state the account's sync paths
+   * actually run under, and a feed the account layer keeps
+   * off reports 'disabled-by-config' rather than the global
+   * 'not-collecting', so the surface names which layer is off.
    */
-  feedState?: FeedState;
+  feedState?: FeedState | (() => Promise<CalendarFeedView>);
   /**
    * The window sync's back edge, in milliseconds before now
    * (host configuration, CM_CALENDAR_WINDOW_BACK_DAYS). Defaults
@@ -330,6 +338,69 @@ export function classifyCalendar(entry: CalendarListEntry): CalendarAccessClass 
   return entry.primary ? 'writable' : 'shared-read';
 }
 
+/**
+ * The calendar feed's effective state for one account, as a
+ * resolver reports it to coverage: the composed state plus
+ * whether the per-account layer (CM_ACCOUNT_FEEDS) is the one
+ * keeping it from 'on'.
+ */
+export interface CalendarFeedView {
+  state: FeedState;
+  limitedByAccountConfig?: boolean;
+}
+
+export type CalendarCoverageStatus =
+  | 'mirrored'
+  | 'excluded'
+  | 'not-collecting'
+  | 'disabled-by-config';
+
+/**
+ * The richer per-calendar disposition consumers use when a
+ * calendar contributes no events or no push channel. It is
+ * deliberately separate from `status`: collection, content,
+ * push, and class are different facts, and collapsing them
+ * into one word is how a real-but-empty primary or a
+ * class-skipped browse calendar gets misread as a coverage
+ * hole.
+ *
+ * - 'collected': selected, collecting, and the cache holds
+ *   at least one live event for it.
+ * - 'real-but-empty': selected and collecting, a sync state
+ *   exists (so a baseline has run), and the cache holds no
+ *   live events for it. The calendar is real; it is simply
+ *   empty. Valid — not an incident.
+ * - 'not-yet-collected': selected and collecting, but no sync
+ *   state exists yet, so emptiness is not yet established.
+ * - 'skipped-by-class': the calendar's class disposition —
+ *   see classDisposition below.
+ */
+export type CalendarCoverageDisposition =
+  | 'collected'
+  | 'real-but-empty'
+  | 'not-yet-collected'
+  | 'excluded'
+  | 'not-collecting'
+  | 'disabled-by-config';
+
+export type CalendarPushStatus = 'push' | 'polling' | 'skipped-by-class' | 'not-collected';
+
+export type CalendarListState =
+  | 'listed'
+  | 'no-calendars-listed'
+  | 'scope-not-granted'
+  | 'disabled-by-config'
+  | 'not-collecting';
+
+export interface CalendarCoverageSummary {
+  listedCalendarCount: number;
+  collectedCalendarCount: number;
+  realButEmptyCalendarCount: number;
+  /** Calendars whose class disposition is skipped-by-class (super-public or reference). */
+  skippedByClassCalendarCount: number;
+  disabledByConfigCalendarCount: number;
+}
+
 export interface CalendarCoverageEntry {
   calendarId: string;
   /** The calendar's display name, when Google reports one. */
@@ -339,7 +410,39 @@ export interface CalendarCoverageEntry {
   /** The calendar's writability class (see classifyCalendar) — 'reference' is the truly read-only class. */
   accessClass: CalendarAccessClass;
   primary: boolean;
-  status: 'mirrored' | 'excluded' | 'not-collecting';
+  /**
+   * The collection status:
+   * 'mirrored' — selected and the feed is collecting.
+   * 'excluded' — left out by the configured name exclusions.
+   * 'not-collecting' — selected but the feed is not 'on' at
+   * the global layer. 'disabled-by-config' — selected but
+   * the account's own per-account feed entry
+   * (CM_ACCOUNT_FEEDS) keeps its calendar feed off.
+   */
+  status: CalendarCoverageStatus;
+  /** The richer disposition (see CalendarCoverageDisposition). */
+  coverageStatus?: CalendarCoverageDisposition;
+  /**
+   * How this calendar's class is treated by consumers that
+   * skip whole classes: super-public and reference calendars
+   * are 'skipped-by-class'. This does NOT change collection
+   * `status` — Catchment still pull-collects a selected
+   * super-public calendar and reports it 'mirrored' — it is
+   * the attribution a consumer must use when such a calendar
+   * contributes nothing downstream: skipped because of its
+   * class, never evidence that the account is empty.
+   */
+  classDisposition?: 'skipped-by-class' | 'included-by-class';
+  /**
+   * Push coverage, distinct from collection: 'push' (a watch
+   * is the coverage path), 'polling' (push unsupported, pull
+   * covers it), 'skipped-by-class' (super-public calendars
+   * never get a watch attempt), or 'not-collected' (excluded
+   * or the feed is not collecting, so neither path covers it).
+   */
+  pushStatus?: CalendarPushStatus;
+  /** Live (non-tombstone) calendar events currently held in the cache for this calendar. */
+  cachedEventCount?: number;
   /**
    * True when the calendar is covered by polling only because
    * push is unsupported for it — learned (a persisted refusal
@@ -358,6 +461,22 @@ export interface CalendarCoverage {
   calendars: CalendarCoverageEntry[];
   /** Selection warnings from the same computation (unmatched names, the primary guard). */
   warnings: CalendarSelectionWarning[];
+  /** Whether the account's recorded grant carries the calendar scope (§14.4). */
+  scopeGranted?: boolean;
+  /**
+   * The account-level list state, distinct from the mere
+   * length of `calendars`: 'no-calendars-listed' is the only
+   * genuinely-empty state (Google's list itself came back
+   * empty). A scope refusal, a per-account config disablement,
+   * and a global off each name themselves instead — none of
+   * them is an empty-coverage incident, and consumers (the
+   * calendars publisher's alert leg in particular) must key
+   * the empty incident on this field, not on a zero-length
+   * list alone.
+   */
+  listState?: CalendarListState;
+  /** Counts by disposition, so a consumer need not re-derive the taxonomy from the entries. */
+  summary?: CalendarCoverageSummary;
 }
 
 export interface CalendarSyncOutcome {
@@ -489,39 +608,115 @@ export class CalendarModule implements FeedModule {
     const plan = this.planSelection(entries);
     const selectedIds = new Set(plan.selected.map((entry) => entry.id));
     const states = await this.deps.stateStore.listCalendarStates(ctx.tenantId, ctx.accountId);
+    const stateByCalendar = new Map(states.map((s) => [s.calendarId, s]));
     const learnedNoPush = new Set(
       states.filter((s) => s.pushUnsupported === true).map((s) => s.calendarId),
     );
     const namedNoPush = this.noPushNameSet();
+    // Live cached-event counts per calendar (tombstones are
+    // not events): the difference between a calendar that is
+    // real but empty and one whose contents simply have not
+    // been established yet.
+    const cachedItems = await this.deps.store.listByAccount(ctx.tenantId, ctx.accountId, 'calendar');
+    const cachedEventCounts = new Map<string, number>();
+    for (const item of cachedItems) {
+      const payload = item.payload as { status?: unknown } | null;
+      if (payload !== null && typeof payload === 'object' && payload.status === 'cancelled') continue;
+      const entry = entries.find((e) => item.id.startsWith(`${e.id}:`));
+      if (entry !== undefined) {
+        cachedEventCounts.set(entry.id, (cachedEventCounts.get(entry.id) ?? 0) + 1);
+      }
+    }
     // The feed-state gate (§19): 'mirrored' is a claim that
     // collection is happening. When the feed is not 'on' the
     // sync paths collect nothing, so a selected calendar is
     // 'not-collecting' — the claim this surface exists to keep
-    // honest (Dec 15, 2026).
-    const collecting = (this.deps.feedState ?? 'on') === 'on';
+    // honest (Dec 15, 2026). When the host wires the account
+    // resolver, the state is the account's EFFECTIVE state and
+    // a state the per-account layer set reports
+    // 'disabled-by-config' instead, naming the layer that is
+    // off (§19, Dec 15, 2026).
+    const feedView: CalendarFeedView =
+      typeof this.deps.feedState === 'function'
+        ? await this.deps.feedState()
+        : { state: this.deps.feedState ?? 'on' };
+    const collecting = feedView.state === 'on';
+    const disabledByConfig = !collecting && feedView.limitedByAccountConfig === true;
+    const calendars: CalendarCoverageEntry[] = entries.map((entry) => {
+      const selected = selectedIds.has(entry.id);
+      const mirrored = selected && collecting;
+      const key = this.nameKey(entry.summary);
+      const accessClass = classifyCalendar(entry);
+      const pushUnsupported =
+        mirrored &&
+        (learnedNoPush.has(entry.id) ||
+          accessClass === 'super-public' ||
+          (key !== undefined && namedNoPush.has(key)));
+      const cachedEventCount = cachedEventCounts.get(entry.id) ?? 0;
+      const hasSyncState = stateByCalendar.get(entry.id)?.syncToken !== undefined;
+      const status: CalendarCoverageStatus = !selected
+        ? 'excluded'
+        : collecting
+          ? 'mirrored'
+          : disabledByConfig
+            ? 'disabled-by-config'
+            : 'not-collecting';
+      const coverageStatus: CalendarCoverageDisposition = !selected
+        ? 'excluded'
+        : disabledByConfig
+          ? 'disabled-by-config'
+          : !collecting
+            ? 'not-collecting'
+            : !hasSyncState
+              ? 'not-yet-collected'
+              : cachedEventCount === 0
+                ? 'real-but-empty'
+                : 'collected';
+      return {
+        calendarId: entry.id,
+        name: entry.summary ?? null,
+        accessRole: entry.accessRole ?? null,
+        accessClass,
+        primary: entry.primary,
+        status,
+        coverageStatus,
+        classDisposition:
+          accessClass === 'super-public' || accessClass === 'reference'
+            ? ('skipped-by-class' as const)
+            : ('included-by-class' as const),
+        pushStatus: !mirrored
+          ? ('not-collected' as const)
+          : accessClass === 'super-public'
+            ? ('skipped-by-class' as const)
+            : pushUnsupported
+              ? ('polling' as const)
+              : ('push' as const),
+        cachedEventCount,
+        pushUnsupported,
+      };
+    });
     return {
-      calendars: entries.map((entry) => {
-        const mirrored = selectedIds.has(entry.id) && collecting;
-        const key = this.nameKey(entry.summary);
-        return {
-          calendarId: entry.id,
-          name: entry.summary ?? null,
-          accessRole: entry.accessRole ?? null,
-          accessClass: classifyCalendar(entry),
-          primary: entry.primary,
-          status: !selectedIds.has(entry.id)
-            ? ('excluded' as const)
-            : collecting
-              ? ('mirrored' as const)
-              : ('not-collecting' as const),
-          pushUnsupported:
-            mirrored &&
-            (learnedNoPush.has(entry.id) ||
-              classifyCalendar(entry) === 'super-public' ||
-              (key !== undefined && namedNoPush.has(key))),
-        };
-      }),
+      calendars,
       warnings: plan.warnings,
+      scopeGranted: true,
+      listState: disabledByConfig
+        ? 'disabled-by-config'
+        : !collecting
+          ? 'not-collecting'
+          : entries.length === 0
+            ? 'no-calendars-listed'
+            : 'listed',
+      summary: {
+        listedCalendarCount: calendars.length,
+        collectedCalendarCount: calendars.filter((c) => c.status === 'mirrored').length,
+        realButEmptyCalendarCount: calendars.filter((c) => c.coverageStatus === 'real-but-empty')
+          .length,
+        skippedByClassCalendarCount: calendars.filter(
+          (c) => c.classDisposition === 'skipped-by-class',
+        ).length,
+        disabledByConfigCalendarCount: calendars.filter((c) => c.status === 'disabled-by-config')
+          .length,
+      },
     };
   }
 

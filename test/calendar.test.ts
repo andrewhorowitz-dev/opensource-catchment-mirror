@@ -270,11 +270,11 @@ describe('calendar selection (Dec 15, 2026)', () => {
     const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Family', 'Nope'] });
     const coverage = await mod.calendarCoverage(CTX);
     expect(coverage.calendars).toEqual([
-      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', accessClass: 'writable', primary: true, status: 'mirrored', pushUnsupported: false },
-      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', accessClass: 'writable', primary: false, status: 'excluded', pushUnsupported: false },
-      { calendarId: 'cal-shared', name: 'Shared', accessRole: 'writer', accessClass: 'writable', primary: false, status: 'mirrored', pushUnsupported: false },
-      { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', accessClass: 'shared-read', primary: false, status: 'mirrored', pushUnsupported: false },
-      { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', accessClass: 'reference', primary: false, status: 'mirrored', pushUnsupported: false },
+      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', accessClass: 'writable', primary: true, status: 'mirrored', coverageStatus: 'not-yet-collected', classDisposition: 'included-by-class', pushStatus: 'push', cachedEventCount: 0, pushUnsupported: false },
+      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', accessClass: 'writable', primary: false, status: 'excluded', coverageStatus: 'excluded', classDisposition: 'included-by-class', pushStatus: 'not-collected', cachedEventCount: 0, pushUnsupported: false },
+      { calendarId: 'cal-shared', name: 'Shared', accessRole: 'writer', accessClass: 'writable', primary: false, status: 'mirrored', coverageStatus: 'not-yet-collected', classDisposition: 'included-by-class', pushStatus: 'push', cachedEventCount: 0, pushUnsupported: false },
+      { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', accessClass: 'shared-read', primary: false, status: 'mirrored', coverageStatus: 'not-yet-collected', classDisposition: 'included-by-class', pushStatus: 'push', cachedEventCount: 0, pushUnsupported: false },
+      { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', accessClass: 'reference', primary: false, status: 'mirrored', coverageStatus: 'not-yet-collected', classDisposition: 'skipped-by-class', pushStatus: 'push', cachedEventCount: 0, pushUnsupported: false },
     ]);
     expect(coverage.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
   });
