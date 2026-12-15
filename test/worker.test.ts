@@ -493,6 +493,34 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     expect(body.items.map((i) => i.id)).toEqual(['cal-primary:ev-1']);
   });
 
+  it('health renders as a readable page (with the calendar table) when a browser asks for HTML', async () => {
+    const ctx = await setup({ CM_CALENDAR_STATE: 'on' });
+    await bindAccount(ctx);
+    const page = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/health', {
+        headers: { authorization: `Bearer ${ctx.readerKey}`, accept: 'text/html' },
+      }),
+      ctx.env,
+    );
+    expect(page.status).toBe(200);
+    expect(page.headers.get('content-type')).toContain('text/html');
+    const html = await page.text();
+    expect(html).toContain(EMAIL);
+    expect(html).toContain('<table>');
+    expect(html).toContain('cal-primary');
+    expect(html).toContain('mirrored');
+    // The same request without the browser Accept stays JSON.
+    const json = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/health', {
+        headers: { authorization: `Bearer ${ctx.readerKey}` },
+      }),
+      ctx.env,
+    );
+    expect(json.headers.get('content-type')).toContain('application/json');
+    const body = (await json.json()) as { accounts: { calendars?: { calendars: unknown[] } }[] };
+    expect(body.accounts[0]!.calendars?.calendars).toHaveLength(1);
+  });
+
   it('a reader key can NOT revoke: destruction requires the operator key (Security S2)', async () => {
     const ctx = await setup();
     await bindAccount(ctx);
