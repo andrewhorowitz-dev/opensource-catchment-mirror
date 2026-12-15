@@ -17,6 +17,7 @@
  */
 
 import {
+  PushNotSupportedError,
   SyncTokenGoneError,
   type CalendarClient,
   type CalendarEvent,
@@ -290,19 +291,30 @@ export class RestCalendarClient implements CalendarClient {
     channelId: string,
     address: string,
   ): Promise<{ resourceId: string; expiration: number }> {
-    const data = (await this.request(
-      'watch',
-      `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/watch`,
-      {
-        method: 'POST',
-        body: {
-          id: channelId,
-          type: 'web_hook',
-          address,
-          params: { ttl: String(this.channelTtlSeconds) },
+    let data: { resourceId?: string; expiration?: string };
+    try {
+      data = (await this.request(
+        'watch',
+        `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/watch`,
+        {
+          method: 'POST',
+          body: {
+            id: channelId,
+            type: 'web_hook',
+            address,
+            params: { ttl: String(this.channelTtlSeconds) },
+          },
         },
-      },
-    )) as { resourceId?: string; expiration?: string };
+      )) as { resourceId?: string; expiration?: string };
+    } catch (err) {
+      // A permanent property of the resource, not an API
+      // failure: translate it so the module can record the
+      // calendar pull-only instead of failing the pass.
+      if (err instanceof CalendarApiError && err.reason === 'pushNotSupportedForRequestedResource') {
+        throw new PushNotSupportedError();
+      }
+      throw err;
+    }
     if (typeof data.resourceId !== 'string' || typeof data.expiration !== 'string') {
       throw new CalendarApiError('watch', 0, 'malformedWatchResponse');
     }

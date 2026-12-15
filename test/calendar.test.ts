@@ -11,6 +11,7 @@ import { InMemoryTenantStore } from '../src/store/firestore.js';
 import { InMemoryCalendarStateStore } from '../src/store/calendar-state.js';
 import {
   CalendarModule,
+  PushNotSupportedError,
   SyncTokenGoneError,
   type CalendarClient,
   type CalendarEvent,
@@ -319,6 +320,23 @@ describe('calendar module channels', () => {
       calendarId: 'cal-primary',
       expiration: NOW + 30 * DAY,
     });
+  });
+
+  it('a push-unsupported calendar is recorded pull-only and does not fail the pass', async () => {
+    const client = stubClient({
+      calendarList: async () => [
+        { id: 'cal-primary', primary: true, summary: 'Main' },
+        { id: 'cal-import', summary: 'School ICS', primary: false },
+      ],
+      watch: async (calendarId) => {
+        if (calendarId === 'cal-import') throw new PushNotSupportedError();
+        return { resourceId: 'res-9', expiration: NOW + 30 * DAY };
+      },
+    });
+    const { mod } = makeModule(client);
+    const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(outcome.registered).toEqual(['cal-primary']);
+    expect(outcome.pullOnly).toEqual(['cal-import']);
   });
 
   it('renews a channel inside the margin and stops the old one', async () => {
