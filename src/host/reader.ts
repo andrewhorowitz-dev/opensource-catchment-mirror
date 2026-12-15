@@ -57,11 +57,20 @@ import {
   type ClientTokenStore,
 } from './client-tokens.js';
 import { resolveReaderKey, type ReaderKeyStore } from './reader-keys.js';
+import type { TokenResolutionCache } from './token-cache.js';
 
 export interface ReaderDeps {
   cfg: CollectorConfig;
   readerKeyStore: ReaderKeyStore;
   clientTokenStore: ClientTokenStore;
+  /**
+   * The token-resolution cache (#846), when the host wires one:
+   * /authenticate's reader-key resolution and the data routes'
+   * client-token resolution consult it before the Firestore-backed
+   * stores. Optional so read-only test fixtures can omit it; the
+   * production Worker always wires its isolate-scoped instance.
+   */
+  tokenCache?: TokenResolutionCache;
   /**
    * Audit sink for continuity-claim rejections at authenticate
    * time (§11.2). Optional so read-only test fixtures can omit it;
@@ -122,6 +131,7 @@ export async function handleAuthenticate(request: Request, deps: ReaderDeps): Pr
     deps.readerKeyStore,
     deps.tenantIds,
     request.headers.get('authorization'),
+    deps.tokenCache,
   );
   if (!resolved) return UNAUTHORIZED();
   const { tenantId, record } = resolved;
@@ -199,6 +209,8 @@ async function authenticateDataRequest(
     deps.tenantIds,
     request.headers.get('authorization'),
     body.clientId,
+    Date.now(),
+    deps.tokenCache,
   );
 }
 

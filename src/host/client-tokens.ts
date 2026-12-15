@@ -47,6 +47,7 @@
 import type { TenantId } from '../core/types.js';
 import { base64UrlEncode, randomBytes, sha256Hex } from '../auth/crypto.js';
 import type { ReaderKeyRecord, ReaderKeyStore } from './reader-keys.js';
+import type { TokenResolutionCache } from './token-cache.js';
 
 export interface ClientTokenRecord {
   /** The public identifier the caller presents with the token. */
@@ -205,6 +206,7 @@ export async function resolveClientToken(
   authorization: string | null,
   clientId: string | undefined,
   now = Date.now(),
+  cache?: TokenResolutionCache,
 ): Promise<
   { tenantId: TenantId; record: ClientTokenRecord; readerRecord: ReaderKeyRecord } | undefined
 > {
@@ -214,13 +216,28 @@ export async function resolveClientToken(
   if (!clientId) return undefined;
   const hash = await sha256Hex(token);
   for (const tenantId of tenantIds) {
-    const record = await clientTokenStore.findClientToken(tenantId, clientId);
+    // The resolution cache (#846) fronts both store reads. Every
+    // refusal check below still runs on the (possibly cached)
+    // record on EVERY resolution — hash, revocation flag, and
+    // above all expiry: the cache never extends a token past its
+    // own expiresAt. What the cache bounds is revocation latency
+    // for NEW resolutions (≤ the cache TTL); open streams are
+    // unaffected — their liveness check stays uncached.
+    const record =
+      cache?.getClientToken(tenantId, clientId) ??
+      (await clientTokenStore.findClientToken(tenantId, clientId));
     if (!record) continue;
     if (record.tokenHash !== hash) return undefined;
     if (record.revoked) return undefined;
     if (record.expiresAt <= now) return undefined;
-    const readerRecord = await readerKeyStore.findReaderKeyById(tenantId, record.readerKeyId);
+    const readerRecord =
+      cache?.getReaderById(tenantId, record.readerKeyId) ??
+      (await readerKeyStore.findReaderKeyById(tenantId, record.readerKeyId));
     if (!readerRecord || readerRecord.revoked) return undefined;
+    // Populate only on a fully successful resolution: a refused
+    // resolution caches nothing, so no refusal state can stick.
+    cache?.putClientToken(tenantId, record);
+    cache?.putReaderById(tenantId, readerRecord);
     return { tenantId, record, readerRecord };
   }
   return undefined;
