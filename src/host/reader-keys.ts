@@ -11,6 +11,7 @@
 
 import type { TenantId } from '../core/types.js';
 import { base64UrlEncode, randomBytes, sha256Hex } from '../auth/crypto.js';
+import type { TokenResolutionCache } from './token-cache.js';
 
 export interface ReaderKeyRecord {
   keyId: string;
@@ -85,15 +86,26 @@ export async function resolveReaderKey(
   store: ReaderKeyStore,
   tenantIds: readonly TenantId[],
   authorization: string | null,
+  cache?: TokenResolutionCache,
 ): Promise<{ tenantId: TenantId; record: ReaderKeyRecord } | undefined> {
   if (!authorization?.startsWith('Bearer ')) return undefined;
   const key = authorization.slice('Bearer '.length).trim();
   if (!key.startsWith(KEY_PREFIX) || key.length < KEY_PREFIX.length + 16) return undefined;
   const hash = await sha256Hex(key);
   for (const tenantId of tenantIds) {
+    // The resolution cache (#846): a warm positive entry answers
+    // without a store read. Only live records are ever cached, and
+    // a cached entry is trusted for at most the cache TTL — the
+    // revocation bound stated in token-cache.ts.
+    const cached = cache?.getReaderByHash(tenantId, hash);
+    if (cached) {
+      if (cached.revoked) return undefined;
+      return { tenantId, record: cached };
+    }
     const record = await store.findReaderKeyByHash(tenantId, hash);
     if (record) {
       if (record.revoked) return undefined;
+      cache?.putReaderByHash(tenantId, record);
       return { tenantId, record };
     }
   }
