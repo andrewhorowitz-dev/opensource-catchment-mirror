@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { base64UrlEncode } from '../src/auth/crypto.js';
 import { InviteCodec, type GoogleOAuthHttp } from '../src/auth/oauth.js';
-import { AccountCoordinator, DEFAULT_DEBUG_AUTO_POLICY, DEFAULT_RECENT_BUFFER_POLICY, MemoryStorage } from '../src/core/coordinator.js';
+import { AccountCoordinator, MemoryStorage } from '../src/core/coordinator.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { ReadContractError, somethingWorse, workInProgress } from '../src/core/errors.js';
 import { StreamReadService, type StreamSink } from '../src/core/stream-read.js';
 import { streamReadResponse } from '../src/core/stream-response.js';
 import type { AccountStreamStats } from '../src/core/stream-stats.js';
 import type { CachedItem } from '../src/core/types.js';
-import { DEFAULT_COLLATION_POLICY } from '../src/core/collation.js';
 import type { CollectorConfig, CollectorEnv } from '../src/host/config.js';
 import { handleRead, handleReadStream } from '../src/host/reader.js';
 import {
@@ -20,7 +19,7 @@ import {
 import { issueReaderKey, MemoryReaderKeyStore } from '../src/host/reader-keys.js';
 import { createCollectorWorker } from '../src/host/worker.js';
 import { createMemoryStores, type MemoryStores } from '../src/store/memory.js';
-import { makeItem, NOW } from './helpers.js';
+import { makeItem, makeTestConfig, NOW } from './helpers.js';
 
 /** A manual clock: each sleep advances time by the slept amount. */
 function manualClock(start = NOW) {
@@ -356,45 +355,7 @@ describe('streaming read — SSE framing (§11.1)', () => {
 const TENANT = 'andrew';
 
 function cfg(ingestionEnabled = true): CollectorConfig {
-  return {
-    tenantId: TENANT,
-    projectNumber: '433340300416',
-    projectId: 'catchment-mirror-test',
-    oauthClientId: 'client',
-    topicId: 'cm-gmail-events',
-    firestoreLocation: 'nam5',
-    hostname: 'collector.invalid',
-    serviceAccounts: {
-      ingestWriter: 'cm-ingest-writer@x.iam.gserviceaccount.com',
-      reader: 'cm-reader@x.iam.gserviceaccount.com',
-      pubsubPush: 'cm-pubsub-push@x.iam.gserviceaccount.com',
-    },
-    ingestionEnabled,
-    mailState: 'on',
-    calendarState: 'off',
-    knownEmails: [],
-    accountFeeds: new Map(),
-    accountFeedsIssues: [],
-    collation: DEFAULT_COLLATION_POLICY,
-    debugAuto: DEFAULT_DEBUG_AUTO_POLICY,
-    recentBuffer: DEFAULT_RECENT_BUFFER_POLICY,
-    cursorMaxAgeMs: 60 * 60 * 1000,
-    pullBatchSize: 50,
-    pullMaxRecords: 150,
-    pullSubBatchPauseMs: 1000,
-    httpTimeoutMs: 10_000,
-    mailRetentionMs: 30 * 24 * 60 * 60 * 1000,
-    calendarRetentionMs: 7 * 24 * 60 * 60 * 1000,
-    calendarWindowBackMs: 30 * 24 * 60 * 60 * 1000,
-    calendarPassMaxCalendars: 2,
-    calendarFillPageBudget: 2,
-    calendarWindowForwardMs: 30 * 24 * 60 * 60 * 1000,
-    calendarExcludeNames: [],
-    calendarNoPushNames: [],
-    clientTokenTtlMs: 60 * 60 * 1000,
-    logLevel: 'info',
-    usageBudget: { dailyReads: 50_000, dailyWrites: 20_000 },
-  };
+  return makeTestConfig({ ingestionEnabled });
 }
 
 function streamRequest(
