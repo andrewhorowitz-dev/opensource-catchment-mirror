@@ -86,6 +86,21 @@ export class SyncTokenGoneError extends Error {
   }
 }
 
+/**
+ * Google refuses push channels for some resources outright
+ * (reason pushNotSupportedForRequestedResource — imported/ICS
+ * feeds are the common case). That is a permanent property of
+ * the calendar, not a failure: the calendar is pull-only and
+ * stays current because every account sync covers the whole
+ * selection. ensureChannels records it and moves on.
+ */
+export class PushNotSupportedError extends Error {
+  constructor() {
+    super('push notifications are not supported for this calendar: it is covered by pull sync instead');
+    this.name = 'PushNotSupportedError';
+  }
+}
+
 export interface CalendarEvent {
   /** The event's ID within its calendar (unique per calendar only). */
   id: string;
@@ -637,6 +652,12 @@ export class CalendarModule implements FeedModule {
    * alone. Per-calendar isolation matches syncAccount: one
    * calendar's failure does not block the others, and the first
    * failure is thrown after the loop for the caller's recording.
+   * A calendar Google refuses push for (PushNotSupportedError)
+   * is NOT a failure: it is recorded in `pullOnly` and skipped —
+   * the full sweep selects imported/ICS feeds that can never
+   * hold a channel, and one such calendar must not fail the
+   * account's whole pass (Dec 15, 2026: it did — 8 consecutive
+   * failures on the first swept account).
    */
   async ensureChannels(
     ctx: FeedContext,
@@ -645,6 +666,7 @@ export class CalendarModule implements FeedModule {
     registered: string[];
     renewed: string[];
     kept: string[];
+    pullOnly?: string[];
     selectionWarnings?: CalendarSelectionWarning[];
   }> {
     const { client, stateStore } = this.deps;
@@ -653,6 +675,7 @@ export class CalendarModule implements FeedModule {
     const registered: string[] = [];
     const renewed: string[] = [];
     const kept: string[] = [];
+    const pullOnly: string[] = [];
     let firstError: unknown;
     let failed = false;
     for (const calendar of calendars) {
@@ -684,6 +707,10 @@ export class CalendarModule implements FeedModule {
         });
         (channel !== undefined ? renewed : registered).push(calendar.id);
       } catch (err) {
+        if (err instanceof PushNotSupportedError) {
+          pullOnly.push(calendar.id);
+          continue;
+        }
         if (!failed) {
           firstError = err;
           failed = true;
@@ -695,6 +722,7 @@ export class CalendarModule implements FeedModule {
       registered,
       renewed,
       kept,
+      ...(pullOnly.length > 0 ? { pullOnly } : {}),
       ...(plan.warnings.length > 0 ? { selectionWarnings: plan.warnings } : {}),
     };
   }

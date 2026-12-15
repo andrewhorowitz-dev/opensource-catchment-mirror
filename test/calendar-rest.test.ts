@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { RestCalendarClient, CalendarApiError } from '../src/google/calendar-rest.js';
-import { SyncTokenGoneError } from '../src/feeds/calendar/calendar.js';
+import { PushNotSupportedError, SyncTokenGoneError } from '../src/feeds/calendar/calendar.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -131,6 +131,18 @@ describe('RestCalendarClient', () => {
     await makeClient(fetchFn).stopChannel('chan-1', 'res-1');
     expect(seenUrl).toContain('/calendar/v3/channels/stop');
     expect(seenBody).toEqual({ id: 'chan-1', resourceId: 'res-1' });
+  });
+
+  it('watch maps a pushNotSupportedForRequestedResource refusal to PushNotSupportedError', async () => {
+    const fetchFn = (async () =>
+      jsonResponse(
+        { error: { errors: [{ reason: 'pushNotSupportedForRequestedResource' }] } },
+        400,
+      )) as typeof fetch;
+    const err = await makeClient(fetchFn)
+      .watch('cal-import', 'chan-1', 'https://collector.invalid/calendar/notify')
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PushNotSupportedError);
   });
 
   it('an error response surfaces status and reason slug only', async () => {
