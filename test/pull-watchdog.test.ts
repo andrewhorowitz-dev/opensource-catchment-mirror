@@ -13,14 +13,13 @@
  * treats a past-due stored alarm as missing.
  */
 import { describe, expect, it } from 'vitest';
-import type { GoogleOAuthHttp } from '../src/auth/oauth.js';
-import { TokenVault } from '../src/auth/token-vault.js';
 import type { CollationState } from '../src/core/collation.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { classifyFailureClass, classifySyncError } from '../src/core/sync-error.js';
 import { PullDeadlineError, withPullDeadline } from '../src/core/watchdog.js';
 import { configFromEnv, type CollectorEnv } from '../src/host/config.js';
 import { createMemoryStores } from '../src/store/memory.js';
+import { AlarmStorage, TEST_KEK, fakeOAuthHttp, seedTestToken } from './helpers.js';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -90,39 +89,7 @@ describe('withPullDeadline', () => {
   });
 });
 
-// --- Durable Object level ---
-
-const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
-
-const oauthHttp: GoogleOAuthHttp = {
-  async tokenRequest() {
-    return { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600 };
-  },
-  async userinfo() {
-    return { sub: 'sub-1', email: 'user@example.com', email_verified: true };
-  },
-};
-
-class AlarmStorage {
-  private readonly map = new Map<string, unknown>();
-  alarmAt: number | null = null;
-
-  async get<T>(key: string): Promise<T | undefined> {
-    return this.map.get(key) as T | undefined;
-  }
-  async put(key: string, value: unknown): Promise<void> {
-    this.map.set(key, value);
-  }
-  async delete(key: string): Promise<boolean> {
-    return this.map.delete(key);
-  }
-  async setAlarm(at: number): Promise<void> {
-    this.alarmAt = at;
-  }
-  async getAlarm(): Promise<number | null> {
-    return this.alarmAt;
-  }
-}
+// --- Durable Object level (shared harness in ./helpers.js) ---
 
 /**
  * A Gmail transport whose watch answers but whose pull surface
@@ -145,29 +112,20 @@ const hangingGmailFetch = (async (input: unknown) => {
 
 async function makeHangingDO() {
   const stores = createMemoryStores();
-  const vault = new TokenVault({
-    store: stores.tokenStore,
-    kekBase64: KEK,
-    exchanger: {
-      async refresh() {
-        return { accessToken: 'x', expiresAt: Date.now() + 3600_000 };
-      },
-    },
-  });
-  await vault.putRefreshToken('tenant-1', 'sub-123', 'rt-seed');
+  await seedTestToken(stores);
   const storage = new AlarmStorage();
   const env: CoordinatorEnv = {
     CM_TENANT_ID: 'tenant-1',
     CM_PROJECT_ID: 'catchment-mirror-test',
     CM_OAUTH_CLIENT_ID: 'client-1',
     CM_OAUTH_CLIENT_SECRET: 'test-secret',
-    CM_TOKEN_KEK: KEK,
+    CM_TOKEN_KEK: TEST_KEK,
     CM_HOSTNAME: 'collector.example.com',
     CM_INGESTION_ENABLED: 'true',
     // One second: the tests exercise the deadline, not the
     // designed 10 minutes.
     CM_PULL_DEADLINE_SECONDS: '1',
-    __test: { stores, oauthHttp, gmailFetch: hangingGmailFetch },
+    __test: { stores, oauthHttp: fakeOAuthHttp, gmailFetch: hangingGmailFetch },
   };
   const state = { id: { name: 'tenant-1:sub-123' }, storage } as never;
   return { instance: new AccountSyncDO(state, env), storage };

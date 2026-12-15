@@ -1,7 +1,10 @@
+import type { GoogleOAuthHttp } from '../src/auth/oauth.js';
+import { TokenVault } from '../src/auth/token-vault.js';
 import { DEFAULT_COLLATION_POLICY } from '../src/core/collation.js';
 import { DEFAULT_DEBUG_AUTO_POLICY, DEFAULT_RECENT_BUFFER_POLICY } from '../src/core/coordinator.js';
 import type { CachedItem, FeedId } from '../src/core/types.js';
 import type { CollectorConfig } from '../src/host/config.js';
+import type { StoreBundle } from '../src/host/stores.js';
 
 export const NOW = 1_700_000_000_000;
 
@@ -68,4 +71,66 @@ export function makeTestConfig(overrides: Partial<CollectorConfig> = {}): Collec
     usageBudget: { dailyReads: 50_000, dailyWrites: 20_000 },
     ...overrides,
   };
+}
+
+/**
+ * The Durable Object suites' shared harness pieces. The KEK,
+ * the OAuth stub, the alarm-recording storage, and the token
+ * seeding each lived as a copy in every DO-level test file —
+ * real duplication that Sonar's new-code gate bills to any
+ * change adding another copy — so they live here once now,
+ * and new suites import them.
+ */
+
+/** The fixed test KEK: 32 bytes of 0x07, base64. */
+export const TEST_KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
+
+/** The OAuth transport stub every DO suite wires in. */
+export const fakeOAuthHttp: GoogleOAuthHttp = {
+  async tokenRequest() {
+    return { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600 };
+  },
+  async userinfo() {
+    return { sub: 'sub-1', email: 'user@example.com', email_verified: true };
+  },
+};
+
+/** In-memory DO storage that also records the alarm. */
+export class AlarmStorage {
+  private readonly map = new Map<string, unknown>();
+  alarmAt: number | null = null;
+
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.map.get(key) as T | undefined;
+  }
+  async put(key: string, value: unknown): Promise<void> {
+    this.map.set(key, value);
+  }
+  async delete(key: string): Promise<boolean> {
+    return this.map.delete(key);
+  }
+  async setAlarm(at: number): Promise<void> {
+    this.alarmAt = at;
+  }
+  async getAlarm(): Promise<number | null> {
+    return this.alarmAt;
+  }
+}
+
+/** Seed the standard test account's refresh token into a stores bundle. */
+export async function seedTestToken(
+  stores: StoreBundle,
+  tenantId = 'tenant-1',
+  accountId = 'sub-123',
+): Promise<void> {
+  const vault = new TokenVault({
+    store: stores.tokenStore,
+    kekBase64: TEST_KEK,
+    exchanger: {
+      async refresh() {
+        return { accessToken: 'x', expiresAt: Date.now() + 3600_000 };
+      },
+    },
+  });
+  await vault.putRefreshToken(tenantId, accountId, 'rt-seed');
 }
