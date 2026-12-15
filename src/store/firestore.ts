@@ -22,6 +22,21 @@ export interface TenantStore {
   deleteItem(tenantId: TenantId, feed: FeedId, id: string): Promise<boolean>;
   /** All items for one account within the tenant. Never crosses tenants. */
   listByAccount(tenantId: TenantId, accountId: AccountId, feed?: FeedId): Promise<CachedItem[]>;
+  /**
+   * One bounded page of an account's items in one feed: those
+   * with an ID strictly after `afterId` (null = from the start),
+   * in ID order, at most `limit` of them. The rebuild (§11.4)
+   * pages the durable set with this so a pass never loads a
+   * whole feed into memory. Optional: a store that cannot page
+   * omits it and the rebuild falls back to listByAccount.
+   */
+  listByAccountAfter?(
+    tenantId: TenantId,
+    accountId: AccountId,
+    feed: FeedId,
+    afterId: string | null,
+    limit: number,
+  ): Promise<CachedItem[]>;
   /** Delete everything held for one account (revocation purge, §9.4). */
   purgeAccount(tenantId: TenantId, accountId: AccountId): Promise<number>;
 }
@@ -57,6 +72,20 @@ export class InMemoryTenantStore implements TenantStore {
       out.push(item);
     }
     return out;
+  }
+
+  async listByAccountAfter(
+    tenantId: TenantId,
+    accountId: AccountId,
+    feed: FeedId,
+    afterId: string | null,
+    limit: number,
+  ): Promise<CachedItem[]> {
+    const all = await this.listByAccount(tenantId, accountId, feed);
+    return all
+      .filter((item) => afterId === null || item.id > afterId)
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .slice(0, limit);
   }
 
   async purgeAccount(tenantId: TenantId, accountId: AccountId): Promise<number> {

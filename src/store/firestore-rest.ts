@@ -418,6 +418,14 @@ export class FirestoreClient {
     parentPath: string,
     collectionId: string,
     fieldFilters: { field: string; value: unknown }[],
+    opts?: {
+      /** Order by document name (the collection's intrinsic key order). */
+      orderByDocumentName?: boolean;
+      /** Keyset cursor: only documents strictly after this full resource name. */
+      startAfterDocumentName?: string;
+      /** Cap on documents returned. */
+      limit?: number;
+    },
   ): Promise<FirestoreDoc[]> {
     const mkFilter = (f: { field: string; value: unknown }) => ({
       fieldFilter: {
@@ -441,6 +449,16 @@ export class FirestoreClient {
       from: [{ collectionId }],
     };
     if (where) structuredQuery.where = where;
+    if (opts?.orderByDocumentName) {
+      structuredQuery.orderBy = [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }];
+    }
+    if (opts?.startAfterDocumentName) {
+      structuredQuery.startAt = {
+        values: [{ referenceValue: opts.startAfterDocumentName }],
+        before: false,
+      };
+    }
+    if (opts?.limit !== undefined) structuredQuery.limit = opts.limit;
     const parent = parentPath ? `${this.baseUrl()}/${parentPath}` : this.baseUrl();
     const res = await this.request(`${parent}:runQuery`, {
       method: 'POST',
@@ -534,6 +552,43 @@ export class FirestoreTenantStore implements TenantStore {
         if (doc.fields.tenantId !== tenantId) continue;
         out.push(fieldsToItem(doc.fields));
       }
+    }
+    return out;
+  }
+
+  /**
+   * One keyset page of an account's items in one feed (§11.4):
+   * ordered by document name — the item ID is the document's
+   * last path segment, so name order IS ID order — starting
+   * strictly after the frontier document, capped at `limit`.
+   * The response holds at most `limit` documents, so a rebuild
+   * pass's memory is bounded by the page, never the feed.
+   */
+  async listByAccountAfter(
+    tenantId: TenantId,
+    accountId: AccountId,
+    feed: FeedId,
+    afterId: string | null,
+    limit: number,
+  ): Promise<CachedItem[]> {
+    const docs = await this.client.runQuery(
+      `tenants/${tenantId}/feeds/${feed}`,
+      'items',
+      [{ field: 'accountId', value: accountId }],
+      {
+        orderByDocumentName: true,
+        ...(afterId !== null
+          ? { startAfterDocumentName: this.client.docName(itemPath(tenantId, feed, afterId)) }
+          : {}),
+        limit,
+      },
+    );
+    const out: CachedItem[] = [];
+    for (const doc of docs) {
+      // Defense in depth: never trust the query scope alone.
+      if (doc.fields.tenantId !== tenantId) continue;
+      if (doc.fields.accountId !== accountId) continue;
+      out.push(fieldsToItem(doc.fields));
     }
     return out;
   }
