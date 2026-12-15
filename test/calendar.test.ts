@@ -51,7 +51,7 @@ function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
 
 function makeModule(
   client: CalendarClient,
-  extra: { excludedCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number } = {},
+  extra: { excludedCalendarNames?: string[]; noPushCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number } = {},
 ) {
   const store = new InMemoryTenantStore();
   const stateStore = new InMemoryCalendarStateStore();
@@ -63,6 +63,7 @@ function makeModule(
     now: () => NOW,
     newChannelId: () => 'chan-fixed',
     ...(extra.excludedCalendarNames ? { excludedCalendarNames: extra.excludedCalendarNames } : {}),
+    ...(extra.noPushCalendarNames ? { noPushCalendarNames: extra.noPushCalendarNames } : {}),
     ...(extra.windowBackMs !== undefined ? { windowBackMs: extra.windowBackMs } : {}),
     ...(extra.windowForwardMs !== undefined ? { windowForwardMs: extra.windowForwardMs } : {}),
   });
@@ -265,20 +266,20 @@ describe('calendar selection (Dec 15, 2026)', () => {
 
   it('calendarCoverage reports every calendar with its effective status', async () => {
     const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Family', 'Nope'] });
-    const coverage = await mod.calendarCoverage();
+    const coverage = await mod.calendarCoverage(CTX);
     expect(coverage.calendars).toEqual([
-      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored' },
-      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded' },
-      { calendarId: 'cal-shared', name: 'Shared', accessRole: 'writer', primary: false, status: 'mirrored' },
-      { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', primary: false, status: 'mirrored' },
-      { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', primary: false, status: 'mirrored' },
+      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored', pushUnsupported: false },
+      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded', pushUnsupported: false },
+      { calendarId: 'cal-shared', name: 'Shared', accessRole: 'writer', primary: false, status: 'mirrored', pushUnsupported: false },
+      { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', primary: false, status: 'mirrored', pushUnsupported: false },
+      { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', primary: false, status: 'mirrored', pushUnsupported: false },
     ]);
     expect(coverage.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
   });
 
   it('calendarCoverage marks the primary mirrored even when it is named in the exclusions', async () => {
     const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Main'] });
-    const coverage = await mod.calendarCoverage();
+    const coverage = await mod.calendarCoverage(CTX);
     expect(coverage.calendars.find((c) => c.calendarId === 'cal-primary')?.status).toBe('mirrored');
     expect(coverage.warnings).toEqual([
       { kind: 'primary-exclusion-ignored', name: 'Main', calendarId: 'cal-primary' },
@@ -323,20 +324,74 @@ describe('calendar module channels', () => {
   });
 
   it('a push-unsupported calendar is recorded pull-only and does not fail the pass', async () => {
+    let importWatchAttempts = 0;
     const client = stubClient({
       calendarList: async () => [
         { id: 'cal-primary', primary: true, summary: 'Main' },
         { id: 'cal-import', summary: 'School ICS', primary: false },
       ],
       watch: async (calendarId) => {
-        if (calendarId === 'cal-import') throw new PushNotSupportedError();
+        if (calendarId === 'cal-import') {
+          importWatchAttempts += 1;
+          throw new PushNotSupportedError();
+        }
         return { resourceId: 'res-9', expiration: NOW + 30 * DAY };
       },
     });
-    const { mod } = makeModule(client);
+    const { mod, stateStore } = makeModule(client);
     const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
     expect(outcome.registered).toEqual(['cal-primary']);
     expect(outcome.pullOnly).toEqual(['cal-import']);
+    // The refusal is learned: the marker is persisted in the
+    // calendar's sync state...
+    const learned = await stateStore.getCalendarState('tenant-1', 'sub-123', 'cal-import');
+    expect(learned?.pushUnsupported).toBe(true);
+    // ...and the next pass never attempts a watch for it again.
+    const second = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(second.pullOnly).toEqual(['cal-import']);
+    expect(importWatchAttempts).toBe(1);
+  });
+
+  it('a host pre-marked calendar is pull-only without a watch attempt and without persisting a marker', async () => {
+    let watchAttempts = 0;
+    const client = stubClient({
+      calendarList: async () => [
+        { id: 'cal-primary', primary: true, summary: 'Main' },
+        { id: 'cal-import', summary: 'School ICS', primary: false },
+      ],
+      watch: async () => {
+        watchAttempts += 1;
+        return { resourceId: 'res-9', expiration: NOW + 30 * DAY };
+      },
+    });
+    const { mod, stateStore } = makeModule(client, { noPushCalendarNames: ['school ics'] });
+    const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(outcome.registered).toEqual(['cal-primary']);
+    expect(outcome.pullOnly).toEqual(['cal-import']);
+    expect(watchAttempts).toBe(1); // the primary only
+    const state = await stateStore.getCalendarState('tenant-1', 'sub-123', 'cal-import');
+    expect(state?.pushUnsupported).toBeUndefined();
+  });
+
+  it('calendarCoverage reports pushUnsupported from the learned marker and the host pre-marks', async () => {
+    const client = stubClient({
+      calendarList: async () => [
+        { id: 'cal-primary', primary: true, summary: 'Main' },
+        { id: 'cal-import', summary: 'School ICS', primary: false },
+        { id: 'cal-feed', summary: 'Team Feed', primary: false },
+      ],
+    });
+    const { mod, stateStore } = makeModule(client, { noPushCalendarNames: ['Team Feed'] });
+    await stateStore.putCalendarState({
+      tenantId: 'tenant-1',
+      accountId: 'sub-123',
+      calendarId: 'cal-import',
+      pushUnsupported: true,
+    });
+    const coverage = await mod.calendarCoverage(CTX);
+    expect(coverage.calendars.find((c) => c.calendarId === 'cal-import')?.pushUnsupported).toBe(true);
+    expect(coverage.calendars.find((c) => c.calendarId === 'cal-feed')?.pushUnsupported).toBe(true);
+    expect(coverage.calendars.find((c) => c.calendarId === 'cal-primary')?.pushUnsupported).toBe(false);
   });
 
   it('renews a channel inside the margin and stops the old one', async () => {

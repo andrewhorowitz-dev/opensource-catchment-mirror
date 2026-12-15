@@ -63,6 +63,13 @@ describe('calendar config', () => {
     ).toEqual(['Family', 'Logistics', 'Maybes']);
   });
 
+  it('CM_CALENDAR_NO_PUSH_NAMES parses a comma list of names and is empty when absent', () => {
+    expect(configFromEnv({}).calendarNoPushNames).toEqual([]);
+    expect(
+      configFromEnv({ CM_CALENDAR_NO_PUSH_NAMES: 'WOHS Bands, School ICS' }).calendarNoPushNames,
+    ).toEqual(['WOHS Bands', 'School ICS']);
+  });
+
   it('calendarWebhookAddress derives from the configured hostname', () => {
     const cfg = configFromEnv({ CM_HOSTNAME: 'collector.example' });
     expect(calendarWebhookAddress(cfg)).toBe('https://collector.example/calendar/notify');
