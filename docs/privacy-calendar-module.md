@@ -28,7 +28,7 @@ the deployment-wide feed stays on, and the switch is
 narrowing-only — it can never enable a feed the global switch
 or the account's own consent leaves off. In this deployment,
 calendar collection is disabled altogether for
-andrewhorowitz3@gmail.com and andrew@andrewdhorowitz.com —
+<!-- repo-guard:allow content-alias-mention --> andrewhorowitz3@gmail.com and andrew@andrewdhorowitz.com —
 accounts that hold no calendars of their own: no calendar data
 is collected from them, while their mail collection under the
 mail module statement is unaffected. fourpshot@gmail.com
