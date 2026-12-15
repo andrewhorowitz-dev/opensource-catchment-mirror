@@ -197,6 +197,8 @@ describe('health observability — the failure record is visible', () => {
         nextRetryAt: T0 + HOUR,
       },
       calendar: { ...EMPTY_FEED_PULL_STATE },
+      tasks: { ...EMPTY_FEED_PULL_STATE },
+      notes: { ...EMPTY_FEED_PULL_STATE },
     };
     const health = await buildHealth({
       registry,
