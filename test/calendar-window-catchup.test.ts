@@ -92,8 +92,8 @@ function makeCalendarFetch() {
     if (url.includes('/calendarList')) {
       return json({
         items: [
-          { id: PRIMARY, primary: true, summary: 'Main', accessRole: 'owner' },
-          { id: EXTRA, primary: false, summary: 'Extra', accessRole: 'owner' },
+          { id: PRIMARY, primary: true, summary: 'Main' },
+          { id: EXTRA, primary: false, summary: 'Extra' },
         ],
       });
     }
@@ -197,9 +197,9 @@ async function makeWorld() {
 }
 
 /**
- * Both fake calendars are owner (writable), so the Dec 15, 2026
- * selection rule caches both with no exclusions configured —
- * the env is the plain default.
+ * Collection is a full sweep (Dec 15, 2026), so both fake
+ * calendars are cached with no exclusions configured — the
+ * env is the plain default.
  */
 const BOTH_ENV: Partial<CollectorEnv> = {};
 
