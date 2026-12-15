@@ -65,6 +65,25 @@
  * account's failure count and step the window down for pulls it
  * did not pace. Calendar failures surface by throwing to those
  * paths, exactly as a mail failure does.
+ *
+ * Bounded, fair passes (Dec 15, 2026, §3.2 — Andrew's rule:
+ * sync passes carry limits even in rebuild/baseline, and
+ * scheduling is fair across accounts and calendars): an
+ * account sync pass works at most a capped number of calendars
+ * and gives each window fill a capped number of pages; the
+ * window listing is applied PAGE BY PAGE with the frontier
+ * persisted in the calendar's sync state, so a baseline too
+ * large for one pass resumes on the next instead of
+ * restarting; and the pass order ROTATES — the store carries
+ * the last-worked calendar per account, and the next pass
+ * resumes after it, so every selected calendar gets a turn
+ * before any calendar gets a second one and no heavy calendar
+ * can monopolize or kill a pass. A calendar whose page budget
+ * runs out is left in progress — recorded as such, never as a
+ * failure — and the pass moves on to the next calendar.
+ * (Account-level fairness needs no mechanism here: each
+ * account runs in its own Durable Object, so one account's
+ * pass can never block another account's.)
  */
 
 import type { CachedItem, FeedState } from '../../core/types.js';
@@ -72,6 +91,8 @@ import type { AccountCoordinator } from '../../core/coordinator.js';
 import type { TenantStore } from '../../store/firestore.js';
 import type {
   CalendarChannelRegistration,
+  CalendarFillProgress,
+  CalendarFillReason,
   CalendarStateStore,
   CalendarSyncState,
 } from '../../store/calendar-state.js';
@@ -145,6 +166,23 @@ export interface CalendarClient {
     timeMin: number,
     timeMax: number,
   ): Promise<{ events: CalendarEvent[]; nextSyncToken: string }>;
+  /**
+   * ONE page of the window listing (Dec 15, 2026): the module's
+   * bounded fill applies each page as it lands and persists
+   * the continuation token, so a baseline too large for one
+   * pass resumes on the next. The final page carries
+   * nextSyncToken instead of nextPageToken. A 410 (the stored
+   * page token was invalidated) throws SyncTokenGoneError.
+   * Optional: a client that cannot page is served through
+   * eventsListWindow, whose full listing the fill treats as a
+   * single page — the REST client pages natively.
+   */
+  eventsListWindowPage?(
+    calendarId: string,
+    timeMin: number,
+    timeMax: number,
+    pageToken?: string,
+  ): Promise<{ events: CalendarEvent[]; nextPageToken?: string; nextSyncToken?: string }>;
   /** Register a push channel for a calendar. Returns Google's resource ID and the channel expiry. */
   watch(
     calendarId: string,
@@ -178,6 +216,26 @@ export const RESYNC_WINDOW_MS = CALENDAR_WINDOW_EDGE_DEFAULT_MS;
 
 /** Renew a channel when it has less than this long left to live (channels live at most ~30 days). */
 export const CHANNEL_RENEWAL_MARGIN_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The default per-pass calendar cap (Dec 15, 2026, §3.2): one
+ * account sync pass works at most this many calendars, then
+ * stops — the rotation cursor carries the frontier to the
+ * next pass. The host configures it via
+ * CM_CALENDAR_PASS_MAX_CALENDARS; absent configuration, this
+ * default is the bound, so no pass is ever unbounded.
+ */
+export const CALENDAR_PASS_MAX_CALENDARS_DEFAULT = 5;
+
+/**
+ * The default per-calendar page budget (Dec 15, 2026, §3.2):
+ * one pass applies at most this many window-listing pages to
+ * a single calendar's fill before moving on, leaving the
+ * frontier persisted for the next pass. The host configures
+ * it via CM_CALENDAR_FILL_PAGE_BUDGET; absent configuration,
+ * this default is the bound.
+ */
+export const CALENDAR_FILL_PAGE_BUDGET_DEFAULT = 4;
 
 /** The cache key for one event: event IDs are unique per calendar only, so the key is composite. */
 export function calendarItemId(calendarId: string, eventId: string): string {
@@ -252,6 +310,22 @@ export interface CalendarModuleDeps {
    * Defaults to CALENDAR_WINDOW_EDGE_DEFAULT_MS.
    */
   windowForwardMs?: number;
+  /**
+   * The per-pass calendar cap (host configuration,
+   * CM_CALENDAR_PASS_MAX_CALENDARS): one sync pass works at
+   * most this many calendars, in rotation order, and leaves
+   * the rest for the next pass. Defaults to
+   * CALENDAR_PASS_MAX_CALENDARS_DEFAULT.
+   */
+  passMaxCalendars?: number;
+  /**
+   * The per-calendar page budget (host configuration,
+   * CM_CALENDAR_FILL_PAGE_BUDGET): one pass applies at most
+   * this many window-listing pages to one calendar's fill
+   * before moving on. Defaults to
+   * CALENDAR_FILL_PAGE_BUDGET_DEFAULT.
+   */
+  fillPageBudget?: number;
   now?: () => number;
   /** Channel ID generator; injectable for tests. Defaults to crypto.randomUUID. */
   newChannelId?: () => string;
@@ -262,6 +336,14 @@ export interface SingleCalendarSync {
   rebaselined: boolean;
   /** Why the sync went through the window path, when it did. */
   rebaselineReason?: 'initial' | 'sync-token-gone' | 'window-widened';
+  /**
+   * True when this calendar's window fill is still in progress
+   * at the end of the call — its page budget ran out with the
+   * frontier persisted, to resume on a later pass. An
+   * in-progress fill is NOT a failure and never throws: it is
+   * the bounded shape working as designed (Dec 15, 2026).
+   */
+  fillIncomplete?: boolean;
 }
 
 /**
@@ -444,6 +526,22 @@ export interface CalendarCoverageEntry {
   /** Live (non-tombstone) calendar events currently held in the cache for this calendar. */
   cachedEventCount?: number;
   /**
+   * The in-progress window fill's frontier (Dec 15, 2026),
+   * present only while a fill is running for this calendar:
+   * counts and timestamps, never content. It rides alongside
+   * coverageStatus without changing its meaning — a calendar
+   * mid-baseline still reports 'not-yet-collected' until the
+   * fill completes and its sync token lands; this field is
+   * how a consumer can see the baseline ADVANCING instead of
+   * merely not-yet-done.
+   */
+  fillProgress?: {
+    appliedEvents: number;
+    pagesApplied: number;
+    startedAt: number;
+    updatedAt: number;
+  };
+  /**
    * True when the calendar is covered by polling only because
    * push is unsupported for it — learned (a persisted refusal
    * marker in its sync state), pre-marked by the host
@@ -486,7 +584,16 @@ export interface CalendarSyncOutcome {
     calendarId: string;
     rebaselined: boolean;
     rebaselineReason?: 'initial' | 'sync-token-gone' | 'window-widened';
+    /** This calendar's window fill is still in progress (frontier persisted; not a failure). */
+    fillIncomplete?: boolean;
   }[];
+  /**
+   * True when any worked calendar's window fill is still in
+   * progress, or the pass's cap left eligible calendars
+   * unworked: the work is bounded, not finished, and a later
+   * pass continues it. Never an error signal.
+   */
+  fillIncomplete?: boolean;
   /** Selection warnings from this pass; absent when every configured exclusion resolved. */
   selectionWarnings?: CalendarSelectionWarning[];
 }
@@ -653,7 +760,9 @@ export class CalendarModule implements FeedModule {
           accessClass === 'super-public' ||
           (key !== undefined && namedNoPush.has(key)));
       const cachedEventCount = cachedEventCounts.get(entry.id) ?? 0;
-      const hasSyncState = stateByCalendar.get(entry.id)?.syncToken !== undefined;
+      const state = stateByCalendar.get(entry.id);
+      const hasSyncState = state?.syncToken !== undefined;
+      const fill = state?.fillInProgress ?? undefined;
       const status: CalendarCoverageStatus = !selected
         ? 'excluded'
         : collecting
@@ -692,6 +801,16 @@ export class CalendarModule implements FeedModule {
               ? ('polling' as const)
               : ('push' as const),
         cachedEventCount,
+        ...(fill !== undefined
+          ? {
+              fillProgress: {
+                appliedEvents: fill.appliedEvents,
+                pagesApplied: fill.pagesApplied,
+                startedAt: fill.startedAt,
+                updatedAt: fill.updatedAt,
+              },
+            }
+          : {}),
         pushUnsupported,
       };
     });
@@ -748,60 +867,69 @@ export class CalendarModule implements FeedModule {
     };
   }
 
-  /**
-   * Sync one calendar for one account. With a stored syncToken the
-   * sync is incremental; a 410 (or no stored token) takes the
-   * bounded window path and adopts its final token. The token is
-   * persisted through the state store inside the coordinator's
-   * serialization, so a token write can never interleave with
-   * another sync for the account (§7, §8.3).
-   */
-  async syncCalendar(ctx: FeedContext, calendarId: string): Promise<SingleCalendarSync> {
-    const { client, stateStore } = this.deps;
-    const state = await stateStore.getCalendarState(ctx.tenantId, ctx.accountId, calendarId);
-    let page: { events: CalendarEvent[]; nextSyncToken: string };
-    let rebaselined = false;
-    let rebaselineReason: SingleCalendarSync['rebaselineReason'];
-    if (state?.syncToken !== undefined) {
-      try {
-        page = await client.eventsList(calendarId, state.syncToken);
-      } catch (err) {
-        if (!(err instanceof SyncTokenGoneError)) throw err;
-        page = await this.windowSync(calendarId);
-        rebaselined = true;
-        rebaselineReason = 'sync-token-gone';
-      }
-    } else {
-      page = await this.windowSync(calendarId);
-      rebaselined = true;
-      rebaselineReason = 'initial';
-    }
-    const result = await this.applyEvents(ctx, calendarId, page, state);
+  /** Map a finished or in-progress fill slice to a single-calendar outcome. */
+  private fillOutcome(slice: {
+    result: SyncResult;
+    complete: boolean;
+    reason: CalendarFillReason;
+  }): SingleCalendarSync {
     return {
-      result: { ...result, rebaselined },
-      rebaselined,
-      ...(rebaselineReason !== undefined ? { rebaselineReason } : {}),
+      result: { ...slice.result, rebaselined: slice.complete },
+      rebaselined: slice.complete,
+      ...(slice.complete
+        ? { rebaselineReason: slice.reason }
+        : { fillIncomplete: true }),
     };
   }
 
   /**
-   * Force the bounded window sync for one calendar, whatever
-   * token it holds (the window-widening catch-up, Dec 12, 2026,
-   * §3.2). The stored token is never discarded: the window
-   * page is applied through the same path as a baseline or a
-   * 410 re-sync, which adopts the window sync's final
-   * nextSyncToken — incremental sync continues from that token,
-   * so the token chain is preserved across the catch-up.
+   * Sync one calendar for one account. A window fill already in
+   * progress owns the calendar and resumes first — its baseline
+   * is not established, and the token it adopts is the fill's
+   * to earn. Otherwise, with a stored syncToken the sync is
+   * incremental; a 410 (or no stored token) starts a window
+   * fill, which adopts the listing's final token when it
+   * completes — in this call or a later one, as its page
+   * budget allows. State is persisted through the state store
+   * inside the coordinator's serialization, so a state write
+   * can never interleave with another sync for the account
+   * (§7, §8.3).
+   */
+  async syncCalendar(ctx: FeedContext, calendarId: string): Promise<SingleCalendarSync> {
+    const { client, stateStore } = this.deps;
+    const state = await stateStore.getCalendarState(ctx.tenantId, ctx.accountId, calendarId);
+    const inProgress = this.fillOf(state);
+    if (inProgress !== undefined) {
+      return this.fillOutcome(await this.fillWindowSlice(ctx, calendarId, state, inProgress.reason));
+    }
+    if (state?.syncToken !== undefined) {
+      try {
+        const page = await client.eventsList(calendarId, state.syncToken);
+        const result = await this.applyEvents(ctx, calendarId, page, state);
+        return { result: { ...result, rebaselined: false }, rebaselined: false };
+      } catch (err) {
+        if (!(err instanceof SyncTokenGoneError)) throw err;
+        return this.fillOutcome(await this.fillWindowSlice(ctx, calendarId, state, 'sync-token-gone'));
+      }
+    }
+    return this.fillOutcome(await this.fillWindowSlice(ctx, calendarId, state, 'initial'));
+  }
+
+  /**
+   * Run the window-widening catch-up for one calendar (Dec 12,
+   * 2026, §3.2) as one bounded fill slice (Dec 15, 2026). The
+   * stored token is never discarded: it stays in the record
+   * for the fill's whole run, and the fill's completion adopts
+   * the window listing's final nextSyncToken — incremental
+   * sync continues from that token, so the token chain is
+   * preserved across the catch-up. A slice that runs out of
+   * page budget leaves the fill in progress (fillIncomplete),
+   * to resume on the next cycle — the catch-up is bounded
+   * like every other pass, never an unbounded listing.
    */
   async catchUpCalendar(ctx: FeedContext, calendarId: string): Promise<SingleCalendarSync> {
     const state = await this.deps.stateStore.getCalendarState(ctx.tenantId, ctx.accountId, calendarId);
-    const page = await this.windowSync(calendarId);
-    const result = await this.applyEvents(ctx, calendarId, page, state);
-    return {
-      result: { ...result, rebaselined: true },
-      rebaselined: true,
-      rebaselineReason: 'window-widened',
-    };
+    return this.fillOutcome(await this.fillWindowSlice(ctx, calendarId, state, 'window-widened'));
   }
 
   /**
@@ -815,24 +943,42 @@ export class CalendarModule implements FeedModule {
    * thrown after the loop, so the caller (the engine) can leave
    * its applied-window record stale and retry the whole
    * catch-up on the next cycle.
+   *
+   * The catch-up is bounded and rotating like every pass
+   * (Dec 15, 2026): at most the per-pass cap of calendars is
+   * worked, each through one page-budgeted fill slice, in
+   * rotation order. Calendars the cap leaves unworked, and
+   * fills still in progress, report fillIncomplete on the
+   * outcome — NOT a failure — and the engine leaves its
+   * applied-window record stale on that signal too, so the
+   * next cycle resumes the catch-up where this one stopped.
    */
   async syncWindowCatchup(ctx: FeedContext): Promise<CalendarSyncOutcome> {
     const states = await this.deps.stateStore.listCalendarStates(ctx.tenantId, ctx.accountId);
+    const eligibleIds = states
+      .filter((state) => state.syncToken !== undefined)
+      .map((state) => state.calendarId);
+    const ordered = await this.rotateIds(ctx, eligibleIds);
+    const batch = ordered.slice(0, this.passCap());
     const perCalendar: CalendarSyncOutcome['perCalendar'] = [];
     let upserted = 0;
     const tombstonedIds: string[] = [];
     let firstError: unknown;
     let failed = false;
-    for (const state of states) {
-      if (state.syncToken === undefined) continue;
+    let incomplete = batch.length < ordered.length;
+    for (const calendarId of batch) {
       try {
-        const single = await this.catchUpCalendar(ctx, state.calendarId);
+        const single = await this.catchUpCalendar(ctx, calendarId);
         upserted += single.result.upserted;
         if (single.result.tombstonedIds) tombstonedIds.push(...single.result.tombstonedIds);
+        if (single.fillIncomplete === true) incomplete = true;
         perCalendar.push({
-          calendarId: state.calendarId,
-          rebaselined: true,
-          rebaselineReason: 'window-widened',
+          calendarId,
+          rebaselined: single.rebaselined,
+          ...(single.rebaselineReason !== undefined
+            ? { rebaselineReason: single.rebaselineReason }
+            : {}),
+          ...(single.fillIncomplete === true ? { fillIncomplete: true } : {}),
         });
       } catch (err) {
         if (!failed) {
@@ -841,45 +987,133 @@ export class CalendarModule implements FeedModule {
         }
       }
     }
+    if (batch.length > 0) {
+      await this.deps.stateStore.putSyncRotation(ctx.tenantId, ctx.accountId, {
+        lastWorkedCalendarId: batch[batch.length - 1],
+      });
+    }
     if (failed) throw firstError;
     return {
       result: {
         feed: 'calendar',
         upserted,
         deleted: 0,
-        rebaselined: perCalendar.length > 0,
+        rebaselined: perCalendar.some((c) => c.rebaselined),
         ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
       },
       perCalendar,
+      ...(incomplete ? { fillIncomplete: true } : {}),
+    };
+  }
+
+  /** The per-pass calendar cap in force (host-configured or the module default). */
+  private passCap(): number {
+    const cap = this.deps.passMaxCalendars;
+    return cap !== undefined && Number.isSafeInteger(cap) && cap >= 1
+      ? cap
+      : CALENDAR_PASS_MAX_CALENDARS_DEFAULT;
+  }
+
+  /** The per-calendar page budget in force (host-configured or the module default). */
+  private pageBudget(): number {
+    const budget = this.deps.fillPageBudget;
+    return budget !== undefined && Number.isSafeInteger(budget) && budget >= 1
+      ? budget
+      : CALENDAR_FILL_PAGE_BUDGET_DEFAULT;
+  }
+
+  /** A stored fill, normalized: a stored null (the explicit clear) is no fill. */
+  private fillOf(state: CalendarSyncState | undefined): CalendarFillProgress | undefined {
+    return state?.fillInProgress ?? undefined;
+  }
+
+  /**
+   * Order calendar IDs for a pass under the rotation rule
+   * (Dec 15, 2026): the pass resumes AFTER the calendar the
+   * last pass worked most recently (wrapping to the head), so
+   * every calendar gets a turn before any calendar gets a
+   * second one. An absent cursor — or one naming a calendar
+   * no longer in the list — starts at the head.
+   */
+  private async rotateIds(ctx: FeedContext, ids: string[]): Promise<string[]> {
+    if (ids.length === 0) return ids;
+    const rotation = await this.deps.stateStore.getSyncRotation(ctx.tenantId, ctx.accountId);
+    const last = rotation?.lastWorkedCalendarId;
+    if (last === undefined) return ids;
+    const idx = ids.indexOf(last);
+    if (idx < 0) return ids;
+    return [...ids.slice(idx + 1), ...ids.slice(0, idx + 1)];
+  }
+
+  /**
+   * Resolve the complete sync-state record a write persists.
+   * Every module state write is built here, so no path can
+   * silently drop a sibling field: the channel registration,
+   * the learned no-push marker, and an in-progress fill carry
+   * forward from the prior state unless the caller replaces
+   * them. The syncToken is the exception — it carries only
+   * when the caller replaces it or explicitly keeps it,
+   * because the fill paths must be able to DROP a dead token:
+   * a 410'd cursor left in the record would read as an
+   * established baseline on the coverage surface. A fill clear
+   * is written as an explicit null (and only when a fill was
+   * actually there to clear): the Firestore store patches by
+   * field mask, so merely omitting the field would leave the
+   * stale frontier in the record.
+   */
+  private resolveState(
+    ctx: FeedContext,
+    calendarId: string,
+    prior: CalendarSyncState | undefined,
+    patch: {
+      syncToken?: string;
+      keepSyncToken?: boolean;
+      channel?: CalendarChannelRegistration;
+      dropChannel?: boolean;
+      fill?: CalendarFillProgress | null;
+      pushUnsupported?: boolean;
+    },
+  ): CalendarSyncState {
+    const channel =
+      patch.dropChannel === true ? undefined : (patch.channel ?? prior?.channel);
+    const pushUnsupported = patch.pushUnsupported ?? prior?.pushUnsupported;
+    const fill = patch.fill !== undefined ? patch.fill : this.fillOf(prior);
+    return {
+      tenantId: ctx.tenantId,
+      accountId: ctx.accountId,
+      calendarId,
+      ...(patch.syncToken !== undefined
+        ? { syncToken: patch.syncToken }
+        : patch.keepSyncToken === true && prior?.syncToken !== undefined
+          ? { syncToken: prior.syncToken }
+          : {}),
+      ...(channel !== undefined ? { channel } : {}),
+      ...(pushUnsupported !== undefined ? { pushUnsupported } : {}),
+      ...(fill !== undefined
+        ? { fillInProgress: fill }
+        : patch.fill === null && this.fillOf(prior) !== undefined
+          ? { fillInProgress: null }
+          : {}),
     };
   }
 
   /**
-   * The bounded window listing over the configured window around
-   * now (each edge defaults to 30 days), never a full-history
-   * sync. Both window paths — the initial baseline and the
-   * re-sync after a 410 — come through here, so both honor the
-   * configured edges.
+   * Apply one batch of events under the single-writer chain,
+   * then persist the resolved next state in the same
+   * serialization — so a frontier never claims pages the cache
+   * did not take, and a token never lands ahead of its events.
    */
-  private async windowSync(calendarId: string): Promise<{ events: CalendarEvent[]; nextSyncToken: string }> {
-    const now = this.now();
-    const backMs = this.deps.windowBackMs ?? CALENDAR_WINDOW_EDGE_DEFAULT_MS;
-    const forwardMs = this.deps.windowForwardMs ?? CALENDAR_WINDOW_EDGE_DEFAULT_MS;
-    return this.deps.client.eventsListWindow(calendarId, now - backMs, now + forwardMs);
-  }
-
-  /** Apply one calendar page under the single-writer chain, then persist the adopted token. */
-  private async applyEvents(
+  private async applyBatch(
     ctx: FeedContext,
     calendarId: string,
-    page: { events: CalendarEvent[]; nextSyncToken: string },
-    priorState: CalendarSyncState | undefined,
+    events: CalendarEvent[],
+    nextState: CalendarSyncState,
   ): Promise<SyncResult> {
     const { store, stateStore, coordinator } = this.deps;
     return coordinator.serialize(async () => {
       let upserted = 0;
       const tombstonedIds: string[] = [];
-      for (const ev of page.events) {
+      for (const ev of events) {
         if (ev.status === 'cancelled') {
           // Deletion propagation (§9.2): the event's content leaves
           // the cache; a content-free tombstone records the fact.
@@ -895,13 +1129,7 @@ export class CalendarModule implements FeedModule {
         upserted++;
       }
       await coordinator.recordTombstonesLocked(tombstonedIds);
-      await stateStore.putCalendarState({
-        tenantId: ctx.tenantId,
-        accountId: ctx.accountId,
-        calendarId,
-        ...(priorState?.channel !== undefined ? { channel: priorState.channel } : {}),
-        syncToken: page.nextSyncToken,
-      });
+      await stateStore.putCalendarState(nextState);
       return {
         feed: 'calendar' as const,
         upserted,
@@ -912,36 +1140,238 @@ export class CalendarModule implements FeedModule {
     });
   }
 
+  /** Apply one completed listing under the single-writer chain, then persist the adopted token. */
+  private async applyEvents(
+    ctx: FeedContext,
+    calendarId: string,
+    page: { events: CalendarEvent[]; nextSyncToken: string },
+    priorState: CalendarSyncState | undefined,
+  ): Promise<SyncResult> {
+    const nextState = this.resolveState(ctx, calendarId, priorState, {
+      syncToken: page.nextSyncToken,
+      fill: null,
+    });
+    return this.applyBatch(ctx, calendarId, page.events, nextState);
+  }
+
+  /** The configured window bounds for a fill starting now (each edge defaults to 30 days). */
+  private windowBounds(): { timeMin: number; timeMax: number } {
+    const now = this.now();
+    const backMs = this.deps.windowBackMs ?? CALENDAR_WINDOW_EDGE_DEFAULT_MS;
+    const forwardMs = this.deps.windowForwardMs ?? CALENDAR_WINDOW_EDGE_DEFAULT_MS;
+    return { timeMin: now - backMs, timeMax: now + forwardMs };
+  }
+
   /**
-   * Sync every selected calendar for the account. Calendars are
-   * isolated from each other: one calendar's failure (an unshare
-   * mid-flight, a per-calendar refusal) does not block the others —
-   * their results still land — and the first failure is thrown
-   * after the loop so the caller's failure recording sees the
-   * pull as failed (§10.4, and the Dec 11, 2026 leg-isolation
-   * pattern). The aggregate result's `rebaselined` is true when
-   * any calendar re-baselined; the engine audit-logs each one
-   * from perCalendar (§8.3).
+   * Fetch one page of a fill's window listing. The REST client
+   * pages natively; a client without the page method is served
+   * its full listing as the fill's single (final) page — and a
+   * stored continuation such a client cannot use is reported
+   * as gone, so the fill restarts its listing through the full
+   * call rather than stranding on a token it cannot spend.
+   */
+  private async fetchWindowPage(
+    calendarId: string,
+    fill: CalendarFillProgress,
+  ): Promise<{ events: CalendarEvent[]; nextPageToken?: string; nextSyncToken?: string }> {
+    const { client } = this.deps;
+    if (client.eventsListWindowPage !== undefined) {
+      return client.eventsListWindowPage(calendarId, fill.timeMin, fill.timeMax, fill.nextPageToken);
+    }
+    if (fill.nextPageToken !== undefined) throw new SyncTokenGoneError();
+    const full = await client.eventsListWindow(calendarId, fill.timeMin, fill.timeMax);
+    return { events: full.events, nextSyncToken: full.nextSyncToken };
+  }
+
+  /**
+   * Run one bounded slice of a calendar's window fill
+   * (Dec 15, 2026): apply up to the page budget of pages,
+   * persisting the frontier after EACH page, and adopt the
+   * listing's nextSyncToken only when the final page lands.
+   * A fill that already exists resumes from its persisted
+   * frontier — same frozen window, same reason; a new fill
+   * starts over the configured window around now. Either way
+   * the listing is bounded: this is the initial baseline, the
+   * re-sync after a 410, and the window-widening catch-up,
+   * and none of them lists unbounded ever again.
+   *
+   * While a fill runs, the record's syncToken follows the
+   * fill's reason: a window-widened fill KEEPS the prior token
+   * (it is still valid; the chain must survive the catch-up),
+   * while an initial or sync-token-gone fill carries none —
+   * the token is dead or never existed, and leaving it in the
+   * record would let coverage claim a baseline that is not
+   * established.
+   *
+   * A 410 from a page fetch means Google invalidated the
+   * stored page token: the fill restarts its listing over a
+   * fresh window (counts reset; the reason and the original
+   * start are kept — it is the same baseline, re-listed), at
+   * most once per slice; a second 410 surfaces as the real
+   * error it is. Budget exhaustion is not an error at all:
+   * the slice returns complete=false with the frontier
+   * persisted, and the next pass resumes it.
+   */
+  private async fillWindowSlice(
+    ctx: FeedContext,
+    calendarId: string,
+    priorState: CalendarSyncState | undefined,
+    reason: CalendarFillReason,
+  ): Promise<{
+    result: SyncResult;
+    complete: boolean;
+    reason: CalendarFillReason;
+    /** The latest persisted state, when this slice wrote any. */
+    state: CalendarSyncState | undefined;
+  }> {
+    const budget = this.pageBudget();
+    let state = priorState;
+    let fill = this.fillOf(state);
+    if (fill === undefined) {
+      const now = this.now();
+      fill = {
+        ...this.windowBounds(),
+        appliedEvents: 0,
+        pagesApplied: 0,
+        startedAt: now,
+        updatedAt: now,
+        reason,
+      };
+    }
+    const fillReason = fill.reason;
+    let upserted = 0;
+    const tombstonedIds: string[] = [];
+    let pagesThisSlice = 0;
+    let restarted = false;
+    for (;;) {
+      if (pagesThisSlice >= budget) break;
+      let page: { events: CalendarEvent[]; nextPageToken?: string; nextSyncToken?: string };
+      try {
+        page = await this.fetchWindowPage(calendarId, fill);
+      } catch (err) {
+        if (err instanceof SyncTokenGoneError && !restarted) {
+          restarted = true;
+          pagesThisSlice++;
+          fill = {
+            ...this.windowBounds(),
+            appliedEvents: 0,
+            pagesApplied: 0,
+            startedAt: fill.startedAt,
+            updatedAt: this.now(),
+            reason: fill.reason,
+          };
+          continue;
+        }
+        throw err;
+      }
+      pagesThisSlice++;
+      const isFinal = page.nextSyncToken !== undefined;
+      const nextFill: CalendarFillProgress | null = isFinal
+        ? null
+        : {
+            ...fill,
+            ...(page.nextPageToken !== undefined ? { nextPageToken: page.nextPageToken } : {}),
+            appliedEvents: fill.appliedEvents + page.events.length,
+            pagesApplied: fill.pagesApplied + 1,
+            updatedAt: this.now(),
+          };
+      const nextState = this.resolveState(ctx, calendarId, state, {
+        ...(isFinal
+          ? { syncToken: page.nextSyncToken! }
+          : { keepSyncToken: fillReason === 'window-widened' }),
+        fill: nextFill,
+      });
+      const applied = await this.applyBatch(ctx, calendarId, page.events, nextState);
+      state = nextState;
+      upserted += applied.upserted;
+      if (applied.tombstonedIds) tombstonedIds.push(...applied.tombstonedIds);
+      if (isFinal) {
+        return {
+          result: {
+            feed: 'calendar',
+            upserted,
+            deleted: 0,
+            rebaselined: false,
+            ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+          },
+          complete: true,
+          reason: fillReason,
+          state,
+        };
+      }
+      fill = nextFill!;
+    }
+    return {
+      result: {
+        feed: 'calendar',
+        upserted,
+        deleted: 0,
+        rebaselined: false,
+        ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
+      },
+      complete: false,
+      reason: fillReason,
+      // A slice whose only fetch was a 410 restart wrote no
+      // state; the record then still holds whatever it held,
+      // and the next pass re-attempts the listing.
+      state,
+    };
+  }
+
+  /**
+   * Sync the account's selected calendars — a bounded, rotating
+   * slice of them (Dec 15, 2026). The pass works at most the
+   * per-pass cap of calendars, starting after the calendar the
+   * last pass worked most recently (the persisted rotation
+   * cursor), and records the last calendar it worked as the
+   * new cursor — spent turns count even when a calendar fails,
+   * so a failing calendar cannot hold the head of the list
+   * hostage either. Calendars the cap leaves unworked are not
+   * an error and not in perCalendar: their turn comes on a
+   * later pass, and the outcome's fillIncomplete names the
+   * pass as bounded-not-finished when any work remains (an
+   * unworked calendar, or a worked calendar whose fill is
+   * still in progress).
+   *
+   * Calendars are isolated from each other: one calendar's
+   * failure (an unshare mid-flight, a per-calendar refusal)
+   * does not block the others — their results still land — and
+   * the first failure is thrown after the loop so the caller's
+   * failure recording sees the pull as failed (§10.4, and the
+   * Dec 11, 2026 leg-isolation pattern). The aggregate result's
+   * `rebaselined` is true when any calendar re-baselined; the
+   * engine audit-logs each one from perCalendar (§8.3).
    */
   async syncAccount(ctx: FeedContext): Promise<CalendarSyncOutcome> {
     const plan = this.planSelection(await this.deps.client.calendarList());
-    const calendars = plan.selected;
+    const byId = new Map(plan.selected.map((entry) => [entry.id, entry]));
+    const ordered = await this.rotateIds(
+      ctx,
+      plan.selected.map((entry) => entry.id),
+    );
+    const batch = ordered
+      .slice(0, this.passCap())
+      .map((id) => byId.get(id))
+      .filter((entry): entry is CalendarListEntry => entry !== undefined);
     const perCalendar: CalendarSyncOutcome['perCalendar'] = [];
     let upserted = 0;
     const tombstonedIds: string[] = [];
     let firstError: unknown;
     let failed = false;
-    for (const calendar of calendars) {
+    let incomplete = batch.length < ordered.length;
+    for (const calendar of batch) {
       try {
         const single = await this.syncCalendar(ctx, calendar.id);
         upserted += single.result.upserted;
         if (single.result.tombstonedIds) tombstonedIds.push(...single.result.tombstonedIds);
+        if (single.fillIncomplete === true) incomplete = true;
         perCalendar.push({
           calendarId: calendar.id,
           rebaselined: single.rebaselined,
           ...(single.rebaselineReason !== undefined
             ? { rebaselineReason: single.rebaselineReason }
             : {}),
+          ...(single.fillIncomplete === true ? { fillIncomplete: true } : {}),
         });
       } catch (err) {
         if (!failed) {
@@ -949,6 +1379,11 @@ export class CalendarModule implements FeedModule {
           failed = true;
         }
       }
+    }
+    if (batch.length > 0) {
+      await this.deps.stateStore.putSyncRotation(ctx.tenantId, ctx.accountId, {
+        lastWorkedCalendarId: batch[batch.length - 1]!.id,
+      });
     }
     if (failed) throw firstError;
     return {
@@ -960,6 +1395,7 @@ export class CalendarModule implements FeedModule {
         ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
       },
       perCalendar,
+      ...(incomplete ? { fillIncomplete: true } : {}),
       ...(plan.warnings.length > 0 ? { selectionWarnings: plan.warnings } : {}),
     };
   }
@@ -1033,18 +1469,17 @@ export class CalendarModule implements FeedModule {
         }
         const channelId = this.newChannelId();
         const watch = await client.watch(calendar.id, channelId, webhookAddress);
-        await stateStore.putCalendarState({
-          tenantId: ctx.tenantId,
-          accountId: ctx.accountId,
-          calendarId: calendar.id,
-          ...(state?.syncToken !== undefined ? { syncToken: state.syncToken } : {}),
-          channel: {
-            channelId,
-            resourceId: watch.resourceId,
-            calendarId: calendar.id,
-            expiration: watch.expiration,
-          },
-        });
+        await stateStore.putCalendarState(
+          this.resolveState(ctx, calendar.id, state, {
+            keepSyncToken: true,
+            channel: {
+              channelId,
+              resourceId: watch.resourceId,
+              calendarId: calendar.id,
+              expiration: watch.expiration,
+            },
+          }),
+        );
         (channel !== undefined ? renewed : registered).push(calendar.id);
       } catch (err) {
         if (err instanceof PushNotSupportedError) {
@@ -1052,13 +1487,13 @@ export class CalendarModule implements FeedModule {
           // cursor; the dead registration is dropped) so no
           // later pass ever attempts a watch for this
           // calendar again.
-          await stateStore.putCalendarState({
-            tenantId: ctx.tenantId,
-            accountId: ctx.accountId,
-            calendarId: calendar.id,
-            ...(state?.syncToken !== undefined ? { syncToken: state.syncToken } : {}),
-            pushUnsupported: true,
-          });
+          await stateStore.putCalendarState(
+            this.resolveState(ctx, calendar.id, state, {
+              keepSyncToken: true,
+              dropChannel: true,
+              pushUnsupported: true,
+            }),
+          );
           pullOnly.push(calendar.id);
           continue;
         }

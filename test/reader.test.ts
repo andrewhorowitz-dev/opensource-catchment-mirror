@@ -46,6 +46,8 @@ function cfg(ingestionEnabled = true): CollectorConfig {
     mailRetentionMs: 30 * 24 * 60 * 60 * 1000,
     calendarRetentionMs: 7 * 24 * 60 * 60 * 1000,
     calendarWindowBackMs: 30 * 24 * 60 * 60 * 1000,
+    calendarPassMaxCalendars: 5,
+    calendarFillPageBudget: 4,
     calendarWindowForwardMs: 30 * 24 * 60 * 60 * 1000,
     calendarExcludeNames: [],
     calendarNoPushNames: [],

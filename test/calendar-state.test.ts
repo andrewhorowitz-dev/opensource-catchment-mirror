@@ -55,4 +55,18 @@ describe('InMemoryCalendarStateStore', () => {
   it('calendarStatePath is tenant-scoped', () => {
     expect(calendarStatePath('tenant-1', 'sub-123', 'cal-1')).toMatch(/^tenants\/tenant-1\/calendarStates\//);
   });
+
+  it('the sync rotation cursor round-trips per account and purges with the account', async () => {
+    const store = new InMemoryCalendarStateStore();
+    expect(await store.getSyncRotation('tenant-1', 'sub-123')).toBeUndefined();
+    await store.putSyncRotation('tenant-1', 'sub-123', { lastWorkedCalendarId: 'cal-2' });
+    expect(await store.getSyncRotation('tenant-1', 'sub-123')).toEqual({
+      lastWorkedCalendarId: 'cal-2',
+    });
+    // Per-account: another account's cursor is its own.
+    expect(await store.getSyncRotation('tenant-1', 'sub-other')).toBeUndefined();
+    await store.putCalendarState(state());
+    await store.purgeAccount('tenant-1', 'sub-123');
+    expect(await store.getSyncRotation('tenant-1', 'sub-123')).toBeUndefined();
+  });
 });
