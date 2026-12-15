@@ -31,6 +31,7 @@ import {
   CALENDAR_SCOPES,
   CALENDAR_WINDOW_EDGE_DEFAULT_MS,
   CalendarModule,
+  type CalendarCoverage,
   type CalendarSelectionWarning,
   type CalendarSyncOutcome,
 } from '../feeds/calendar/calendar.js';
@@ -98,6 +99,15 @@ export interface AccountEngine {
    * calendar scope.
    */
   ensureCalendarChannels(): Promise<void>;
+  /**
+   * The account's calendar coverage for the health surface
+   * (Dec 15, 2026): every calendar the account can see with
+   * its effective status under the live configuration,
+   * computed at read time from the live calendar list. Null
+   * when the account never granted the calendar scope (§14.4)
+   * — the one case where the list cannot be read at all.
+   */
+  calendarCoverage(): Promise<CalendarCoverage | null>;
   /** Stop the calendar push channels and clear their state (revocation path). Never throws. */
   stopCalendarChannels(): Promise<void>;
   /**
@@ -517,6 +527,10 @@ export function buildAccountEngine(deps: {
       await applyCalendarWindowCatchup();
       const channels = await calendar.ensureChannels(ctx, calendarWebhookAddress(cfg));
       await auditCalendarSelectionWarnings(channels.selectionWarnings);
+    },
+    async calendarCoverage() {
+      if (!(await calendarScopeGranted())) return null;
+      return calendar.calendarCoverage();
     },
     async stopCalendarChannels() {
       await calendar.stopChannels(ctx);

@@ -191,7 +191,7 @@ export class RestCalendarClient implements CalendarClient {
         'calendarList',
         `/calendar/v3/users/me/calendarList?${params.toString()}`,
       )) as {
-        items?: { id?: string; primary?: boolean; summary?: string }[];
+        items?: { id?: string; primary?: boolean; summary?: string; accessRole?: string }[];
         nextPageToken?: string;
       };
       for (const item of data.items ?? []) {
@@ -200,6 +200,7 @@ export class RestCalendarClient implements CalendarClient {
           id: item.id,
           primary: item.primary === true,
           ...(typeof item.summary === 'string' ? { summary: item.summary } : {}),
+          ...(typeof item.accessRole === 'string' ? { accessRole: item.accessRole } : {}),
         });
       }
       pageToken = data.nextPageToken;

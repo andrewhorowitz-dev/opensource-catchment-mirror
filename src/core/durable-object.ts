@@ -82,6 +82,7 @@ import type { AccountId, FeedId, TenantId } from './types.js';
 import { GoogleOAuthClient, type GoogleOAuthHttp } from '../auth/oauth.js';
 import { TokenVault, TokenDeadError } from '../auth/token-vault.js';
 import { buildAccountEngine, type AccountEngine } from '../host/engine.js';
+import type { CalendarCoverage } from '../feeds/calendar/calendar.js';
 import type { StoreBundle } from '../host/stores.js';
 import { fetchGoogleOAuthHttp } from '../host/google-http.js';
 import {
@@ -767,6 +768,21 @@ export class AccountSyncDO implements DurableObject {
             hardFailures: configState.validation.hard,
             warnings: configState.validation.soft,
           };
+          // The calendar coverage (Dec 15, 2026): every calendar
+          // the account can see with its effective status under
+          // the live configuration, computed at read time from
+          // the live calendar list — the per-calendar signal
+          // whose absence let a coverage hole sit behind green
+          // freshness. Best-effort by construction: a failed
+          // list read (or an account that never granted the
+          // scope) omits the section rather than failing health.
+          let calendars: CalendarCoverage | undefined;
+          try {
+            const { engine } = this.wiring();
+            calendars = (await engine.calendarCoverage()) ?? undefined;
+          } catch {
+            calendars = undefined;
+          }
           return Response.json({
             tenantId: this.tenantId,
             accountId: this.accountId,
@@ -791,6 +807,7 @@ export class AccountSyncDO implements DurableObject {
               log: collationLog.slice(-10),
             },
             ...(recentTombstones.length > 0 ? { recentTombstones } : {}),
+            ...(calendars !== undefined ? { calendars } : {}),
             ...(debug !== undefined ? { debug } : {}),
             ...(debugAuto !== undefined ? { debugAuto } : {}),
           });
