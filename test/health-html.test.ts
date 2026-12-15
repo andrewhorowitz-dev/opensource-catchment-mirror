@@ -17,6 +17,7 @@ function healthWith(calendars?: {
     calendarId: string;
     name: string | null;
     accessRole: string | null;
+    accessClass: 'writable' | 'shared-read' | 'reference' | 'super-public';
     primary: boolean;
     status: 'mirrored' | 'excluded';
     pushUnsupported: boolean;
@@ -49,9 +50,9 @@ describe('renderHealthHtml', () => {
     const html = renderHealthHtml(
       healthWith({
         calendars: [
-          { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored', pushUnsupported: false },
-          { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded', pushUnsupported: false },
-          { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', primary: false, status: 'mirrored', pushUnsupported: true },
+          { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', accessClass: 'writable', primary: true, status: 'mirrored', pushUnsupported: false },
+          { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', accessClass: 'writable', primary: false, status: 'excluded', pushUnsupported: false },
+          { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', accessClass: 'shared-read', primary: false, status: 'mirrored', pushUnsupported: true },
         ],
         warnings: [{ kind: 'exclusion-unmatched', name: 'Nope' }],
       }),
@@ -66,6 +67,8 @@ describe('renderHealthHtml', () => {
     expect(html).toContain('mirrored');
     expect(html).toContain('polling (push unsupported)');
     expect(html).toContain('push');
+    expect(html).toContain('shared read');
+    expect(html).toContain('writable');
     expect(html).toContain('exclusion-unmatched');
     expect(html).toContain('Nope');
     expect(html).toContain('abcd1234');
@@ -75,7 +78,7 @@ describe('renderHealthHtml', () => {
     const html = renderHealthHtml(
       healthWith({
         calendars: [
-          { calendarId: 'cal-x', name: '<script>alert(1)</script>', accessRole: 'owner', primary: false, status: 'mirrored', pushUnsupported: false },
+          { calendarId: 'cal-x', name: '<script>alert(1)</script>', accessRole: 'owner', accessClass: 'writable', primary: false, status: 'mirrored', pushUnsupported: false },
         ],
         warnings: [],
       }),

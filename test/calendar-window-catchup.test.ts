@@ -389,8 +389,8 @@ describe('calendar coverage (health surface, Dec 15, 2026)', () => {
     const engine = await w.buildEngine({});
     const coverage = await engine.calendarCoverage();
     expect(coverage?.calendars).toEqual([
-      { calendarId: PRIMARY, name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored', pushUnsupported: false },
-      { calendarId: EXTRA, name: 'Extra', accessRole: 'owner', primary: false, status: 'mirrored', pushUnsupported: false },
+      { calendarId: PRIMARY, name: 'Main', accessRole: 'owner', accessClass: 'writable', primary: true, status: 'mirrored', pushUnsupported: false },
+      { calendarId: EXTRA, name: 'Extra', accessRole: 'owner', accessClass: 'writable', primary: false, status: 'mirrored', pushUnsupported: false },
     ]);
     expect(coverage?.warnings).toEqual([]);
     const excluding = await w.buildEngine({ CM_CALENDAR_EXCLUDE_NAMES: 'Extra' });
