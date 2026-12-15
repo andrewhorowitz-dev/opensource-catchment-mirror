@@ -1,0 +1,17 @@
+{
+  "private_hosts": [],
+  "project": "Catchment Mirror",
+  "public_urls": {
+    "demo": null,
+    "docs": null,
+    "interactive": null,
+    "site": null
+  },
+  "section": {
+    "blurb": "Catchment Mirror \u2014 a common, reused sync subsystem that keeps a cache of a connected Google account's data current \u2014 mail, calendar, tasks, and notes \u2014 so reader apps and jobs consume the cache instead of each polling Google on their own.",
+    "family_visible": false,
+    "group": "shared-infrastructure",
+    "include": true
+  },
+  "status": "public"
+}
