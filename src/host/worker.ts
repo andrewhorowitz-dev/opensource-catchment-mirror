@@ -67,7 +67,7 @@ import {
   type UsageView,
 } from './health.js';
 import { renderHealthHtml } from './health-html.js';
-import type { LastSyncError } from '../core/sync-error.js';
+import { classifySyncError, type LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
 import { handleCalendarWebhook } from './calendar-webhook.js';
@@ -593,7 +593,15 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       }
     } catch (err) {
       // Minimal surface (§8.2): no internal detail in responses.
-      void err;
+      // The failure is still EMITTED at error level (§10.9) with
+      // the sanitized class marker only — class name and machine
+      // code, never the message — so Workers Issues and the
+      // account alert policy see a handled failure that the bare
+      // 500 alone would leave invisible.
+      const marker = classifySyncError(err);
+      console.error(
+        `request failed: class=${marker.class} code=${marker.code ?? 'none'}`,
+      );
       return new Response('request failed', { status: 500 });
     }
   }

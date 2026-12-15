@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { InviteCodec, type GoogleOAuthHttp } from '../src/auth/oauth.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import type { CollectorEnv } from '../src/host/config.js';
@@ -597,6 +597,32 @@ describe('collector worker — end to end (fakes at every boundary)', () => {
     const body = (await read.json()) as { kind: string; items: { id: string }[] };
     expect(body.kind).toBe('answer');
     expect(body.items.map((i) => i.id)).toEqual(['msg-1']);
+  });
+
+  it('a handler failure returns the bare 500 and emits the sanitized class at error level (§10.9)', async () => {
+    const ctx = await setup();
+    // A store failure inside the health build reaches the fetch
+    // handler's top-level catch. Its message carries detail that
+    // must reach neither the response nor the log line.
+    (ctx.stores.registry as { listAccounts: unknown }).listAccounts = async () => {
+      throw new Error('firestore is down: SECRET-DETAIL');
+    };
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const res = await ctx.handlers.fetch(
+        new Request('https://collector.example.com/health', {
+          headers: { authorization: `Bearer ${ctx.readerKey}` },
+        }),
+        ctx.env,
+      );
+      expect(res.status).toBe(500);
+      expect(await res.text()).toBe('request failed');
+      const emitted = spy.mock.calls.map((c) => c.join(' '));
+      expect(emitted).toContain('request failed: class=Error code=none');
+      expect(emitted.join('\n')).not.toContain('SECRET-DETAIL');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('connect start without an invite is a 400; unknown route is a 404', async () => {

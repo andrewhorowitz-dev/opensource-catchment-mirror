@@ -106,6 +106,30 @@ export function failureCode(marker: { class: string; code?: string }): string | 
 }
 
 /**
+ * Emit a recorded failure at ERROR level (§10.9, Dec 15, 2026) —
+ * the alert leg of the resilience wave (fleet item #837).
+ *
+ * Workers Issues detects error-level logs, failed invocations,
+ * and 5xx responses; a failure the code catches and records
+ * itself reaches none of those unless it is also EMITTED. The
+ * Dec 14, 2026 Firestore quota exhaustion sat in the recorded
+ * state, unalerted, for exactly that reason. So every handled
+ * sync failure is logged here as well as recorded: the log line
+ * is built ONLY from the already-sanitized record (class name,
+ * machine code, failure class — each from a closed vocabulary or
+ * a slug/status shape enforced by classifySyncError), never from
+ * the error's message, a token, or any payload data. The
+ * account-level real-time-issue notification policy turns this
+ * emission into an email.
+ */
+export function logSyncFailure(record: LastSyncError): void {
+  console.error(
+    `sync failure: class=${record.class} code=${record.code ?? 'none'} ` +
+      `failureClass=${record.failureClass ?? 'transient'}`,
+  );
+}
+
+/**
  * Reduce a thrown value to its class marker. Only the error's
  * NAME and a slug/status code are read — the message is never
  * consulted, so nothing in it can leak into the record.
