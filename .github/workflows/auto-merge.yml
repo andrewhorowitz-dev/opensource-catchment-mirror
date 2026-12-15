@@ -4,11 +4,20 @@ name: Enable Auto-Merge
 # The real logic and the central exceptions list live once in fleet-kit
 # (auto-merge/arm-auto-merge.sh + auto-merge/exceptions.txt). This repo is
 # outside the fleet-kit org, and GitHub bars cross-org calls to private
-# reusable workflows, so this file forwards the pull_request event to the
+# reusable workflows, so this file forwards events to the
 # dev org's own auto-merge wrapper (andrewhorowitz-dev/.github), which runs
 # the same steps as fleet-kit's reusable workflow inline — the same shape
-# the fleet's Repo Guard workflows use. A repo named in fleet-kit's
-# exceptions list gets a green no-op run here: its auto-merge is never armed.
+# the fleet's Repo Guard workflows use. A repo named in fleet-kit's exceptions list gets a
+# green no-op run here: its auto-merge is never armed.
+#
+# Two forwards, one per event:
+#   - pull_request (opened/reopened/ready_for_review) -> the wrapper's
+#     arming leg.
+#   - push to main -> its branch-update leg: every open PR branch that
+#     fell behind main is updated, so strict required checks never leave
+#     a PR waiting on a human pressing "Update branch". Updating is not
+#     merging — excepted repos get branch updates too; only arming is
+#     excepted.
 
 on:
   pull_request:
@@ -16,6 +25,9 @@ on:
       - opened
       - reopened
       - ready_for_review
+  push:
+    branches:
+      - main
 
 permissions:
   contents: write
@@ -23,5 +35,11 @@ permissions:
 
 jobs:
   enable-auto-merge:
+    if: github.event_name == 'pull_request'
+    uses: andrewhorowitz-dev/.github/.github/workflows/auto-merge.yml@main
+    secrets: inherit
+
+  update-pr-branches:
+    if: github.event_name == 'push'
     uses: andrewhorowitz-dev/.github/.github/workflows/auto-merge.yml@main
     secrets: inherit
