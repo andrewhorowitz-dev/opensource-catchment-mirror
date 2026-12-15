@@ -272,20 +272,70 @@ export interface CalendarSelection {
  * never stored — so the surface cannot drift from the rule
  * the sync paths actually apply.
  */
+/**
+ * A calendar's writability class (Andrew's definition,
+ * Dec 15, 2026) — the vocabulary downstream consumers (the
+ * travel exclusion switch, item 835) mean by "read-only":
+ *
+ * - 'writable': the account can write now (owner/writer).
+ * - 'shared-read': another person or org shared their
+ *   calendar as reader. NOT read-only in the reference
+ *   sense — write is grantable there by the owner.
+ * - 'reference': TRULY read-only — the account could NEVER
+ *   hold write access: subscribed/imported feeds
+ *   (`@import.calendar.google.com` — a feed has no owner to
+ *   grant anything), resource calendars
+ *   (`@resource.calendar.google.com`), and free/busy-only
+ *   shares (accessRole freeBusyReader).
+ * - 'super-public': Google's own public/browse calendars
+ *   (Holidays in United States, Jewish Holidays, and their
+ *   kin — `@group.v.calendar.google.com`). Google-curated:
+ *   never writable, and no push either — they are covered
+ *   by polling by definition, so no watch is ever attempted
+ *   for them.
+ */
+export type CalendarAccessClass = 'writable' | 'shared-read' | 'reference' | 'super-public';
+
+/**
+ * Classify a calendar list entry by its writability class.
+ * Derived from the access role and the calendar ID's shape —
+ * the two signals the list itself carries. An unreported
+ * role falls back to the ID patterns (a primary is the
+ * account's own, hence writable).
+ */
+export function classifyCalendar(entry: CalendarListEntry): CalendarAccessClass {
+  if (entry.accessRole === 'owner' || entry.accessRole === 'writer') return 'writable';
+  const id = entry.id.toLowerCase();
+  if (id.endsWith('@group.v.calendar.google.com')) return 'super-public';
+  if (entry.accessRole === 'freeBusyReader') return 'reference';
+  if (
+    id.endsWith('@import.calendar.google.com') ||
+    id.endsWith('@resource.calendar.google.com')
+  ) {
+    return 'reference';
+  }
+  if (entry.accessRole === 'reader') return 'shared-read';
+  return entry.primary ? 'writable' : 'shared-read';
+}
+
 export interface CalendarCoverageEntry {
   calendarId: string;
   /** The calendar's display name, when Google reports one. */
   name: string | null;
   /** The account's access to the calendar, when Google reports it (published for downstream consumers). */
   accessRole: string | null;
+  /** The calendar's writability class (see classifyCalendar) — 'reference' is the truly read-only class. */
+  accessClass: CalendarAccessClass;
   primary: boolean;
   status: 'mirrored' | 'excluded';
   /**
    * True when the calendar is covered by polling only because
    * push is unsupported for it — learned (a persisted refusal
-   * marker in its sync state) or pre-marked by the host
-   * (CM_CALENDAR_NO_PUSH_NAMES). Always false for an excluded
-   * calendar: it is not collected at all.
+   * marker in its sync state), pre-marked by the host
+   * (CM_CALENDAR_NO_PUSH_NAMES), or super-public by class
+   * (Google's browse calendars take no push by definition).
+   * Always false for an excluded calendar: it is not
+   * collected at all.
    */
   pushUnsupported: boolean;
 }
@@ -437,11 +487,14 @@ export class CalendarModule implements FeedModule {
           calendarId: entry.id,
           name: entry.summary ?? null,
           accessRole: entry.accessRole ?? null,
+          accessClass: classifyCalendar(entry),
           primary: entry.primary,
           status: mirrored ? ('mirrored' as const) : ('excluded' as const),
           pushUnsupported:
             mirrored &&
-            (learnedNoPush.has(entry.id) || (key !== undefined && namedNoPush.has(key))),
+            (learnedNoPush.has(entry.id) ||
+              classifyCalendar(entry) === 'super-public' ||
+              (key !== undefined && namedNoPush.has(key))),
         };
       }),
       warnings: plan.warnings,
@@ -743,6 +796,7 @@ export class CalendarModule implements FeedModule {
         const nameKey = this.nameKey(calendar.summary);
         if (
           state?.pushUnsupported === true ||
+          classifyCalendar(calendar) === 'super-public' ||
           (nameKey !== undefined && namedNoPush.has(nameKey))
         ) {
           pullOnly.push(calendar.id);

@@ -50,13 +50,13 @@ export function renderHealthHtml(health: CollectorHealth): string {
     if (account.calendars) {
       parts.push('<h3>Calendars</h3>');
       parts.push(
-        '<table><thead><tr><th>Calendar</th><th>ID</th><th>Access</th><th>Primary</th><th>Status</th><th>Updates</th></tr></thead><tbody>',
+        '<table><thead><tr><th>Calendar</th><th>ID</th><th>Access</th><th>Class</th><th>Primary</th><th>Status</th><th>Updates</th></tr></thead><tbody>',
       );
       for (const cal of account.calendars.calendars) {
         parts.push(
           `<tr${cal.status === 'excluded' ? ' class="excluded"' : ''}>` +
             `<td>${esc(cal.name ?? '')}</td><td><code>${esc(cal.calendarId)}</code></td>` +
-            `<td>${esc(cal.accessRole ?? '')}</td><td>${cal.primary ? 'yes' : ''}</td>` +
+            `<td>${esc(cal.accessRole ?? '')}</td><td>${esc(cal.accessClass.replace('-', ' '))}</td><td>${cal.primary ? 'yes' : ''}</td>` +
             `<td>${esc(cal.status)}</td>` +
             `<td>${cal.status === 'excluded' ? '' : cal.pushUnsupported ? 'polling (push unsupported)' : 'push'}</td></tr>`,
         );

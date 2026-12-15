@@ -13,6 +13,7 @@ import {
   CalendarModule,
   PushNotSupportedError,
   SyncTokenGoneError,
+  classifyCalendar,
   type CalendarClient,
   type CalendarEvent,
 } from '../src/feeds/calendar/calendar.js';
@@ -268,13 +269,32 @@ describe('calendar selection (Dec 15, 2026)', () => {
     const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Family', 'Nope'] });
     const coverage = await mod.calendarCoverage(CTX);
     expect(coverage.calendars).toEqual([
-      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored', pushUnsupported: false },
-      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded', pushUnsupported: false },
-      { calendarId: 'cal-shared', name: 'Shared', accessRole: 'writer', primary: false, status: 'mirrored', pushUnsupported: false },
-      { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', primary: false, status: 'mirrored', pushUnsupported: false },
-      { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', primary: false, status: 'mirrored', pushUnsupported: false },
+      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', accessClass: 'writable', primary: true, status: 'mirrored', pushUnsupported: false },
+      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', accessClass: 'writable', primary: false, status: 'excluded', pushUnsupported: false },
+      { calendarId: 'cal-shared', name: 'Shared', accessRole: 'writer', accessClass: 'writable', primary: false, status: 'mirrored', pushUnsupported: false },
+      { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', accessClass: 'shared-read', primary: false, status: 'mirrored', pushUnsupported: false },
+      { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', accessClass: 'reference', primary: false, status: 'mirrored', pushUnsupported: false },
     ]);
     expect(coverage.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
+  });
+
+  it('classifyCalendar separates reference (never writable) from shared-read (grantable)', () => {
+    const entry = (id: string, accessRole: string, primary = false) => ({ id, primary, summary: 'X', accessRole });
+    // Writable now.
+    expect(classifyCalendar(entry('a@b.com', 'owner'))).toBe('writable');
+    expect(classifyCalendar(entry('cal-x', 'writer'))).toBe('writable');
+    // Super public: Google's own browse calendars — never
+    // writable, no push, Google-curated.
+    expect(classifyCalendar(entry('en.usa#holiday@group.v.calendar.google.com', 'reader'))).toBe('super-public');
+    expect(classifyCalendar(entry('en.judaism#holiday@group.v.calendar.google.com', 'reader'))).toBe('super-public');
+    // Reference: never writable — subscribed feed, resource,
+    // free/busy-only.
+    expect(classifyCalendar(entry('abc@import.calendar.google.com', 'reader'))).toBe('reference');
+    expect(classifyCalendar(entry('corp.com_123@resource.calendar.google.com', 'reader'))).toBe('reference');
+    expect(classifyCalendar(entry('cal-x', 'freeBusyReader'))).toBe('reference');
+    // Shared read: another party's calendar — write is grantable.
+    expect(classifyCalendar(entry('alexis@example.com', 'reader'))).toBe('shared-read');
+    expect(classifyCalendar(entry('k9l4est824fppe779si4okn1a0@group.calendar.google.com', 'reader'))).toBe('shared-read');
   });
 
   it('calendarCoverage marks the primary mirrored even when it is named in the exclusions', async () => {
@@ -379,6 +399,7 @@ describe('calendar module channels', () => {
         { id: 'cal-primary', primary: true, summary: 'Main' },
         { id: 'cal-import', summary: 'School ICS', primary: false },
         { id: 'cal-feed', summary: 'Team Feed', primary: false },
+        { id: 'en.usa#holiday@group.v.calendar.google.com', summary: 'Holidays in United States', primary: false, accessRole: 'reader' },
       ],
     });
     const { mod, stateStore } = makeModule(client, { noPushCalendarNames: ['Team Feed'] });
@@ -392,6 +413,28 @@ describe('calendar module channels', () => {
     expect(coverage.calendars.find((c) => c.calendarId === 'cal-import')?.pushUnsupported).toBe(true);
     expect(coverage.calendars.find((c) => c.calendarId === 'cal-feed')?.pushUnsupported).toBe(true);
     expect(coverage.calendars.find((c) => c.calendarId === 'cal-primary')?.pushUnsupported).toBe(false);
+    const holidays = coverage.calendars.find((c) => c.calendarId.includes('#holiday'));
+    expect(holidays?.accessClass).toBe('super-public');
+    expect(holidays?.pushUnsupported).toBe(true);
+  });
+
+  it('a super-public calendar never gets a watch attempt and reports pull-only', async () => {
+    const watched: string[] = [];
+    const client = stubClient({
+      calendarList: async () => [
+        { id: 'cal-primary', primary: true, summary: 'Main' },
+        { id: 'en.usa#holiday@group.v.calendar.google.com', summary: 'Holidays in United States', primary: false, accessRole: 'reader' },
+      ],
+      watch: async (calendarId) => {
+        watched.push(calendarId);
+        return { resourceId: 'res-9', expiration: NOW + 30 * DAY };
+      },
+    });
+    const { mod } = makeModule(client);
+    const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(outcome.registered).toEqual(['cal-primary']);
+    expect(outcome.pullOnly).toEqual(['en.usa#holiday@group.v.calendar.google.com']);
+    expect(watched).toEqual(['cal-primary']);
   });
 
   it('renews a channel inside the margin and stops the old one', async () => {
