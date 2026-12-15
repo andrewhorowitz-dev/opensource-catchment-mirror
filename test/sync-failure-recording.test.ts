@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { GoogleOAuthHttp } from '../src/auth/oauth.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { createMemoryStores } from '../src/store/memory.js';
@@ -141,6 +141,28 @@ describe('sync failure recording on the DO routes', () => {
     // Exactly one synthetic exception for the one failure.
     expect(span?.exceptions).toEqual([{ name: 'Error', message: 'Error' }]);
     expect(span?.statuses).toEqual([{ code: 'error', message: 'Error' }]);
+  });
+
+  it('a failing /sync also emits the recorded failure at error level (§10.9)', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const instance = makeFailingDO();
+      const res = await instance.fetch(
+        new Request('https://do/sync', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ kind: 'sync' }),
+        }),
+      );
+      expect(res.status).toBe(500);
+      const emitted = spy.mock.calls.map((c) => c.join(' '));
+      expect(emitted).toContain('sync failure: class=Error code=none failureClass=transient');
+      // The vault failure's message names the account's token
+      // record; it must never reach the log line.
+      expect(emitted.join('\n')).not.toContain('no token record');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('a failing read fill records a sync failure', async () => {

@@ -306,6 +306,15 @@ The boolean debug-on model is replaced by a **minimum log level**: `CM_LOG_LEVEL
 
 Two raises layer over the configured floor, each expressed as lowering the effective floor to `debug` — the same machinery, never a second mechanism: the **auto triggers** (§10.7's class trigger and the §10.6 count trigger, via the coordinator's existing debug-auto record), and the **legacy transition mapping** — `CM_DEBUG_SYNC_ERRORS=1` reads as a debug floor for the sync surface, so the live setting keeps its meaning across the model change (the var itself remains a live Worker setting, flipped via settings and preserved by deploys, as before). `CM_DEBUG_CONNECT_ERRORS` has no surface to map: its connect gate was removed on Dec 1, 2026 when that diagnosis closed, and it stays retired. The debug coherence invariant (`debug_manual_vs_auto`) now reads "a debug floor in effect for the sync surface" where it read the boolean switch.
 
+### 10.9 Error-level emission of handled failures (Dec 15, 2026)
+
+Recording is not alerting. Workers Issues detects uncaught exceptions, failed invocations, 5xx responses, and **error-level logs** — a failure the code catches and records in its own state reaches none of those, so before this section the collector's handled failures were invisible to the platform: the Dec 14, 2026 quota exhaustion (§10.7) sat in the recorded state, unalerted, until a downstream job failed. The fix is emission, at the recording points:
+
+- Every sync failure the coordinator records (§10.6's `recordSyncFailure`, the one funnel every sync path's recording passes through) is also emitted with `console.error`, built **only** from the already-sanitized record — error class name, machine code, and failure class (§10.7), each from a closed vocabulary or a slug/status shape. Never the error's message, never a token, never payload data: the same sanitization discipline as the record itself.
+- The Worker fetch handler's top-level catch emits the same way (sanitized class + code) before returning its bare 500, so a handled request failure is visible even when it is not a sync failure.
+
+The account carries a `workers_observability_real_time_issue` notification policy (email), so a first occurrence reaches the operator in minutes instead of at the next health poll. Emission is unconditional — error is the top of the §10.8 ladder, above every floor — and it is one line per recorded failure, so log volume stays proportionate (no success-path logging is added anywhere).
+
 ## 11. Read contract
 
 Callers see one interface and no layers. Every read is served from the Durable Object cache; a caller never reads the bottom layer (Google) directly, and values found by a bottom-layer pull are never handed straight back — they land in the cache first and the caller is then served from there. A fill makes a read slower, never different in shape. Concurrent misses for one account collapse into a single pull via the Durable Object's serialization (§7).

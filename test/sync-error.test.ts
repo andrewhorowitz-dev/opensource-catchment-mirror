@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { classifySyncError } from '../src/core/sync-error.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  classifyFailureClass,
+  classifySyncError,
+  failureCode,
+  logSyncFailure,
+} from '../src/core/sync-error.js';
 import { GmailApiError } from '../src/google/gmail-rest.js';
 import { TokenDeadError } from '../src/auth/token-vault.js';
 
@@ -57,5 +62,55 @@ describe('classifySyncError', () => {
     expect(JSON.stringify(result)).not.toContain('SECRET');
     expect(JSON.stringify(result)).not.toContain('ya29');
     expect(JSON.stringify(result)).not.toContain('123456789012345678901');
+  });
+});
+
+describe('logSyncFailure (§10.9 error-level emission)', () => {
+  it('emits the sanitized record at error level — class, code, and failure class only', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      logSyncFailure({
+        class: 'GmailApiError',
+        code: 'quotaExceeded',
+        failureClass: 'quota',
+        at: 123,
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith(
+        'sync failure: class=GmailApiError code=quotaExceeded failureClass=quota',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('emits code=none and the transient default for a record without them', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      logSyncFailure({ class: 'Error', at: 123 });
+      expect(spy).toHaveBeenCalledWith('sync failure: class=Error code=none failureClass=transient');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('never emits any part of the underlying error message', () => {
+    const secretish = 'refresh token ya29.SECRET-VALUE for account 123456789012345678901';
+    const marker = classifySyncError(new Error(secretish));
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      logSyncFailure({
+        class: marker.class,
+        code: failureCode(marker),
+        failureClass: classifyFailureClass(marker),
+        at: 123,
+      });
+      const emitted = spy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(emitted).not.toContain('SECRET');
+      expect(emitted).not.toContain('ya29');
+      expect(emitted).not.toContain('123456789012345678901');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

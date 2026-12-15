@@ -51,6 +51,7 @@ import {
   classifyFailureClass,
   classifySyncError,
   failureCode,
+  logSyncFailure,
   type LastSyncError,
 } from './sync-error.js';
 
@@ -710,6 +711,11 @@ export class AccountCoordinator {
         at: this.now(),
       };
       await this.storage.put(LAST_SYNC_ERROR_KEY, errorRecord);
+      // The error-level emission (§10.9): recording alone leaves
+      // a handled failure invisible to Workers Issues — emit the
+      // sanitized record at error level so the platform alert
+      // path sees it. Sanitized fields only (see sync-error.ts).
+      logSyncFailure(errorRecord);
       if (failureClass === 'quota' || failureClass === 'auth') hardClass = failureClass;
     }
     // The hard-class pause (§10.7): the FIRST failure of a hard
