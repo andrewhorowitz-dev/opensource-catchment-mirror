@@ -44,7 +44,9 @@ export interface RebuildDeps {
 
 /** A stable content hash over a feed's (id, sourceUpdatedAt) set. */
 export function feedSetHash(items: readonly CachedItem[]): string {
-  const pairs = items.map((i) => `${i.id}@${i.sourceUpdatedAt}`).sort();
+  const pairs = items
+    .map((i) => `${i.id}@${i.sourceUpdatedAt}`)
+    .sort((a, b) => a.localeCompare(b));
   // FNV-1a over the joined pairs — a comparison fingerprint, not
   // a security hash; equality is all it is ever asked to decide.
   let hash = 0x811c9dc5;

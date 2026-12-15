@@ -99,7 +99,9 @@ export class MemoryStorage implements KeyValueStorage {
     return this.map.delete(key);
   }
   async listKeys(prefix: string): Promise<string[]> {
-    return [...this.map.keys()].filter((k) => k.startsWith(prefix)).sort();
+    return [...this.map.keys()]
+      .filter((k) => k.startsWith(prefix))
+      .sort((a, b) => a.localeCompare(b));
   }
   /** Test hook: every key currently held. */
   keys(): string[] {
