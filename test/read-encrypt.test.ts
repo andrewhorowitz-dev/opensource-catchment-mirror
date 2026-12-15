@@ -528,6 +528,7 @@ function cfg(): CollectorConfig {
     calendarWindowBackMs: 30 * 24 * 60 * 60 * 1000,
     calendarWindowForwardMs: 30 * 24 * 60 * 60 * 1000,
     calendarExcludeNames: [],
+    calendarNoPushNames: [],
     clientTokenTtlMs: 60 * 60 * 1000,
     logLevel: 'info',
     usageBudget: { dailyReads: 50_000, dailyWrites: 20_000 },

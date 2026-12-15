@@ -53,6 +53,18 @@ export interface CalendarSyncState {
   syncToken?: string;
   /** The live push-channel registration, when one is registered. */
   channel?: CalendarChannelRegistration;
+  /**
+   * Learned no-push marker (Dec 15, 2026): Google refused a
+   * watch for this calendar (pushNotSupportedForRequestedResource).
+   * Once set, channel registration is never attempted again —
+   * push support is treated as a stable property of the
+   * calendar — and the calendar is covered by pull sync only.
+   * Its absence means nothing: support is presumed until a
+   * refusal teaches otherwise (or the host pre-marks the
+   * calendar by name in CM_CALENDAR_NO_PUSH_NAMES, which is
+   * derived per pass and never persisted).
+   */
+  pushUnsupported?: boolean;
 }
 
 export interface CalendarStateStore {

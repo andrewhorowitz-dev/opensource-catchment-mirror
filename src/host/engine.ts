@@ -177,6 +177,7 @@ export function buildAccountEngine(deps: {
     stateStore: stores.calendarStateStore,
     coordinator,
     excludedCalendarNames: cfg.calendarExcludeNames,
+    noPushCalendarNames: cfg.calendarNoPushNames,
     windowBackMs: cfg.calendarWindowBackMs,
     windowForwardMs: cfg.calendarWindowForwardMs,
   });
@@ -530,7 +531,7 @@ export function buildAccountEngine(deps: {
     },
     async calendarCoverage() {
       if (!(await calendarScopeGranted())) return null;
-      return calendar.calendarCoverage();
+      return calendar.calendarCoverage(ctx);
     },
     async stopCalendarChannels() {
       await calendar.stopChannels(ctx);

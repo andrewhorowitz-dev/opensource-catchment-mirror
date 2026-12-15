@@ -211,6 +211,16 @@ export interface CalendarModuleDeps {
    */
   excludedCalendarNames?: readonly string[];
   /**
+   * Calendar NAMES the host pre-marks as push-unsupported
+   * (CM_CALENDAR_NO_PUSH_NAMES): no watch is ever attempted
+   * for them and they report pull-only. This is an override,
+   * not the mechanism — the default is learning: a calendar
+   * Google refuses a watch for earns a persisted marker in
+   * its sync state and is never tried again. Names here are
+   * derived per pass and never persisted.
+   */
+  noPushCalendarNames?: readonly string[];
+  /**
    * The window sync's back edge, in milliseconds before now
    * (host configuration, CM_CALENDAR_WINDOW_BACK_DAYS). Defaults
    * to CALENDAR_WINDOW_EDGE_DEFAULT_MS.
@@ -270,6 +280,14 @@ export interface CalendarCoverageEntry {
   accessRole: string | null;
   primary: boolean;
   status: 'mirrored' | 'excluded';
+  /**
+   * True when the calendar is covered by polling only because
+   * push is unsupported for it — learned (a persisted refusal
+   * marker in its sync state) or pre-marked by the host
+   * (CM_CALENDAR_NO_PUSH_NAMES). Always false for an excluded
+   * calendar: it is not collected at all.
+   */
+  pushUnsupported: boolean;
 }
 
 export interface CalendarCoverage {
@@ -377,24 +395,55 @@ export class CalendarModule implements FeedModule {
     return { selected, warnings };
   }
 
+  /** Normalized name key for config name matching (trimmed, case-insensitive). */
+  private nameKey(summary: string | undefined): string | undefined {
+    return summary !== undefined ? summary.trim().toLowerCase() : undefined;
+  }
+
+  /** The host's pre-marked no-push calendar names, normalized (CM_CALENDAR_NO_PUSH_NAMES). */
+  private noPushNameSet(): Set<string> {
+    const names = new Set<string>();
+    for (const raw of this.deps.noPushCalendarNames ?? []) {
+      const name = raw.trim();
+      if (name.length > 0) names.add(name.toLowerCase());
+    }
+    return names;
+  }
+
   /**
    * The account's calendar coverage for the health surface:
    * the live calendar list with each calendar's effective
    * status under the current configuration. Read-time only —
-   * this lists and plans, it never syncs.
+   * this lists and plans, it never syncs. A mirrored
+   * calendar's pushUnsupported reflects the learned markers
+   * in the stored sync states plus the host's pre-marked
+   * names, so the published list shows polling calendars as
+   * polling.
    */
-  async calendarCoverage(): Promise<CalendarCoverage> {
+  async calendarCoverage(ctx: FeedContext): Promise<CalendarCoverage> {
     const entries = await this.deps.client.calendarList();
     const plan = this.planSelection(entries);
     const selectedIds = new Set(plan.selected.map((entry) => entry.id));
+    const states = await this.deps.stateStore.listCalendarStates(ctx.tenantId, ctx.accountId);
+    const learnedNoPush = new Set(
+      states.filter((s) => s.pushUnsupported === true).map((s) => s.calendarId),
+    );
+    const namedNoPush = this.noPushNameSet();
     return {
-      calendars: entries.map((entry) => ({
-        calendarId: entry.id,
-        name: entry.summary ?? null,
-        accessRole: entry.accessRole ?? null,
-        primary: entry.primary,
-        status: selectedIds.has(entry.id) ? ('mirrored' as const) : ('excluded' as const),
-      })),
+      calendars: entries.map((entry) => {
+        const mirrored = selectedIds.has(entry.id);
+        const key = this.nameKey(entry.summary);
+        return {
+          calendarId: entry.id,
+          name: entry.summary ?? null,
+          accessRole: entry.accessRole ?? null,
+          primary: entry.primary,
+          status: mirrored ? ('mirrored' as const) : ('excluded' as const),
+          pushUnsupported:
+            mirrored &&
+            (learnedNoPush.has(entry.id) || (key !== undefined && namedNoPush.has(key))),
+        };
+      }),
       warnings: plan.warnings,
     };
   }
@@ -657,7 +706,13 @@ export class CalendarModule implements FeedModule {
    * the full sweep selects imported/ICS feeds that can never
    * hold a channel, and one such calendar must not fail the
    * account's whole pass (Dec 15, 2026: it did — 8 consecutive
-   * failures on the first swept account).
+   * failures on the first swept account). The refusal is
+   * LEARNED: a marker is persisted in the calendar's sync
+   * state, and later passes skip the watch attempt entirely —
+   * push support is a stable property of the calendar, so
+   * there is no re-probing. The host can also pre-mark
+   * calendars by name (noPushCalendarNames); those are
+   * skipped the same way but never persisted.
    */
   async ensureChannels(
     ctx: FeedContext,
@@ -672,6 +727,7 @@ export class CalendarModule implements FeedModule {
     const { client, stateStore } = this.deps;
     const plan = this.planSelection(await client.calendarList());
     const calendars = plan.selected;
+    const namedNoPush = this.noPushNameSet();
     const registered: string[] = [];
     const renewed: string[] = [];
     const kept: string[] = [];
@@ -679,8 +735,19 @@ export class CalendarModule implements FeedModule {
     let firstError: unknown;
     let failed = false;
     for (const calendar of calendars) {
+      let state: CalendarSyncState | undefined;
       try {
-        const state = await stateStore.getCalendarState(ctx.tenantId, ctx.accountId, calendar.id);
+        state = await stateStore.getCalendarState(ctx.tenantId, ctx.accountId, calendar.id);
+        // No-push calendars — learned (persisted marker) or
+        // pre-marked by name — never get a watch attempt.
+        const nameKey = this.nameKey(calendar.summary);
+        if (
+          state?.pushUnsupported === true ||
+          (nameKey !== undefined && namedNoPush.has(nameKey))
+        ) {
+          pullOnly.push(calendar.id);
+          continue;
+        }
         const channel = state?.channel;
         if (channel !== undefined && channel.expiration - this.now() > CHANNEL_RENEWAL_MARGIN_MS) {
           kept.push(calendar.id);
@@ -708,6 +775,17 @@ export class CalendarModule implements FeedModule {
         (channel !== undefined ? renewed : registered).push(calendar.id);
       } catch (err) {
         if (err instanceof PushNotSupportedError) {
+          // Learn it: persist the marker (keeping the sync
+          // cursor; the dead registration is dropped) so no
+          // later pass ever attempts a watch for this
+          // calendar again.
+          await stateStore.putCalendarState({
+            tenantId: ctx.tenantId,
+            accountId: ctx.accountId,
+            calendarId: calendar.id,
+            ...(state?.syncToken !== undefined ? { syncToken: state.syncToken } : {}),
+            pushUnsupported: true,
+          });
           pullOnly.push(calendar.id);
           continue;
         }

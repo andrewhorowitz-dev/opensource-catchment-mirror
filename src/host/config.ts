@@ -258,6 +258,16 @@ export interface CollectorConfig {
    */
   calendarExcludeNames: readonly string[];
   /**
+   * Calendar NAMES the host pre-marks as push-unsupported
+   * (Dec 15, 2026): no watch is attempted for them and they
+   * report pull-only. An override only — the default
+   * mechanism is learning (a refused watch persists a
+   * per-calendar marker in the account's sync state), so
+   * this list is normally empty and never needs maintaining.
+   * From CM_CALENDAR_NO_PUSH_NAMES (comma-separated).
+   */
+  calendarNoPushNames: readonly string[];
+  /**
    * The client-token lifetime (spec §11.2) in milliseconds: a
    * token issued by POST /authenticate expires this long after
    * issuance, and every data route refuses it from that instant —
@@ -386,6 +396,12 @@ export interface CollectorEnv extends Record<string, unknown> {
    * means no exclusions. (Supersedes CM_CALENDAR_IDS, retired.)
    */
   CM_CALENDAR_EXCLUDE_NAMES?: string;
+  /**
+   * Calendar names to pre-mark push-unsupported (Dec 15,
+   * 2026) — a comma-separated plain var, never a secret.
+   * Absent means no pre-marks; refusals are learned instead.
+   */
+  CM_CALENDAR_NO_PUSH_NAMES?: string;
   /**
    * Client-token lifetime in whole MINUTES (§11.2) — a plain var,
    * never a secret. Falls back to the designed 60-minute default
@@ -628,6 +644,10 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
       .split(',')
       .map((name) => name.trim())
       .filter((name) => name.length > 0),
+    calendarNoPushNames: (env.CM_CALENDAR_NO_PUSH_NAMES ?? '')
+      .split(',')
+      .map((name) => name.trim())
+      .filter((name) => name.length > 0),
     clientTokenTtlMs: parseBoundedInt(env.CM_CLIENT_TOKEN_TTL_MINUTES, 60, 1) * 60_000,
   };
 }
@@ -733,6 +753,7 @@ export function configFingerprint(cfg: CollectorConfig): string {
     cfg.calendarWindowBackMs,
     cfg.calendarWindowForwardMs,
     cfg.calendarExcludeNames.join(','),
+    cfg.calendarNoPushNames.join(','),
     cfg.clientTokenTtlMs,
     cfg.logLevel,
     cfg.usageBudget.dailyReads,

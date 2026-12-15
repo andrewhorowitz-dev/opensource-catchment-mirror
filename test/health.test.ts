@@ -28,6 +28,7 @@ function probeWith(extra: {
       accessRole: string | null;
       primary: boolean;
       status: 'mirrored' | 'excluded';
+      pushUnsupported: boolean;
     }[];
     warnings: { kind: 'exclusion-unmatched'; name: string }[];
   };
@@ -81,8 +82,8 @@ describe('buildHealth tombstone pass-through', () => {
 describe('buildHealth calendar coverage pass-through (Dec 15, 2026)', () => {
   const COVERAGE = {
     calendars: [
-      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored' as const },
-      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded' as const },
+      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored' as const, pushUnsupported: false },
+      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded' as const, pushUnsupported: false },
     ],
     warnings: [{ kind: 'exclusion-unmatched' as const, name: 'Nope' }],
   };

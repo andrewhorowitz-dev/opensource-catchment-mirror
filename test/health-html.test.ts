@@ -19,6 +19,7 @@ function healthWith(calendars?: {
     accessRole: string | null;
     primary: boolean;
     status: 'mirrored' | 'excluded';
+    pushUnsupported: boolean;
   }[];
   warnings: { kind: 'exclusion-unmatched'; name: string }[];
 }): CollectorHealth {
@@ -48,9 +49,9 @@ describe('renderHealthHtml', () => {
     const html = renderHealthHtml(
       healthWith({
         calendars: [
-          { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored' },
-          { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded' },
-          { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', primary: false, status: 'mirrored' },
+          { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored', pushUnsupported: false },
+          { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded', pushUnsupported: false },
+          { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', primary: false, status: 'mirrored', pushUnsupported: true },
         ],
         warnings: [{ kind: 'exclusion-unmatched', name: 'Nope' }],
       }),
@@ -63,6 +64,8 @@ describe('renderHealthHtml', () => {
     expect(html).toContain('WOHS Bands');
     expect(html).toContain('reader');
     expect(html).toContain('mirrored');
+    expect(html).toContain('polling (push unsupported)');
+    expect(html).toContain('push');
     expect(html).toContain('exclusion-unmatched');
     expect(html).toContain('Nope');
     expect(html).toContain('abcd1234');
@@ -72,7 +75,7 @@ describe('renderHealthHtml', () => {
     const html = renderHealthHtml(
       healthWith({
         calendars: [
-          { calendarId: 'cal-x', name: '<script>alert(1)</script>', accessRole: 'owner', primary: false, status: 'mirrored' },
+          { calendarId: 'cal-x', name: '<script>alert(1)</script>', accessRole: 'owner', primary: false, status: 'mirrored', pushUnsupported: false },
         ],
         warnings: [],
       }),
