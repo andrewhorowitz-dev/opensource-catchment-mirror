@@ -94,9 +94,18 @@ CM_CALENDAR_WINDOW_FORWARD_DAYS = "30"
 # window-listing pages to one calendar's fill per pass, with
 # the frontier persisted between passes. The defaults shown
 # are the module's designed bounds; they apply even when the
-# vars are unset, so no pass is ever unbounded.
-CM_CALENDAR_PASS_MAX_CALENDARS = "5"
-CM_CALENDAR_FILL_PAGE_BUDGET = "4"
+# vars are unset, so no pass is ever unbounded. Together they
+# cap a pass at four listing pages. The effective backfill
+# pace is these bounds times the pass cadence: passes are
+# gated by the collation policy (CM_COLLATE_FLOOR_SECONDS is
+# the minimum spacing when notifications are pending;
+# CM_COLLATE_PROBE_AFTER_HOURS is the spacing in silence).
+# For a slower backfill without a code change, set either
+# bound to "1" — or both — and/or raise the collation floor
+# or probe interval (noting collation paces every feed, not
+# calendar alone).
+CM_CALENDAR_PASS_MAX_CALENDARS = "2"
+CM_CALENDAR_FILL_PAGE_BUDGET = "2"
 # Client-token lifetime for the token-first read API (§11.2), in
 # whole minutes: POST /authenticate issues tokens that live this
 # long. Default 60 when unset.

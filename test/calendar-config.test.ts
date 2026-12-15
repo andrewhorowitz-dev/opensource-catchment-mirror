@@ -72,8 +72,8 @@ describe('calendar config', () => {
 
   it('CM_CALENDAR_PASS_MAX_CALENDARS and CM_CALENDAR_FILL_PAGE_BUDGET parse as counts and default to the module bounds', () => {
     const dflt = configFromEnv({});
-    expect(dflt.calendarPassMaxCalendars).toBe(5);
-    expect(dflt.calendarFillPageBudget).toBe(4);
+    expect(dflt.calendarPassMaxCalendars).toBe(2);
+    expect(dflt.calendarFillPageBudget).toBe(2);
     const cfg = configFromEnv({
       CM_CALENDAR_PASS_MAX_CALENDARS: '9',
       CM_CALENDAR_FILL_PAGE_BUDGET: '12',
@@ -88,8 +88,8 @@ describe('calendar config', () => {
         CM_CALENDAR_PASS_MAX_CALENDARS: bad,
         CM_CALENDAR_FILL_PAGE_BUDGET: bad,
       });
-      expect(cfg.calendarPassMaxCalendars).toBe(5);
-      expect(cfg.calendarFillPageBudget).toBe(4);
+      expect(cfg.calendarPassMaxCalendars).toBe(2);
+      expect(cfg.calendarFillPageBudget).toBe(2);
     }
   });
 
