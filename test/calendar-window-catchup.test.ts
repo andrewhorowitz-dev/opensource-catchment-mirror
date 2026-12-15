@@ -92,8 +92,8 @@ function makeCalendarFetch() {
     if (url.includes('/calendarList')) {
       return json({
         items: [
-          { id: PRIMARY, primary: true, summary: 'Main' },
-          { id: EXTRA, primary: false, summary: 'Extra' },
+          { id: PRIMARY, primary: true, summary: 'Main', accessRole: 'owner' },
+          { id: EXTRA, primary: false, summary: 'Extra', accessRole: 'owner' },
         ],
       });
     }
@@ -196,7 +196,12 @@ async function makeWorld() {
   return { buildEngine, calendarStateStore, tenantStore, audit, calendar };
 }
 
-const BOTH_ENV: Partial<CollectorEnv> = { CM_CALENDAR_IDS: EXTRA };
+/**
+ * Both fake calendars are owner (writable), so the Dec 15, 2026
+ * selection rule caches both with no exclusions configured —
+ * the env is the plain default.
+ */
+const BOTH_ENV: Partial<CollectorEnv> = {};
 
 /** Baseline both calendars under the default 30/30 window and confirm the applied record. */
 async function baselineBoth(w: Awaited<ReturnType<typeof makeWorld>>) {
@@ -322,9 +327,9 @@ describe('window-widening catch-up', () => {
 
   it('a calendar without a stored syncToken is untouched by the catch-up path', async () => {
     const w = await makeWorld();
-    // Baseline the primary only (the extra is not selected, so
-    // it holds no state at all).
-    const first = await w.buildEngine({});
+    // Baseline the primary only (the extra is excluded by name
+    // in these engines, so it holds no state at all).
+    const first = await w.buildEngine({ CM_CALENDAR_EXCLUDE_NAMES: 'Extra' });
     await first.syncCalendar();
     expect(await w.calendarStateStore.getAppliedCalendarWindow(TENANT, SUB)).toEqual({
       backDays: 30,
@@ -335,7 +340,10 @@ describe('window-widening catch-up', () => {
     await w.calendarStateStore.putCalendarState({ tenantId: TENANT, accountId: SUB, calendarId: EXTRA });
     w.calendar.windowCalls.length = 0;
     w.calendar.incrementalCalls.length = 0;
-    const engine = await w.buildEngine({ CM_CALENDAR_WINDOW_FORWARD_DAYS: '365' });
+    const engine = await w.buildEngine({
+      CM_CALENDAR_EXCLUDE_NAMES: 'Extra',
+      CM_CALENDAR_WINDOW_FORWARD_DAYS: '365',
+    });
     await engine.syncCalendar();
     // The catch-up window-synced the token-holding primary only;
     // the tokenless calendar saw no list call of either kind
@@ -349,13 +357,16 @@ describe('window-widening catch-up', () => {
 
   it('the catch-up continues the syncToken chain: the next incremental sync uses the token the window sync returned', async () => {
     const w = await makeWorld();
-    const first = await w.buildEngine({});
+    const first = await w.buildEngine({ CM_CALENDAR_EXCLUDE_NAMES: 'Extra' });
     await first.syncCalendar();
     const baseline = await w.calendarStateStore.getCalendarState(TENANT, SUB, PRIMARY);
     expect(baseline?.syncToken).toBe(`wtok-${PRIMARY}-1`);
     w.calendar.windowCalls.length = 0;
     w.calendar.incrementalCalls.length = 0;
-    const engine = await w.buildEngine({ CM_CALENDAR_WINDOW_FORWARD_DAYS: '365' });
+    const engine = await w.buildEngine({
+      CM_CALENDAR_EXCLUDE_NAMES: 'Extra',
+      CM_CALENDAR_WINDOW_FORWARD_DAYS: '365',
+    });
     await engine.syncCalendar();
     // The catch-up ran one window sync, whose returned token
     // replaced the stored one…

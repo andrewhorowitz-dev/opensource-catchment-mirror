@@ -1,9 +1,9 @@
 /**
  * Calendar configuration (Phase 2): CM_CALENDAR_RETENTION_DAYS,
  * CM_CALENDAR_WINDOW_BACK_DAYS / CM_CALENDAR_WINDOW_FORWARD_DAYS,
- * and CM_CALENDAR_IDS follow the same never-throws parsing
- * discipline as the mail variables, and the webhook address
- * derives from the configured hostname.
+ * and CM_CALENDAR_EXCLUDE_NAMES follow the same never-throws
+ * parsing discipline as the mail variables, and the webhook
+ * address derives from the configured hostname.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -55,13 +55,12 @@ describe('calendar config', () => {
     expect(retained.calendarWindowForwardMs).toBe(30 * DAY);
   });
 
-  it('CM_CALENDAR_IDS parses a comma list and is empty when absent', () => {
-    expect(configFromEnv({}).calendarIds).toEqual([]);
-    expect(configFromEnv({ CM_CALENDAR_IDS: 'cal-a, cal-b ,,cal-c' }).calendarIds).toEqual([
-      'cal-a',
-      'cal-b',
-      'cal-c',
-    ]);
+  it('CM_CALENDAR_EXCLUDE_NAMES parses a comma list of names and is empty when absent', () => {
+    expect(configFromEnv({}).calendarExcludeNames).toEqual([]);
+    expect(
+      configFromEnv({ CM_CALENDAR_EXCLUDE_NAMES: 'Family, Logistics ,,Maybes' })
+        .calendarExcludeNames,
+    ).toEqual(['Family', 'Logistics', 'Maybes']);
   });
 
   it('calendarWebhookAddress derives from the configured hostname', () => {

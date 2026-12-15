@@ -527,7 +527,7 @@ function cfg(): CollectorConfig {
     calendarRetentionMs: 7 * 24 * 60 * 60 * 1000,
     calendarWindowBackMs: 30 * 24 * 60 * 60 * 1000,
     calendarWindowForwardMs: 30 * 24 * 60 * 60 * 1000,
-    calendarIds: [],
+    calendarExcludeNames: [],
     clientTokenTtlMs: 60 * 60 * 1000,
     logLevel: 'info',
     usageBudget: { dailyReads: 50_000, dailyWrites: 20_000 },
