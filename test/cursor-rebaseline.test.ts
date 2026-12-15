@@ -55,6 +55,13 @@ class FakeStorage {
     return this.map.delete(key);
   }
   async setAlarm(): Promise<void> {}
+  async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+    const out = new Map<string, unknown>();
+    for (const [k, v] of this.map) {
+      if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
+    }
+    return out;
+  }
   async getAlarm(): Promise<number | null> {
     return null;
   }

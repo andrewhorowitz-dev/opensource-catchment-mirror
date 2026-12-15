@@ -5,12 +5,16 @@
  * the tenant-scoped store (§14.2), the real Gmail and Calendar
  * clients, and the feed modules + coordinator together. All sync
  * execution happens inside the account's Durable Object
- * (single-writer), and all cache writes go through both the
- * durable store and the coordinator's hot window — the read
- * contract serves the window, the store is the durable record (§7).
+ * (single-writer), and all cache writes go through the
+ * write-through pairing (§11.4): Firestore first, then the
+ * coordinator's mirror, in the same operation, with rollback on
+ * a mirror failure — the modules write through the MirrorWriter
+ * below, so their store calls ARE the pairing. The read contract
+ * serves the mirror; the store is the durable record (§7).
  */
 
 import { AccountCoordinator } from '../core/coordinator.js';
+import { MirrorWriter } from '../core/mirror-writer.js';
 import { BURST_THRESHOLD } from '../core/queue.js';
 import {
   DAY_MS,
@@ -165,6 +169,14 @@ export function buildAccountEngine(deps: {
     calendar: effectiveLimitMs(retentionPolicy, 'calendar'),
     ...retentionPolicy,
   });
+  // The write-through store (§11.4): every feed-module write to
+  // the tenant store lands in the coordinator's mirror in the
+  // same operation. The engine keeps the RAW store for the two
+  // operations that are not item writes — the purge (whose
+  // mirror half is the coordinator's purgeLocal) and nothing
+  // else: retention enumeration and coverage counts read the
+  // mirror now, never Firestore.
+  const mirrorStore = new MirrorWriter(stores.tenantStore, coordinator);
   const gmail = new RestGmailClient({
     accessToken: () => vault.getAccessToken(tenantId, accountId),
     pullBatchSize: cfg.pullBatchSize,
@@ -175,7 +187,7 @@ export function buildAccountEngine(deps: {
   });
   const mail = new MailModule({
     client: gmail,
-    store: stores.tenantStore,
+    store: mirrorStore,
     coordinator,
     topicName: topicName(cfg),
     maxPullWindowMs: cfg.cursorMaxAgeMs,
@@ -210,7 +222,7 @@ export function buildAccountEngine(deps: {
   });
   const calendar = new CalendarModule({
     client: calendarClient,
-    store: stores.tenantStore,
+    store: mirrorStore,
     stateStore: stores.calendarStateStore,
     coordinator,
     excludedCalendarNames: cfg.calendarExcludeNames,
@@ -226,6 +238,10 @@ export function buildAccountEngine(deps: {
         limitedByAccountConfig: effective.limitedBy === 'account',
       };
     },
+    // Coverage counts come from the mirror (§11.4): the
+    // calendar module asks the coordinator what the mirror
+    // holds instead of listing Firestore.
+    mirrorItems: async (feed) => coordinator.mirrorList(feed),
     windowBackMs: cfg.calendarWindowBackMs,
     windowForwardMs: cfg.calendarWindowForwardMs,
     passMaxCalendars: cfg.calendarPassMaxCalendars,
@@ -500,14 +516,18 @@ export function buildAccountEngine(deps: {
     // calendar tombstones trim by the same rule as live events
     // (a week past their end at the default, §13.2).
     for (const feed of ['mail', 'calendar'] as const satisfies readonly FeedId[]) {
-      const items = await stores.tenantStore.listByAccount(tenantId, accountId, feed);
+      // The trim enumerates the MIRROR (§11.4) — the sync
+      // machinery's own bookkeeping reads the Object-local clone,
+      // never Firestore — and deletes through the write-through
+      // pairing, so a trim lands in both stores or neither.
+      const items = await coordinator.mirrorList(feed);
       const doomed = items.filter((item) => shouldTrim(item, retentionPolicy, now));
       // Chunked under the anti-starvation rule (§12): no single pass
       // deletes more than BURST_THRESHOLD items.
       for (let i = 0; i < doomed.length; i += BURST_THRESHOLD) {
         const slice = doomed.slice(i, i + BURST_THRESHOLD);
         for (const item of slice) {
-          if (await stores.tenantStore.deleteItem(tenantId, feed, item.id)) trimmed++;
+          if (await mirrorStore.deleteItem(tenantId, feed, item.id)) trimmed++;
           await coordinator.applyChangeLocked({ kind: 'delete', item });
         }
       }

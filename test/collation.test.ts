@@ -990,8 +990,12 @@ describe('Durable Object cursor cap under a failing reconciliation leg', () => {
   async function makeStaleCursorDO(gmailFetch: typeof fetch, breakTrim = false) {
     const stores = createMemoryStores();
     if (breakTrim) {
+      // §11.4: the retention trim enumerates the mirror and
+      // deletes through the write-through pairing — the failure
+      // is injected at the pairing's Firestore half, so the
+      // trim leg fails with the item still mirrored.
       const tenantStore = stores.tenantStore as unknown as Record<string, unknown>;
-      tenantStore['listByAccount'] = async () => {
+      tenantStore['deleteItem'] = async () => {
         throw new Error('firestore runQuery failed: 503');
       };
     }
@@ -1030,6 +1034,19 @@ describe('Durable Object cursor cap under a failing reconciliation leg', () => {
       lastNotificationAt: null,
       lastPullAt: now - 2 * HOUR,
     } satisfies CollationState);
+    if (breakTrim) {
+      // A retention-doomed item in the mirror (mail trims at
+      // 30 days), so the alarm's trim leg has work to fail on.
+      await storage.put('mirror:mail:m-doomed', {
+        id: 'm-doomed',
+        tenantId: 'tenant-1',
+        accountId: 'sub-123',
+        feed: 'mail',
+        subject: 'old',
+        sourceCreatedAt: now - 31 * 24 * HOUR,
+        sourceUpdatedAt: now - 31 * 24 * HOUR,
+      });
+    }
     return { instance, storage, stores };
   }
 

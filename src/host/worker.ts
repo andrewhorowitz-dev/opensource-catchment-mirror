@@ -64,6 +64,7 @@ import {
   type CalendarCoverage,
   type AccountStreamStats,
   type BufferStatsView,
+  type MirrorView,
   type PullGateView,
   type SyncPauseState,
   type UsageView,
@@ -385,6 +386,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 pause?: SyncPauseState | null;
                 usage?: UsageView;
                 bufferStats?: BufferStatsView;
+                mirror?: MirrorView;
                 pulls?: PullGateView;
                 config?: AccountConfigHealth;
                 feeds?: { mail: EffectiveFeedState; calendar: EffectiveFeedState };
@@ -563,6 +565,79 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             detail: { via: 'operator' },
           });
           return Response.json({ kind: 'collation-reset', accountId: body.accountId, collation: payload.collation });
+        }
+        case '/mirror/rebuild': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action: the OPERATOR key only, under exactly
+          // the /collation/reset discipline (Security S2) — the
+          // rebuild reads Firestore wholesale and pauses the
+          // account while it works, so a read-only reader key
+          // must never authorize it. Fail closed when the
+          // operator slot is not deposited. Each call advances
+          // the rebuild by one bounded pass; the operator
+          // repeats until the response says done.
+          if (!w.secrets.operatorKey) {
+            return Response.json({ kind: 'error', code: 'OPERATOR_KEY_NOT_SET' }, { status: 503 });
+          }
+          const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer\s+/, '');
+          const presentedHash = await sha256Hex(presented);
+          const expectedHash = await sha256Hex(w.secrets.operatorKey);
+          if (
+            !presented ||
+            !timingSafeEqual(new TextEncoder().encode(presentedHash), new TextEncoder().encode(expectedHash))
+          ) {
+            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          }
+          const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
+          if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const res = await stub.fetch('https://do/mirror-rebuild', { method: 'POST' });
+          if (!res.ok) return Response.json({ kind: 'error', code: 'REBUILD_FAILED' }, { status: 502 });
+          const payload = (await res.json()) as { rebuild?: unknown; copiedThisPass?: number; done?: boolean };
+          await w.stores.writer.auditLog.append({
+            type: 'mirror-rebuild',
+            tenantId: w.cfg.tenantId,
+            accountId: body.accountId,
+            at: Date.now(),
+            detail: { via: 'operator' },
+          });
+          return Response.json({
+            kind: 'mirror-rebuild',
+            accountId: body.accountId,
+            rebuild: payload.rebuild,
+            copiedThisPass: payload.copiedThisPass,
+            done: payload.done,
+          });
+        }
+        case '/mirror/rebuild-status': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action: the OPERATOR key only, same
+          // discipline as /mirror/rebuild — the mirror's
+          // contents metadata is owner-surface data.
+          if (!w.secrets.operatorKey) {
+            return Response.json({ kind: 'error', code: 'OPERATOR_KEY_NOT_SET' }, { status: 503 });
+          }
+          const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer\s+/, '');
+          const presentedHash = await sha256Hex(presented);
+          const expectedHash = await sha256Hex(w.secrets.operatorKey);
+          if (
+            !presented ||
+            !timingSafeEqual(new TextEncoder().encode(presentedHash), new TextEncoder().encode(expectedHash))
+          ) {
+            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          }
+          const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
+          if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
+          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const res = await stub.fetch('https://do/mirror-rebuild-status', { method: 'POST' });
+          if (!res.ok) return Response.json({ kind: 'error', code: 'STATUS_FAILED' }, { status: 502 });
+          const payload = (await res.json()) as { rebuild?: unknown; mirror?: unknown };
+          return Response.json({
+            kind: 'mirror-rebuild-status',
+            accountId: body.accountId,
+            rebuild: payload.rebuild,
+            mirror: payload.mirror,
+          });
         }
         case '/sync/resume': {
           if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });

@@ -67,24 +67,26 @@
  * receives body text at all. Envelope, watermark, and dedupe are
  * unchanged; the option composes with follow.
  *
- * TIERED READ (§11.3, Dec 14, 2026): the sweeps above read the
- * coordinator's recent-events buffer — the hot tier. The buffer
- * keeps a per-feed coverage floor (coordinator.getBufferFloor):
- * the point above which it vouches every applied item is still
- * held. A request whose watermark is at or above the floor is
- * served from the buffer alone — the durable store is not read
- * at all. Below the floor (an older watermark, a cold buffer),
- * the catch-up additionally sweeps the durable store once,
- * through the injected durableRead, merging by the same dedupe
- * map; a follow's tail stays buffer-only. Freshness stays the
+ * MIRROR READ (§11.4, Dec 15, 2026 — supersedes the §11.3
+ * tiered read): the sweeps read the coordinator's MIRROR — the
+ * Durable Object's complete clone of the account's Firestore
+ * item set. There is no durable tier and no fall-through: this
+ * service holds no store reference at all, and a stream NEVER
+ * reads Firestore. A request whose watermark sits below the
+ * mirror's coverage start (the mirror was established later
+ * than the watermark reaches back) cannot be vouched complete:
+ * the stream records the backfill signal and ends with the
+ * truthful terminal reason 'mirror-incomplete' and the
+ * watermark of what the mirror did hold above the caller's —
+ * labeled, never dressed as a completion. Freshness stays the
  * contract it already was: the verdict gates the stream before
  * it opens, a stale account triggers the one collapsed fill
- * (through the sync gate, so collation paces it — never a retry
- * loop), and a failed fill ends the stream with the truthful
- * error reason and the watermark of what was actually
- * delivered — labeled, never a silent completion. The health
- * signals the reader jobs' gap rule reads (lastSuccessfulSyncAt,
- * lastPullAt, the freshness verdict) are untouched by the tiers.
+ * (through the sync gate, so collation paces it — never a
+ * retry loop), and a failed fill ends the stream with the
+ * truthful error reason and the watermark of what was actually
+ * delivered. The health signals the reader jobs' gap rule
+ * reads (lastSuccessfulSyncAt, lastPullAt, the freshness
+ * verdict) are untouched.
  *
  * TERMINAL DISCIPLINE (§11.2): a stream never ends without the
  * truthful reason on its terminal event. Catch-up streams end
@@ -148,17 +150,6 @@ export interface StreamReadDeps {
   coordinator: AccountCoordinator;
   /** Trigger a fill (sync) for the feed — the same fill /read uses. */
   fill: (feed: FeedId) => Promise<void>;
-  /**
-   * The durable-store fallback read (§11.3): the feed's full
-   * durable item list, swept only when the request's watermark
-   * sits below the recent-events buffer's coverage floor for
-   * the feed — the one case where the buffer alone cannot
-   * vouch for completeness. A covered request never calls it:
-   * zero durable-store reads. Absent → no fallback is wired
-   * and the buffer is the only source (the pre-§11.3 behavior,
-   * kept for embedders that wire no durable store).
-   */
-  durableRead?: (feed: FeedId) => Promise<CachedItem[]>;
   /** How long a stream waits on a fill before erroring (§11: 10s). */
   timeoutMs?: number;
   /** Poll interval while a fill is in flight. */
@@ -212,7 +203,7 @@ export type SessionEnding = 'revoked' | 'service-off' | 'key-rotated';
 export interface StreamResult {
   watermark: number;
   outcome: StreamOutcome;
-  reason: 'complete' | SessionEnding | FollowEndReason | 'paused';
+  reason: 'complete' | SessionEnding | FollowEndReason | 'paused' | 'mirror-incomplete';
   /**
    * The pause detail, present when the reason is 'paused'
    * (§10.7): the hard-class code that engaged the pause and
@@ -352,7 +343,7 @@ export class StreamReadService {
      */
     const sweep = async (): Promise<{ sent: number; windowSize: number }> => {
       await checkEnding();
-      const items = await coordinator.getWindow(feed);
+      const items = await coordinator.mirrorList(feed);
       let sent = 0;
       for (const item of items) {
         if (item.sourceUpdatedAt <= since) continue;
@@ -368,45 +359,21 @@ export class StreamReadService {
       return { sent, windowSize: items.length };
     };
 
-    // The tiered read (§11.3): the buffer's coverage floor for
-    // this feed decides whether the buffer alone can vouch for
-    // this request. At or above the floor it can — the durable
-    // store is never read. Below it (an older watermark, or a
-    // cold buffer whose floor is +Infinity), completeness needs
-    // the durable store too, and sweepDurable merges it in —
-    // once, at catch-up; a follow's tail is buffer-only, since
-    // every newly applied item lands in the buffer first and
-    // the catch-up leaves the watermark current. The dedupe map
-    // is shared, so an item held in both stores is delivered
-    // once, at its newest version seen.
-    const bufferCovered =
-      this.deps.durableRead === undefined || since >= (await coordinator.getBufferFloor(feed));
-    let fellThrough = false;
-    const sweepDurable = async (): Promise<void> => {
-      if (bufferCovered || !this.deps.durableRead) return;
-      // The fall-through (§11.3): this request's completeness
-      // needed the durable store — count it, once per request
-      // (the durable sweep runs once, at catch-up).
-      fellThrough = true;
-      await coordinator.recordBufferOutcome(feed, 'fall-through');
-      // No ending probe here, deliberately: the durable sweep is
-      // part of catch-up's tail, which the ending discipline has
-      // never probed (the buffer sweeps bracket the fill, and a
-      // follow's push sweeps probe before every push). Probing
-      // here would let an ending that lands during catch-up
-      // consume the follow's caught-up marker — the ending
-      // belongs to the follow phase, where the next sweep ends
-      // the stream with its reason, as §11.2 specifies.
-      const items = await this.deps.durableRead(feed);
-      for (const item of items) {
-        if (item.feed !== feed) continue;
-        if (item.sourceUpdatedAt <= since) continue;
-        if (emitted.get(item.id) === item.sourceUpdatedAt) continue;
-        emitted.set(item.id, item.sourceUpdatedAt);
-        if (item.sourceUpdatedAt > watermark) watermark = item.sourceUpdatedAt;
-        await sink.item(opts.thin ? projectThinItem(item) : item);
-      }
-    };
+    // The mirror-completeness gate (§11.4): the mirror vouches
+    // for this request only when the caller's watermark is at or
+    // after the mirror's coverage start for the feed — or when
+    // the mirror holds nothing at all for the feed (an empty
+    // mirror with an established coverage start is a truthful
+    // "nothing since"). Below the coverage start (or with no
+    // established mirror at all), completeness cannot be
+    // vouched: the backfill signal is recorded — the ONLY effect
+    // a coverage gap ever has on this path — and the stream ends
+    // 'mirror-incomplete' with the watermark of what the mirror
+    // held. The read itself never reaches toward Firestore; the
+    // signal is what tells the operator the rebuild is wanted.
+    const mirrorState = await coordinator.getMirrorState(feed);
+    const mirrorIncomplete =
+      mirrorState.coverageStart === null || since < mirrorState.coverageStart;
 
     try {
       const first = await sweep();
@@ -420,6 +387,16 @@ export class StreamReadService {
         // resumes the account. Buffer-served by construction.
         await coordinator.recordBufferOutcome(feed, 'served');
         return { watermark, outcome: 'done', reason: 'paused', pause };
+      }
+      if (mirrorIncomplete) {
+        // Answered from mirror-held state (§11.4): the items the
+        // mirror holds above the watermark were swept above;
+        // the stream now ends with the truthful reason and the
+        // backfill signal stands recorded for the operator. No
+        // fill runs — a pull cannot extend the mirror backwards
+        // in time; only the rebuild establishes older coverage.
+        await coordinator.recordBackfillSignal(feed, since, 'mirror-incomplete');
+        return { watermark, outcome: 'done', reason: 'mirror-incomplete' };
       }
       // The /read fill discipline, unchanged: a fresh cache with
       // anything in it answers as it stands; anything else fills.
@@ -461,20 +438,11 @@ export class StreamReadService {
         }
       }
 
-      // Catch-up completes with the durable sweep when the
-      // buffer could not vouch for this watermark (§11.3): after
-      // any fill has settled, so the durable read sees the
-      // freshest durable state, and before the terminal done —
-      // or the follow's caught-up — so the delivered watermark
-      // covers everything both tiers held above the caller's.
-      await sweepDurable();
-
-      // The buffer scoreboard (§11.3): a request that neither
-      // filled nor fell through was served entirely from the
-      // buffer — count it once, here at catch-up completion
-      // (a follow's tail sweeps are the same request, not new
-      // ones).
-      if (!fillStarted && !fellThrough) {
+      // The mirror scoreboard (§11.4): a request that did not
+      // fill was served entirely from the mirror — count it
+      // once, here at catch-up completion (a follow's tail
+      // sweeps are the same request, not new ones).
+      if (!fillStarted) {
         await coordinator.recordBufferOutcome(feed, 'served');
       }
 

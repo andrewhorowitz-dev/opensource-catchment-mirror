@@ -12,7 +12,8 @@ import { resetStubTracing, stubActiveSpan } from './stubs/cloudflare-workers.js'
  * never reached
  * the health signals — /health showed a merely "stale", never-synced
  * account while every sync threw. These tests pin the recording on
- * both paths.
+ * both paths. (§11.4, Dec 15, 2026: the read path no longer fills —
+ * the fill, and its failure recording, live on the stream path.)
  */
 
 const KEK = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
@@ -38,6 +39,13 @@ class FakeStorage {
     return this.map.delete(key);
   }
   async setAlarm(): Promise<void> {}
+  async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+    const out = new Map<string, unknown>();
+    for (const [k, v] of this.map) {
+      if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
+    }
+    return out;
+  }
   async getAlarm(): Promise<number | null> {
     return null;
   }
@@ -165,18 +173,26 @@ describe('sync failure recording on the DO routes', () => {
     }
   });
 
-  it('a failing read fill records a sync failure', async () => {
+  it('a failing stream fill records a sync failure (§11.4: the fill lives on the stream path)', async () => {
     const instance = makeFailingDO();
+    // Establish the (empty) mirror first: the rebuild is the
+    // only path that can, and an unestablished mirror would
+    // answer the stream incomplete without ever filling.
+    const rebuild = await instance.fetch(
+      new Request('https://do/mirror-rebuild', { method: 'POST' }),
+    );
+    expect(rebuild.status).toBe(200);
     const res = await instance.fetch(
-      new Request('https://do/read', {
+      new Request('https://do/read/stream', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ feed: 'mail' }),
+        body: JSON.stringify({ feed: 'mail', since: 0 }),
       }),
     );
-    // The read contract is unchanged: the failed fill surfaces as
-    // SOMETHING_WORSE, never a fake or empty answer.
-    expect(await res.json()).toMatchObject({ kind: 'error', code: 'SOMETHING_WORSE' });
+    // The failed fill ends the stream with the truthful error
+    // terminal, never a fake completion.
+    const text = await res.text();
+    expect(text).toContain('error');
     const signals = await healthSignals(instance);
     expect(signals.consecutiveFailures).toBe(1);
     expect(signals.lastFailedSyncAt).not.toBeNull();

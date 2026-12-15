@@ -72,11 +72,18 @@ access is revoked or the source item is deleted.
 ## Where it is stored, and by whom
 
 - **Cloudflare** — the collector Worker and per-account Durable
-  Objects (hot cache, cursors, health signals).
+  Objects. Each account's Object holds a complete mirror of that
+  account's cached items, plus cursors and health signals.
 - **Google Cloud / Firestore** — the durable cache, token
   ciphertext, registry, audit log, and reader-key hashes, in the
   operator's own dedicated project, `(default)` database, `nam5`
   multi-region.
+- Every cached item is written to both stores together (Firestore
+  first, then the account Object's mirror, in the same operation),
+  and every read is served from the Durable Object mirror alone.
+  Firestore is read only by the operator's rebuild command, which
+  re-establishes a mirror and verifies it against the durable
+  store; no reader or routine process reads Firestore.
 - Ingestion and reading use **separate service accounts**
   (writer: `roles/datastore.user`; reader: `roles/datastore.viewer`).
   Reader applications never touch Firestore; they use the reader

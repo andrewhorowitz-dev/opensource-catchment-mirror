@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { base64UrlEncode } from '../src/auth/crypto.js';
 import { InviteCodec, type GoogleOAuthHttp } from '../src/auth/oauth.js';
-import { AccountCoordinator, MemoryStorage } from '../src/core/coordinator.js';
+import {
+  AccountCoordinator,
+  EMPTY_MIRROR_FEED_STATE,
+  MemoryStorage,
+} from '../src/core/coordinator.js';
+import { FEED_IDS } from '../src/core/types.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { ReadContractError, somethingWorse, workInProgress } from '../src/core/errors.js';
 import { StreamReadService, type StreamSink } from '../src/core/stream-read.js';
@@ -46,26 +51,24 @@ function collectSink() {
   return { sink, items, keepaliveCount: () => keepalives };
 }
 
-function setupCoordinator(now: () => number) {
-  return new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), now);
+async function setupCoordinator(now: () => number) {
+  const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), now);
+  // §11.4: the mirror is established (coverage from the epoch)
+  // for these service-level tests — the rebuild that would
+  // establish it in production is covered by its own tests.
+  for (const feed of FEED_IDS) {
+    await coordinator.putMirrorState(feed, { ...EMPTY_MIRROR_FEED_STATE, coverageStart: 0 });
+  }
+  return coordinator;
 }
 
 describe('streaming read — watermark delivery (§11.1)', () => {
   it('delivers items created or updated after the watermark; older items stay out', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'old', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 2000 }),
-    });
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'created-after', sourceCreatedAt: NOW - 500, sourceUpdatedAt: NOW - 500 }),
-    });
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'updated-after', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'old', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 2000 }));
+    await coordinator.mirrorPut(makeItem('mail', { id: 'created-after', sourceCreatedAt: NOW - 500, sourceUpdatedAt: NOW - 500 }));
+    await coordinator.mirrorPut(makeItem('mail', { id: 'updated-after', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 100 }));
     await coordinator.recordSyncSuccess();
     let fills = 0;
     const reader = new StreamReadService({
@@ -85,27 +88,21 @@ describe('streaming read — watermark delivery (§11.1)', () => {
 
   it('delivers a calendar tombstone after the watermark, payload content-free', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('calendar', {
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('calendar', {
         id: 'cal-primary:ev-1',
         sourceCreatedAt: NOW - 9000,
         sourceUpdatedAt: NOW - 5000,
         payload: { id: 'ev-1', calendarId: 'cal-primary', summary: 'Long gone', status: 'confirmed' },
-      }),
-    });
+      }));
     // The tombstone shape src/feeds/calendar builds (tombstonePayload):
     // id, calendarId, status, updated — no summary, no times, no content.
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('calendar', {
+    await coordinator.mirrorPut(makeItem('calendar', {
         id: 'cal-primary:ev-9',
         sourceCreatedAt: NOW - 8000,
         sourceUpdatedAt: NOW - 100,
         payload: { id: 'ev-9', calendarId: 'cal-primary', status: 'cancelled', updated: NOW - 100 },
-      }),
-    });
+      }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -125,20 +122,14 @@ describe('streaming read — watermark delivery (§11.1)', () => {
 
   it('streams what the cache holds first, then the fill’s items as they land', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'cached-1', sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'cached-1', sourceUpdatedAt: NOW - 100 }));
     let fills = 0;
     const reader = new StreamReadService({
       coordinator,
       fill: async () => {
         fills++;
-        await coordinator.applyChange({
-          kind: 'create',
-          item: makeItem('mail', { id: 'filled-1', sourceUpdatedAt: NOW - 50 }),
-        });
+        await coordinator.mirrorPut(makeItem('mail', { id: 'filled-1', sourceUpdatedAt: NOW - 50 }));
         await coordinator.recordSyncSuccess();
       },
       sleep: clock.sleep,
@@ -153,15 +144,9 @@ describe('streaming read — watermark delivery (§11.1)', () => {
 
   it('the done watermark makes the next stream return only newer items', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 300 }),
-    });
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'b', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 300 }));
+    await coordinator.mirrorPut(makeItem('mail', { id: 'b', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 100 }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -177,14 +162,8 @@ describe('streaming read — watermark delivery (§11.1)', () => {
     // After the first stream: 'a' is updated (newer than the
     // watermark); 'd' lands in the cache but was updated BEFORE the
     // watermark — the watermark discipline leaves it out.
-    await coordinator.applyChange({
-      kind: 'update',
-      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW + 5000 }),
-    });
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'd', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 200 }),
-    });
+    await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW + 5000 }));
+    await coordinator.mirrorPut(makeItem('mail', { id: 'd', sourceCreatedAt: NOW - 9000, sourceUpdatedAt: NOW - 200 }));
     const second = collectSink();
     const again = await reader.stream('mail', watermark, second.sink);
     expect(second.items.map((i) => i.id)).toEqual(['a']);
@@ -193,15 +172,9 @@ describe('streaming read — watermark delivery (§11.1)', () => {
 
   it('serves mail and calendar feeds, each only its own items', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'm1', sourceUpdatedAt: NOW - 100 }),
-    });
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('calendar', { id: 'cal-primary:ev-1', sourceUpdatedAt: NOW - 200 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'm1', sourceUpdatedAt: NOW - 100 }));
+    await coordinator.mirrorPut(makeItem('calendar', { id: 'cal-primary:ev-1', sourceUpdatedAt: NOW - 200 }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -219,15 +192,12 @@ describe('streaming read — watermark delivery (§11.1)', () => {
 
   it('keepalives beat while a fill is in flight and nothing has landed', async () => {
     let t = NOW;
-    const coordinator = setupCoordinator(() => t);
+    const coordinator = await setupCoordinator(() => t);
     const reader = new StreamReadService({
       coordinator,
       fill: async () => {
         await new Promise((r) => setTimeout(r, 30));
-        await coordinator.applyChange({
-          kind: 'create',
-          item: makeItem('mail', { id: 'slow', sourceUpdatedAt: NOW - 10 }),
-        });
+        await coordinator.mirrorPut(makeItem('mail', { id: 'slow', sourceUpdatedAt: NOW - 10 }));
         await coordinator.recordSyncSuccess();
       },
       timeoutMs: 5000,
@@ -246,7 +216,7 @@ describe('streaming read — watermark delivery (§11.1)', () => {
 
   it('a failed fill ends the stream in SOMETHING_WORSE, never a done', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
+    const coordinator = await setupCoordinator(clock.now);
     const reader = new StreamReadService({
       coordinator,
       fill: async () => {
@@ -264,7 +234,7 @@ describe('streaming read — watermark delivery (§11.1)', () => {
 
   it('a fill that never lands times out as WORK_IN_PROGRESS', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
+    const coordinator = await setupCoordinator(clock.now);
     const reader = new StreamReadService({
       coordinator,
       fill: () => new Promise<void>(() => {}), // never resolves
@@ -282,7 +252,7 @@ describe('streaming read — watermark delivery (§11.1)', () => {
 
   it('a down feed refuses before streaming: preflight and stream both throw SOMETHING_WORSE', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
+    const coordinator = await setupCoordinator(clock.now);
     await coordinator.recordSyncFailure({ error: new Error('x') });
     await coordinator.recordSyncFailure({ error: new Error('x') });
     await coordinator.recordSyncFailure({ error: new Error('x') });
@@ -711,6 +681,13 @@ class FakeStorage {
     return this.map.delete(key);
   }
   async setAlarm(): Promise<void> {}
+  async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+    const out = new Map<string, unknown>();
+    for (const [k, v] of this.map) {
+      if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
+    }
+    return out;
+  }
   async getAlarm(): Promise<number | null> {
     return null;
   }
@@ -833,6 +810,29 @@ async function e2eAuthenticate(
   return (await res.json()) as E2EAuth;
 }
 
+/**
+ * Establish the account's mirror through the real operator
+ * route (§11.4): POST /mirror/rebuild with the operator key,
+ * repeated until the rebuild reports done. The e2e env's
+ * operator key is 'operator-secret' (see e2eSetup).
+ */
+async function e2eRebuild(ctx: Awaited<ReturnType<typeof e2eSetup>>) {
+  for (let i = 0; i < 10; i++) {
+    const res = await ctx.handlers.fetch(
+      new Request('https://collector.example.com/mirror/rebuild', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + 'operator-secret' },
+        body: JSON.stringify({ accountId: SUB }),
+      }),
+      ctx.env,
+    );
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as { done?: boolean };
+    if (payload.done) return;
+  }
+  throw new Error('rebuild did not complete in 10 passes');
+}
+
 async function e2eStream(
   ctx: Awaited<ReturnType<typeof e2eSetup>>,
   feed: string,
@@ -920,6 +920,7 @@ describe('streaming read — stream counters on health (§11.2)', () => {
     const ctx = await e2eSetup();
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
 
     const first = await e2eStream(ctx, 'mail', 0);
     expect(first.status).toBe(200);
@@ -987,11 +988,8 @@ describe('streaming read — follow mode (§11.1)', () => {
 
   it('follow: stays open after caught-up, pushes an item that lands later, closes at the bound with reconnect', async () => {
     const clock = followClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -1013,10 +1011,7 @@ describe('streaming read — follow mode (§11.1)', () => {
     expect(beats).toEqual([`caught-up:${NOW - 100}`]);
     expect(settled).toBe(false);
     // An item landing via a later sync is pushed while following.
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'b', sourceCreatedAt: NOW + 5000, sourceUpdatedAt: NOW + 5000 }),
-    });
+    await coordinator.mirrorPut(makeItem('mail', { id: 'b', sourceCreatedAt: NOW + 5000, sourceUpdatedAt: NOW + 5000 }));
     const result = await pending;
     expect(items.map((i) => i.id)).toEqual(['a', 'b']);
     expect(beats[beats.length - 1]).toBe(`reconnect:${NOW + 5000}`);
@@ -1025,11 +1020,8 @@ describe('streaming read — follow mode (§11.1)', () => {
 
   it('follow: heartbeat beats while the follow sits idle', async () => {
     const clock = followClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -1050,16 +1042,13 @@ describe('streaming read — follow mode (§11.1)', () => {
 
   it('follow: a tombstone landing after caught-up is pushed, payload content-free', async () => {
     const clock = followClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('calendar', {
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('calendar', {
         id: 'cal-primary:ev-1',
         sourceCreatedAt: NOW - 9000,
         sourceUpdatedAt: NOW - 100,
         payload: { id: 'ev-1', calendarId: 'cal-primary', summary: 'Dentist', status: 'confirmed' },
-      }),
-    });
+      }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -1074,15 +1063,12 @@ describe('streaming read — follow mode (§11.1)', () => {
     const pending = reader.stream('calendar', 0, sink, { follow: true });
     await new Promise((r) => setTimeout(r, 15));
     expect(beats).toEqual([`caught-up:${NOW - 100}`]);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('calendar', {
+    await coordinator.mirrorPut(makeItem('calendar', {
         id: 'cal-primary:ev-1',
         sourceCreatedAt: NOW - 9000,
         sourceUpdatedAt: NOW + 4000,
         payload: { id: 'ev-1', calendarId: 'cal-primary', status: 'cancelled', updated: NOW + 4000 },
-      }),
-    });
+      }));
     const result = await pending;
     expect(result).toEqual({ watermark: NOW + 4000, outcome: 'reconnect', reason: 'bound' });
     expect(items.map((i) => i.id)).toEqual(['cal-primary:ev-1', 'cal-primary:ev-1']);
@@ -1190,8 +1176,8 @@ describe('streaming read — thin projection (§11.1)', () => {
 
   it('thin: a mail item is projected to sender, subject, snippet — no MIME parts, no body crosses', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({ kind: 'create', item: gmailMailItem('m1', NOW - 100) });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(gmailMailItem('m1', NOW - 100));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({ coordinator, fill: async () => {}, sleep: clock.sleep, now: clock.now });
     const { sink, items } = collectSink();
@@ -1213,8 +1199,8 @@ describe('streaming read — thin projection (§11.1)', () => {
 
   it('thin: a calendar item keeps only summary, start, end, location, status — no description, no attendees', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({ kind: 'create', item: fullCalendarItem('cal-primary:ev-1', NOW - 100) });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(fullCalendarItem('cal-primary:ev-1', NOW - 100));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({ coordinator, fill: async () => {}, sleep: clock.sleep, now: clock.now });
     const { sink, items } = collectSink();
@@ -1235,14 +1221,14 @@ describe('streaming read — thin projection (§11.1)', () => {
 
   it('thin: a calendar tombstone passes through unchanged', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
+    const coordinator = await setupCoordinator(clock.now);
     const tombstone = makeItem('calendar', {
       id: 'cal-primary:ev-9',
       sourceCreatedAt: NOW - 8000,
       sourceUpdatedAt: NOW - 100,
       payload: { id: 'ev-9', calendarId: 'cal-primary', status: 'cancelled', updated: NOW - 100 },
     });
-    await coordinator.applyChange({ kind: 'create', item: tombstone });
+    await coordinator.mirrorPut(tombstone);
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({ coordinator, fill: async () => {}, sleep: clock.sleep, now: clock.now });
     const { sink, items } = collectSink();
@@ -1253,9 +1239,9 @@ describe('streaming read — thin projection (§11.1)', () => {
 
   it('thin + watermark: older items stay out and the watermark advances over the thin items delivered', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({ kind: 'create', item: gmailMailItem('old', NOW - 5000) });
-    await coordinator.applyChange({ kind: 'create', item: gmailMailItem('new', NOW - 100) });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(gmailMailItem('old', NOW - 5000));
+    await coordinator.mirrorPut(gmailMailItem('new', NOW - 100));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({ coordinator, fill: async () => {}, sleep: clock.sleep, now: clock.now });
     const { sink, items } = collectSink();
@@ -1267,8 +1253,8 @@ describe('streaming read — thin projection (§11.1)', () => {
 
   it('thin: works in follow mode — an item pushed after caught-up is projected too', async () => {
     let t = NOW;
-    const coordinator = setupCoordinator(() => t);
-    await coordinator.applyChange({ kind: 'create', item: gmailMailItem('a', NOW - 100) });
+    const coordinator = await setupCoordinator(() => t);
+    await coordinator.mirrorPut(gmailMailItem('a', NOW - 100));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -1299,7 +1285,7 @@ describe('streaming read — thin projection (§11.1)', () => {
     const pending = reader.stream('mail', 0, sink, { follow: true, thin: true });
     await new Promise((r) => setTimeout(r, 15));
     expect(beats).toEqual([`caught-up:${NOW - 100}`]);
-    await coordinator.applyChange({ kind: 'create', item: gmailMailItem('b', NOW + 5000) });
+    await coordinator.mirrorPut(gmailMailItem('b', NOW + 5000));
     const result = await pending;
     expect(result).toEqual({ watermark: NOW + 5000, outcome: 'reconnect', reason: 'bound' });
     expect(items.map((i) => i.id)).toEqual(['a', 'b']);
@@ -1311,9 +1297,9 @@ describe('streaming read — thin projection (§11.1)', () => {
 
   it('full mode is byte-identical: without thin, the delivered item equals the cached item exactly', async () => {
     const clock = manualClock();
-    const coordinator = setupCoordinator(clock.now);
+    const coordinator = await setupCoordinator(clock.now);
     const original = gmailMailItem('m1', NOW - 100);
-    await coordinator.applyChange({ kind: 'create', item: original });
+    await coordinator.mirrorPut(original);
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({ coordinator, fill: async () => {}, sleep: clock.sleep, now: clock.now });
     const { sink, items } = collectSink();
@@ -1338,11 +1324,8 @@ describe('streaming read — follow session bounds (§11.2)', () => {
 
   it('follow: a token expiry before the follow bound ends the stream with reconnect reason token-expired', async () => {
     const clock = followClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -1381,11 +1364,8 @@ describe('streaming read — follow session bounds (§11.2)', () => {
 
   it('follow stream cut by the bound ends with reconnect reason bound and no chaining clientId', async () => {
     const clock = followClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -1417,7 +1397,7 @@ describe('streaming read — follow session bounds (§11.2)', () => {
 
   it('a non-follow stream whose token expires mid-delivery still ends with done reason complete', async () => {
     const clock = followClock();
-    const coordinator = setupCoordinator(clock.now);
+    const coordinator = await setupCoordinator(clock.now);
     // Stale cache at open: the stream fills first, and the fill's
     // poll cycles carry the clock past the token's expiry while
     // delivery is still in flight. A non-follow stream has no
@@ -1425,10 +1405,7 @@ describe('streaming read — follow session bounds (§11.2)', () => {
     const reader = new StreamReadService({
       coordinator,
       fill: async () => {
-        await coordinator.applyChange({
-          kind: 'create',
-          item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
-        });
+        await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }));
         await coordinator.recordSyncSuccess();
       },
       sleep: clock.sleep,
@@ -1443,11 +1420,8 @@ describe('streaming read — follow session bounds (§11.2)', () => {
 
   it('follow: an ending probe reporting revoked ends the stream as done/revoked at the next push, not a reconnect', async () => {
     const clock = followClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -1484,11 +1458,8 @@ describe('streaming read — follow session bounds (§11.2)', () => {
 
   it('follow: service turned off mid-follow ends the stream as done/service-off', async () => {
     const clock = followClock();
-    const coordinator = setupCoordinator(clock.now);
-    await coordinator.applyChange({
-      kind: 'create',
-      item: makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }),
-    });
+    const coordinator = await setupCoordinator(clock.now);
+    await coordinator.mirrorPut(makeItem('mail', { id: 'a', sourceCreatedAt: NOW - 100, sourceUpdatedAt: NOW - 100 }));
     await coordinator.recordSyncSuccess();
     const reader = new StreamReadService({
       coordinator,
@@ -1590,6 +1561,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     const ctx = await e2eSetup();
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
     const res = await e2eStream(ctx, 'mail', 0);
     expect(res.status).toBe(200);
     const events = parseSse(await res.text());
@@ -1603,6 +1575,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     const ctx = await e2eSetup();
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
     // A client token with a two-second life, issued directly in
     // the store under the e2e reader (the authenticate TTL is a
     // deployment minute-count; the mechanism is the same).
@@ -1633,6 +1606,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     const ctx = await e2eSetup();
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
     const [readerRecord] = await ctx.stores.readerKeyStore.listReaderKeys(TENANT);
     const sessionId = await startClientSession(ctx.stores.clientTokenStore, TENANT, readerRecord!);
     const { clientToken, record } = await issueClientToken(
@@ -1657,6 +1631,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     const ctx = await e2eSetup();
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
     const auth = await e2eAuthenticate(ctx);
     const res = await openFollow(ctx, auth);
     expect(res.status).toBe(200);
@@ -1680,6 +1655,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     const ctx = await e2eSetup();
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
     const authA = await e2eAuthenticate(ctx);
     const authB = await e2eAuthenticate(ctx);
     const resA = await openFollow(ctx, authA);
@@ -1703,6 +1679,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     const ctx = await e2eSetup();
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
     const auth = await e2eAuthenticate(ctx);
     const res = await openFollow(ctx, auth);
     expect(res.status).toBe(200);
@@ -1721,6 +1698,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     const ctx = await e2eSetup();
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
     const auth = await e2eAuthenticate(ctx);
     const res = await openFollow(ctx, auth);
     expect(res.status).toBe(200);
@@ -1744,6 +1722,7 @@ describe('streaming read — token lifecycle end to end (§11.2)', () => {
     });
     await e2eBind(ctx);
     await ctx.runAlarm();
+    await e2eRebuild(ctx);
     const auth = await e2eAuthenticate(ctx);
     expect(auth.serverPublicKey).toBe(server.publicB64);
     const client = await generatePair();

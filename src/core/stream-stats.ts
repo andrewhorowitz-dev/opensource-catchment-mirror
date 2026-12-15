@@ -39,6 +39,7 @@ export type StreamDoneBucket =
   | 'service-off'
   | 'key-rotated'
   | 'paused'
+  | 'mirror-incomplete'
   | 'error';
 
 /** Why a follow's reconnect offer was issued (§11.2). */
@@ -80,7 +81,7 @@ const STORAGE_KEY = 'cmStreamStats';
 function emptyPersistedFeedStats(): PersistedFeedStats {
   return {
     served: 0,
-    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, paused: 0, error: 0 },
+    done: { complete: 0, revoked: 0, 'service-off': 0, 'key-rotated': 0, paused: 0, 'mirror-incomplete': 0, error: 0 },
     reconnect: { bound: 0, 'token-expired': 0 },
   };
 }
@@ -134,6 +135,7 @@ function terminalBucket(event: StreamTerminalEvent): { kind: 'done'; bucket: Str
     case 'service-off':
     case 'key-rotated':
     case 'paused':
+    case 'mirror-incomplete':
       return { kind: 'done', bucket: event.reason };
     default:
       // 'error/<code>' — and anything unrecognized — groups as error.

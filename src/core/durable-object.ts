@@ -67,6 +67,7 @@ import { collationJitterMs, probeDueAt } from './collation.js';
 import { withPullDeadline } from './watchdog.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
+import { MirrorRebuild } from './rebuild.js';
 import { StreamReadService, type SessionEnding } from './stream-read.js';
 import {
   createReadEncryption,
@@ -133,6 +134,11 @@ class DOStorageAdapter implements KeyValueStorage {
   }
   async delete(key: string): Promise<boolean> {
     return this.storage.delete(key);
+  }
+  /** Key enumeration for the mirror store (§11.4): DO storage list, prefix-scoped. */
+  async listKeys(prefix: string): Promise<string[]> {
+    const entries = await this.storage.list({ prefix });
+    return [...entries.keys()];
   }
 }
 
@@ -441,17 +447,13 @@ export class AccountSyncDO implements DurableObject {
         }
     };
     this.readService = new ReadService({ coordinator: this.coordinator, fill });
+    // §11.4: the stream read is mirror-only. There is no durable
+    // tier and no Firestore read anywhere in the read path — the
+    // service sweeps the coordinator's mirror and answers
+    // incomplete coverage from mirror state (see stream-read.ts).
     this.streamReadService = new StreamReadService({
       coordinator: this.coordinator,
       fill,
-      // The tiered read's durable tier (§11.3): the stream
-      // consults Firestore only when the request's watermark
-      // sits below the buffer's coverage floor for the feed.
-      // The Object's own stores are the ingest bundle (reads
-      // are within its grant); the tenant store's list is the
-      // durable read path, unchanged.
-      durableRead: async (feed) =>
-        stores.tenantStore.listByAccount(this.tenantId, this.accountId, feed),
     });
     return {
       engine: this.engine,
@@ -544,6 +546,7 @@ export class AccountSyncDO implements DurableObject {
           | 'config-invalid'
           | 'ingestion-disabled'
           | 'paused-hard-failure'
+          | 'mirror-rebuild'
           | 'collating'
           | 'manual-hold'
           | 'no-notification';
@@ -575,6 +578,15 @@ export class AccountSyncDO implements DurableObject {
     // is the operator's manual action only).
     if ((await this.coordinator.getSyncPause()) !== null) {
       return { allowed: false, reason: 'paused-hard-failure', retryAt: null };
+    }
+    // The mirror rebuild (§11.4): while the operator rebuild
+    // owns the mirror, no pull runs — a pull would write
+    // through into a mirror being re-copied wholesale. The
+    // rebuild state IS the pause; it lifts when the rebuild
+    // verifies (or fails, leaving the failure on record for
+    // the operator).
+    if (await this.coordinator.rebuildActive()) {
+      return { allowed: false, reason: 'mirror-rebuild', retryAt: null };
     }
     const collation = await this.coordinator.collationGate();
     if (!collation.allowed) {
@@ -893,6 +905,12 @@ export class AccountSyncDO implements DurableObject {
               lastPullAt: collationState.lastPullAt ?? null,
               log: collationLog.slice(-10),
             },
+            // The mirror section (§11.4): per feed — item
+            // count, coverage start, last write-through, last
+            // rebuild, the verification verdict, backfill
+            // signals — plus the rebuild record. All of it is
+            // Object-held state; this probe reads no Firestore.
+            mirror: await this.coordinator.getMirrorView(),
             ...(recentTombstones.length > 0 ? { recentTombstones } : {}),
             ...(calendars !== undefined ? { calendars } : {}),
             ...(debug !== undefined ? { debug } : {}),
@@ -1308,6 +1326,48 @@ export class AccountSyncDO implements DurableObject {
             kind: 'sync-resume',
             resumed: cleared !== null,
             ...(cleared !== null ? { pause: cleared } : {}),
+          });
+        }
+        case '/mirror-rebuild': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action only — the Worker route that reaches
+          // this is operator-key gated, like /revoke (Security S2).
+          // The rebuild (§11.4): the ONLY Firestore item-read
+          // path left in the system. Each call begins a rebuild
+          // when none is in flight (a completed or failed one
+          // restarts) and advances it by one bounded pass; the
+          // operator repeats the call until `done` — progress is
+          // persisted, so a large tenant's rebuild is many small
+          // passes, never one unbounded sweep. While a rebuild
+          // is in flight the sync gate pauses the account.
+          const { stores } = this.wiring();
+          const rebuild = new MirrorRebuild({
+            coordinator: this.coordinator,
+            store: stores.tenantStore,
+            tenantId: this.tenantId,
+            accountId: this.accountId,
+          });
+          const existing = await this.coordinator.getRebuildState();
+          if (existing === null || existing.phase === 'complete' || existing.phase === 'failed') {
+            await rebuild.begin();
+          }
+          const result = await rebuild.advance();
+          return Response.json({
+            kind: 'mirror-rebuild',
+            rebuild: result.state,
+            copiedThisPass: result.copiedThisPass,
+            done: result.done,
+          });
+        }
+        case '/mirror-rebuild-status': {
+          if (request.method !== 'POST') return new Response('method not allowed', { status: 405 });
+          // Operator action only — same gating as /mirror-rebuild.
+          // The standing rebuild record plus the mirror view,
+          // both from Object state.
+          return Response.json({
+            kind: 'mirror-rebuild-status',
+            rebuild: await this.coordinator.getRebuildState(),
+            mirror: await this.coordinator.getMirrorView(),
           });
         }
         case '/schedule-reconciliation': {

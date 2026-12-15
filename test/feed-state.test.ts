@@ -29,7 +29,7 @@ import { describe, expect, it } from 'vitest';
 import { MemoryAuditLog } from '../src/auth/audit.js';
 import { GoogleOAuthClient, MemoryAccountRegistry } from '../src/auth/oauth.js';
 import { MemoryTokenRecordStore, TokenVault } from '../src/auth/token-vault.js';
-import { AccountCoordinator, MemoryStorage } from '../src/core/coordinator.js';
+import { AccountCoordinator, EMPTY_MIRROR_FEED_STATE, MemoryStorage } from '../src/core/coordinator.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { ReadService } from '../src/core/read.js';
 import { CALENDAR_SCOPES } from '../src/feeds/calendar/calendar.js';
@@ -324,10 +324,15 @@ describe('feed-state reads', () => {
   it('a fresh cached mail item is served in every mail state, with no Gmail call', async () => {
     for (const state of ['on', 'hold', 'off'] as const) {
       const h = await buildHarness({ CM_MAIL_STATE: state }, BOTH_SCOPES);
-      await h.coordinator.applyChange({
-        kind: 'create',
-        item: makeItem('mail', { id: 'm-cached', tenantId: TENANT, accountId: SUB }),
+      // §11.4: the read serves the mirror — seed it directly
+      // (the mirror is established; coverage from the epoch).
+      await h.coordinator.putMirrorState('mail', {
+        ...EMPTY_MIRROR_FEED_STATE,
+        coverageStart: 0,
       });
+      await h.coordinator.mirrorPut(
+        makeItem('mail', { id: 'm-cached', tenantId: TENANT, accountId: SUB }),
+      );
       await h.coordinator.recordSyncSuccess();
       const reader = new ReadService({
         coordinator: h.coordinator,
@@ -484,6 +489,13 @@ describe('feed-state transitions — push deliveries in mail off', () => {
       return this.map.delete(key);
     }
     async setAlarm(): Promise<void> {}
+    async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+      const out = new Map<string, unknown>();
+      for (const [k, v] of this.map) {
+        if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
+      }
+      return out;
+    }
     async getAlarm(): Promise<number | null> {
       return null;
     }

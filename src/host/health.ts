@@ -19,14 +19,14 @@
 
 import { computeFreshness, type FreshnessVerdict } from '../core/freshness.js';
 import type {
-  BufferStatsView,
+  BufferStatsView, MirrorView,
   CollationLogEntry,
   SyncPauseState,
   TombstoneRecord,
   UsageView,
 } from '../core/coordinator.js';
 
-export type { BufferStatsView, SyncPauseState, UsageView } from '../core/coordinator.js';
+export type { BufferStatsView, MirrorView, SyncPauseState, UsageView } from '../core/coordinator.js';
 import type { AccountStreamStats } from '../core/stream-stats.js';
 import type { PullGateView } from '../core/pull-gate.js';
 
@@ -126,6 +126,14 @@ export interface AccountHealth {
    * is the buffer's justification, readable at a glance.
    */
   bufferStats?: BufferStatsView;
+  /**
+   * The mirror section (§11.4) — present when the probe reports
+   * it: per feed, what the Durable Object mirror holds (item
+   * count, coverage start, last write-through, last rebuild,
+   * the verification verdict, backfill signals) plus the
+   * rebuild record. Read from Object state only.
+   */
+  mirror?: MirrorView;
   /**
    * The account's per-feed pull-gate records (Dec 15, 2026) —
    * present when the probe reports them: per feed, the last
@@ -294,6 +302,7 @@ export interface HealthDeps {
     pause?: SyncPauseState | null;
     usage?: UsageView;
     bufferStats?: BufferStatsView;
+    mirror?: MirrorView;
     pulls?: PullGateView;
     config?: AccountConfigHealth;
     feeds?: { mail: EffectiveFeedState; calendar: EffectiveFeedState };
@@ -338,6 +347,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         ...(probeResult.pause ? { pause: probeResult.pause } : {}),
         ...(probeResult.usage !== undefined ? { usage: probeResult.usage } : {}),
         ...(probeResult.bufferStats !== undefined ? { bufferStats: probeResult.bufferStats } : {}),
+        ...(probeResult.mirror !== undefined ? { mirror: probeResult.mirror } : {}),
         ...(probeResult.pulls !== undefined ? { pulls: probeResult.pulls } : {}),
         ...(probeResult.config !== undefined ? { config: probeResult.config } : {}),
         ...(probeResult.feeds !== undefined ? { feeds: probeResult.feeds } : {}),

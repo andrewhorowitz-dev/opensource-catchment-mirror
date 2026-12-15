@@ -188,23 +188,30 @@ describe('Durable Object whole-pull watchdog', () => {
   );
 
   it(
-    'a hanging read fill expires as a recorded TimeoutError instead of hanging the read',
+    'a hanging stream fill expires as a recorded TimeoutError instead of hanging the stream (§11.4: the fill lives on the stream path)',
     async () => {
       const { instance } = await makeHangingDO();
 
+      // Establish the (empty) mirror so the stream reaches its
+      // fill discipline instead of answering mirror-incomplete.
+      const rebuild = await instance.fetch(
+        new Request('https://do/mirror-rebuild', { method: 'POST' }),
+      );
+      expect(rebuild.status).toBe(200);
+
       const res = await instance.fetch(
-        new Request('https://do/read', {
+        new Request('https://do/read/stream', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ feed: 'mail' }),
+          body: JSON.stringify({ feed: 'mail', since: 0 }),
         }),
       );
 
-      // The read contract collapses a fill failure into its
-      // error answer — again, the point is that it answers.
+      // The stream collapses a fill failure into its terminal
+      // error event — again, the point is that it answers.
       expect(res.status).toBe(200);
-      const body = (await res.json()) as { kind: string };
-      expect(body.kind).toBe('error');
+      const text = await res.text();
+      expect(text).toContain('error');
       const health = await doHealth(instance);
       expect(health.consecutiveFailures).toBeGreaterThanOrEqual(1);
       expect(health.lastSyncError?.class).toBe('TimeoutError');
