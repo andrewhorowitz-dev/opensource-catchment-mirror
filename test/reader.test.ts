@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryAuditLog } from '../src/auth/audit.js';
-import { DEFAULT_COLLATION_POLICY } from '../src/core/collation.js';
-import { DEFAULT_DEBUG_AUTO_POLICY, DEFAULT_RECENT_BUFFER_POLICY } from '../src/core/coordinator.js';
 import type { CollectorConfig } from '../src/host/config.js';
 import { handleAuthenticate, handleRead, handleReadStream } from '../src/host/reader.js';
 import {
@@ -12,49 +10,12 @@ import {
   startClientSession,
 } from '../src/host/client-tokens.js';
 import { issueReaderKey, MemoryReaderKeyStore, resolveReaderKey } from '../src/host/reader-keys.js';
+import { makeTestConfig } from './helpers.js';
 
 const TENANT = 'andrew';
 
 function cfg(ingestionEnabled = true): CollectorConfig {
-  return {
-    tenantId: TENANT,
-    projectNumber: '433340300416',
-    projectId: 'catchment-mirror-test',
-    oauthClientId: 'client',
-    topicId: 'cm-gmail-events',
-    firestoreLocation: 'nam5',
-    hostname: 'collector.invalid',
-    serviceAccounts: {
-      ingestWriter: 'cm-ingest-writer@x.iam.gserviceaccount.com',
-      reader: 'cm-reader@x.iam.gserviceaccount.com',
-      pubsubPush: 'cm-pubsub-push@x.iam.gserviceaccount.com',
-    },
-    ingestionEnabled,
-    mailState: 'on',
-    calendarState: 'off',
-    knownEmails: [],
-    accountFeeds: new Map(),
-    accountFeedsIssues: [],
-    collation: DEFAULT_COLLATION_POLICY,
-    debugAuto: DEFAULT_DEBUG_AUTO_POLICY,
-    recentBuffer: DEFAULT_RECENT_BUFFER_POLICY,
-    cursorMaxAgeMs: 60 * 60 * 1000,
-    pullBatchSize: 50,
-    pullMaxRecords: 150,
-    pullSubBatchPauseMs: 1000,
-    httpTimeoutMs: 10_000,
-    mailRetentionMs: 30 * 24 * 60 * 60 * 1000,
-    calendarRetentionMs: 7 * 24 * 60 * 60 * 1000,
-    calendarWindowBackMs: 30 * 24 * 60 * 60 * 1000,
-    calendarPassMaxCalendars: 5,
-    calendarFillPageBudget: 4,
-    calendarWindowForwardMs: 30 * 24 * 60 * 60 * 1000,
-    calendarExcludeNames: [],
-    calendarNoPushNames: [],
-    clientTokenTtlMs: 60 * 60 * 1000,
-    logLevel: 'info',
-    usageBudget: { dailyReads: 50_000, dailyWrites: 20_000 },
-  };
+  return makeTestConfig({ ingestionEnabled });
 }
 
 function readRequest(cred?: { token: string; clientId: string }): Request {

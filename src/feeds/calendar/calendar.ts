@@ -223,9 +223,12 @@ export const CHANNEL_RENEWAL_MARGIN_MS = 7 * 24 * 60 * 60 * 1000;
  * stops — the rotation cursor carries the frontier to the
  * next pass. The host configures it via
  * CM_CALENDAR_PASS_MAX_CALENDARS; absent configuration, this
- * default is the bound, so no pass is ever unbounded.
+ * default is the bound, so no pass is ever unbounded. The
+ * default is deliberately small — the pace arithmetic (and
+ * how to slow the backfill further via the vars) is in
+ * spec §3.2's bounded-passes note.
  */
-export const CALENDAR_PASS_MAX_CALENDARS_DEFAULT = 5;
+export const CALENDAR_PASS_MAX_CALENDARS_DEFAULT = 2;
 
 /**
  * The default per-calendar page budget (Dec 15, 2026, §3.2):
@@ -233,9 +236,10 @@ export const CALENDAR_PASS_MAX_CALENDARS_DEFAULT = 5;
  * a single calendar's fill before moving on, leaving the
  * frontier persisted for the next pass. The host configures
  * it via CM_CALENDAR_FILL_PAGE_BUDGET; absent configuration,
- * this default is the bound.
+ * this default is the bound. The two defaults are a pair,
+ * chosen together against the daily Firestore budget (§3.2).
  */
-export const CALENDAR_FILL_PAGE_BUDGET_DEFAULT = 4;
+export const CALENDAR_FILL_PAGE_BUDGET_DEFAULT = 2;
 
 /** The cache key for one event: event IDs are unique per calendar only, so the key is composite. */
 export function calendarItemId(calendarId: string, eventId: string): string {

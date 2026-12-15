@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { InviteCodec, type GoogleOAuthHttp } from '../src/auth/oauth.js';
 import { base64UrlDecode, base64UrlEncode } from '../src/auth/crypto.js';
-import { DEFAULT_COLLATION_POLICY } from '../src/core/collation.js';
-import { DEFAULT_DEBUG_AUTO_POLICY, DEFAULT_RECENT_BUFFER_POLICY } from '../src/core/coordinator.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import {
   createReadEncryption,
@@ -24,7 +22,7 @@ import {
 import { issueReaderKey, MemoryReaderKeyStore } from '../src/host/reader-keys.js';
 import { createCollectorWorker } from '../src/host/worker.js';
 import { createMemoryStores, type MemoryStores } from '../src/store/memory.js';
-import { makeItem, NOW } from './helpers.js';
+import { makeItem, makeTestConfig, NOW } from './helpers.js';
 
 /**
  * The consumer side of the §11.2 key agreement, implemented here
@@ -499,45 +497,7 @@ describe('read encryption — stored pair (§11.2)', () => {
 const TENANT = 'andrew';
 
 function cfg(): CollectorConfig {
-  return {
-    tenantId: TENANT,
-    projectNumber: '433340300416',
-    projectId: 'catchment-mirror-test',
-    oauthClientId: 'client',
-    topicId: 'cm-gmail-events',
-    firestoreLocation: 'nam5',
-    hostname: 'collector.invalid',
-    serviceAccounts: {
-      ingestWriter: 'cm-ingest-writer@x.iam.gserviceaccount.com',
-      reader: 'cm-reader@x.iam.gserviceaccount.com',
-      pubsubPush: 'cm-pubsub-push@x.iam.gserviceaccount.com',
-    },
-    ingestionEnabled: true,
-    mailState: 'on',
-    calendarState: 'off',
-    knownEmails: [],
-    accountFeeds: new Map(),
-    accountFeedsIssues: [],
-    collation: DEFAULT_COLLATION_POLICY,
-    debugAuto: DEFAULT_DEBUG_AUTO_POLICY,
-    recentBuffer: DEFAULT_RECENT_BUFFER_POLICY,
-    cursorMaxAgeMs: 60 * 60 * 1000,
-    pullBatchSize: 50,
-    pullMaxRecords: 150,
-    pullSubBatchPauseMs: 1000,
-    httpTimeoutMs: 10_000,
-    mailRetentionMs: 30 * 24 * 60 * 60 * 1000,
-    calendarRetentionMs: 7 * 24 * 60 * 60 * 1000,
-    calendarWindowBackMs: 30 * 24 * 60 * 60 * 1000,
-    calendarPassMaxCalendars: 5,
-    calendarFillPageBudget: 4,
-    calendarWindowForwardMs: 30 * 24 * 60 * 60 * 1000,
-    calendarExcludeNames: [],
-    calendarNoPushNames: [],
-    clientTokenTtlMs: 60 * 60 * 1000,
-    logLevel: 'info',
-    usageBudget: { dailyReads: 50_000, dailyWrites: 20_000 },
-  };
+  return makeTestConfig();
 }
 
 const SSE_BODY = 'event: done\ndata: {"kind":"done","watermark":5}\n\n';

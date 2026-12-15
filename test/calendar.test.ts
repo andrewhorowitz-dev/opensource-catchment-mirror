@@ -52,7 +52,7 @@ function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
 
 function makeModule(
   client: CalendarClient,
-  extra: { excludedCalendarNames?: string[]; noPushCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number; feedState?: 'on' | 'hold' | 'off' } = {},
+  extra: { excludedCalendarNames?: string[]; noPushCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number; feedState?: 'on' | 'hold' | 'off'; passMaxCalendars?: number } = {},
 ) {
   const store = new InMemoryTenantStore();
   const stateStore = new InMemoryCalendarStateStore();
@@ -68,6 +68,7 @@ function makeModule(
     ...(extra.windowBackMs !== undefined ? { windowBackMs: extra.windowBackMs } : {}),
     ...(extra.windowForwardMs !== undefined ? { windowForwardMs: extra.windowForwardMs } : {}),
     ...(extra.feedState ? { feedState: extra.feedState } : {}),
+    ...(extra.passMaxCalendars !== undefined ? { passMaxCalendars: extra.passMaxCalendars } : {}),
   });
   return { mod, store, stateStore };
 }
@@ -204,7 +205,7 @@ describe('calendar selection (Dec 15, 2026)', () => {
 
   it('selects every calendar on the list, read-only reference calendars included', async () => {
     const synced: string[] = [];
-    const { mod } = makeModule(richClient(synced));
+    const { mod } = makeModule(richClient(synced), { passMaxCalendars: 99 });
     const outcome = await mod.syncAccount(CTX);
     expect(synced.sort()).toEqual(ALL_IDS);
     expect(outcome.selectionWarnings).toBeUndefined();
@@ -212,7 +213,7 @@ describe('calendar selection (Dec 15, 2026)', () => {
 
   it('an exclusion by name removes the named calendar', async () => {
     const synced: string[] = [];
-    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['Family'] });
+    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['Family'], passMaxCalendars: 99 });
     const outcome = await mod.syncAccount(CTX);
     expect(synced.sort()).toEqual(['cal-bands', 'cal-holidays', 'cal-primary', 'cal-shared']);
     expect(outcome.selectionWarnings).toBeUndefined();
@@ -220,7 +221,7 @@ describe('calendar selection (Dec 15, 2026)', () => {
 
   it('exclusion names match trimmed and case-insensitively', async () => {
     const synced: string[] = [];
-    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: [' family '] });
+    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: [' family '], passMaxCalendars: 99 });
     await mod.syncAccount(CTX);
     expect(synced.sort()).toEqual(['cal-bands', 'cal-holidays', 'cal-primary', 'cal-shared']);
   });
@@ -237,7 +238,7 @@ describe('calendar selection (Dec 15, 2026)', () => {
 
   it('an exclusion by name removes a read-only reference calendar too', async () => {
     const synced: string[] = [];
-    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['WOHS Bands'] });
+    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['WOHS Bands'], passMaxCalendars: 99 });
     const outcome = await mod.syncAccount(CTX);
     expect(synced.sort()).toEqual(['cal-family', 'cal-holidays', 'cal-primary', 'cal-shared']);
     expect(outcome.selectionWarnings).toBeUndefined();
