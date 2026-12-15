@@ -92,8 +92,8 @@ function makeCalendarFetch() {
     if (url.includes('/calendarList')) {
       return json({
         items: [
-          { id: PRIMARY, primary: true, summary: 'Main' },
-          { id: EXTRA, primary: false, summary: 'Extra' },
+          { id: PRIMARY, primary: true, summary: 'Main', accessRole: 'owner' },
+          { id: EXTRA, primary: false, summary: 'Extra', accessRole: 'owner' },
         ],
       });
     }
@@ -380,6 +380,23 @@ describe('window-widening catch-up', () => {
     ]);
     const after = await w.calendarStateStore.getCalendarState(TENANT, SUB, PRIMARY);
     expect(after?.syncToken).toBe(`itok(wtok-${PRIMARY}-2)`);
+  });
+});
+
+describe('calendar coverage (health surface, Dec 15, 2026)', () => {
+  it('reports every calendar with its effective status from the live list and config', async () => {
+    const w = await makeWorld();
+    const engine = await w.buildEngine({});
+    const coverage = await engine.calendarCoverage();
+    expect(coverage?.calendars).toEqual([
+      { calendarId: PRIMARY, name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored' },
+      { calendarId: EXTRA, name: 'Extra', accessRole: 'owner', primary: false, status: 'mirrored' },
+    ]);
+    expect(coverage?.warnings).toEqual([]);
+    const excluding = await w.buildEngine({ CM_CALENDAR_EXCLUDE_NAMES: 'Extra' });
+    const trimmed = await excluding.calendarCoverage();
+    expect(trimmed?.calendars.find((c) => c.calendarId === EXTRA)?.status).toBe('excluded');
+    expect(trimmed?.calendars.find((c) => c.calendarId === PRIMARY)?.status).toBe('mirrored');
   });
 });
 

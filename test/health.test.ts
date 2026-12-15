@@ -21,6 +21,16 @@ async function registryWithBoundAccount() {
 function probeWith(extra: {
   recentTombstones?: { id: string; at: number }[];
   lastSyncError?: { class: string; code?: string; at: number } | null;
+  calendars?: {
+    calendars: {
+      calendarId: string;
+      name: string | null;
+      accessRole: string | null;
+      primary: boolean;
+      status: 'mirrored' | 'excluded';
+    }[];
+    warnings: { kind: 'exclusion-unmatched'; name: string }[];
+  };
 }) {
   return async () => ({
     freshness: FRESH,
@@ -65,6 +75,40 @@ describe('buildHealth tombstone pass-through', () => {
       probe: probeWith({ recentTombstones: [] }),
     });
     expect(health.accounts[0]).not.toHaveProperty('recentTombstones');
+  });
+});
+
+describe('buildHealth calendar coverage pass-through (Dec 15, 2026)', () => {
+  const COVERAGE = {
+    calendars: [
+      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored' as const },
+      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded' as const },
+    ],
+    warnings: [{ kind: 'exclusion-unmatched' as const, name: 'Nope' }],
+  };
+
+  it("surfaces the probe's calendar coverage on the account's health", async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: probeWith({ calendars: COVERAGE }),
+    });
+    expect(health.accounts).toHaveLength(1);
+    expect(health.accounts[0]!.calendars).toEqual(COVERAGE);
+  });
+
+  it('omits calendars when the probe reports none', async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      probe: probeWith({}),
+    });
+    expect(health.accounts).toHaveLength(1);
+    expect(health.accounts[0]).not.toHaveProperty('calendars');
   });
 });
 
