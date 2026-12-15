@@ -54,6 +54,7 @@ export function makeTestConfig(overrides: Partial<CollectorConfig> = {}): Collec
     pullMaxRecords: 150,
     pullSubBatchPauseMs: 1000,
     httpTimeoutMs: 10_000,
+    pullDeadlineMs: 600_000,
     mailRetentionMs: 30 * 24 * 60 * 60 * 1000,
     calendarRetentionMs: 7 * 24 * 60 * 60 * 1000,
     calendarWindowBackMs: 30 * 24 * 60 * 60 * 1000,

@@ -64,6 +64,7 @@ import {
   type KeyValueStorage,
 } from './coordinator.js';
 import { collationJitterMs, probeDueAt } from './collation.js';
+import { withPullDeadline } from './watchdog.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
 import { StreamReadService, type SessionEnding } from './stream-read.js';
@@ -388,10 +389,18 @@ export class AccountSyncDO implements DurableObject {
           // a calendar read fills the calendar cache, a mail read
           // fills mail. A feed with no pull wired returns without
           // work — the read serves whatever the cache holds.
+          // The fill is a pull, so the whole-pull watchdog bounds
+          // it (§10.4): a never-settling fill expires as a
+          // TimeoutError and is recorded by the catch below
+          // exactly like any other fill failure, instead of
+          // hanging the read behind it.
           if (feed === 'calendar') {
-            await this.engine?.syncCalendar();
+            await withPullDeadline(
+              Promise.resolve(this.engine?.syncCalendar()),
+              cfg.pullDeadlineMs,
+            );
           } else if (feed === 'mail') {
-            await this.engine?.syncMail();
+            await withPullDeadline(Promise.resolve(this.engine?.syncMail()), cfg.pullDeadlineMs);
           }
         } catch (err) {
           // A failed fill IS a failed sync: record it in the health
@@ -626,16 +635,23 @@ export class AccountSyncDO implements DurableObject {
    * lost to any one-off) sits dormant forever while health and
    * reads keep answering: nothing in those paths ever re-arms
    * it. Every fetch therefore checks the actual
-   * alarm: when none is set, or the one set is later than the
-   * collation schedule allows (a legacy hourly arm from before
-   * the scheduler), the timer is (re)armed at the collation
-   * time, and the alarm's finally perpetuates it from there.
-   * An alarm the scheduler itself set is never moved — the
-   * comparison tolerates one full jitter span, which covers the
-   * fresh jitter sample in the desired time. Revoked accounts
-   * and a disabled ingestion switch are left alone: the former
-   * are frozen (§9.4), and the latter re-arms on the first
-   * fetch after the switch flips back on.
+   * alarm: when none is set, when the one set is PAST-DUE (at
+   * or before now — the fire it named evidently never ran, or
+   * ran and its re-arm never landed, and a stored past time is
+   * never re-delivered on its own), or when the one set is
+   * later than the collation schedule allows (a legacy hourly
+   * arm from before the scheduler), the timer is (re)armed at
+   * the collation time, and the alarm's finally perpetuates it
+   * from there. The past-due case is the Dec 15, 2026 blind
+   * spot: this heal previously only moved a stored alarm that
+   * was LATER than desired, so an account whose alarm had been
+   * consumed with no re-arm sat frozen while fetches kept
+   * passing the heal by. An alarm the scheduler itself set is
+   * never moved — the comparison tolerates one full jitter
+   * span, which covers the fresh jitter sample in the desired
+   * time. Revoked accounts and a disabled ingestion switch are
+   * left alone: the former are frozen (§9.4), and the latter
+   * re-arms on the first fetch after the switch flips back on.
    */
   private async ensureCollationAlarm(): Promise<void> {
     try {
@@ -644,7 +660,11 @@ export class AccountSyncDO implements DurableObject {
       if (await this.coordinator.isRevoked()) return;
       const desired = await this.collationAlarmTime();
       const current = await this.state.storage.getAlarm();
-      if (current === null || current > desired + cfg.collation.jitterMaxMs) {
+      if (
+        current === null ||
+        current <= Date.now() ||
+        current > desired + cfg.collation.jitterMaxMs
+      ) {
         await this.state.storage.setAlarm(desired);
       }
     } catch {
@@ -923,6 +943,13 @@ export class AccountSyncDO implements DurableObject {
             }
           }
           const { engine, stores } = this.wiring();
+          // The pull-shaped legs run under the whole-pull
+          // watchdog (§10.4): a never-settling leg expires as a
+          // TimeoutError and is recorded by the catch below,
+          // instead of holding this route — and the Object —
+          // open forever. The watch legs are not pulls and stay
+          // unbounded here, as in the alarm.
+          const pullDeadlineMs = configFromEnv(this.env).pullDeadlineMs;
           try {
             switch (body.kind) {
               case 'stop-watch':
@@ -936,12 +963,12 @@ export class AccountSyncDO implements DurableObject {
                 await engine.ensureCalendarChannels();
                 return Response.json({ ok: true, kind: 'renew-calendar-channels' });
               case 'sync-calendar': {
-                const summary = await engine.syncCalendar();
+                const summary = await withPullDeadline(engine.syncCalendar(), pullDeadlineMs);
                 await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'sync-calendar', ...summary });
               }
               case 'reconcile': {
-                const summary = await engine.reconcile();
+                const summary = await withPullDeadline(engine.reconcile(), pullDeadlineMs);
                 await this.coordinator.markReconciled();
                 await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'reconcile', ...summary });
@@ -953,7 +980,7 @@ export class AccountSyncDO implements DurableObject {
                 return Response.json({ ok: true, kind: 'purge', purged });
               }
               default: {
-                const summary = await engine.syncMail();
+                const summary = await withPullDeadline(engine.syncMail(), pullDeadlineMs);
                 await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'sync', ...summary });
               }
@@ -1381,13 +1408,21 @@ export class AccountSyncDO implements DurableObject {
       // once through recordFailure (token death still stops the
       // fire); the calendar module itself never records, so no
       // failure is double-counted.
+      // Each leg runs under the whole-pull watchdog (§10.4): a
+      // leg that never settles expires at the deadline as a
+      // TimeoutError, is recorded through recordFailure like any
+      // other leg failure (transient — the window steps, the
+      // cadence backs off), and the fire completes so the
+      // finally re-arms. Before the watchdog, one parked leg
+      // froze the whole account for ~1 hour with no failure on
+      // record (Dec 15, 2026).
       try {
-        await engine.syncMail();
+        await withPullDeadline(engine.syncMail(), cfg.pullDeadlineMs);
       } catch (err) {
         if (await recordFailure(err)) return;
       }
       try {
-        await engine.syncCalendar();
+        await withPullDeadline(engine.syncCalendar(), cfg.pullDeadlineMs);
       } catch (err) {
         await recordFailure(err);
       }

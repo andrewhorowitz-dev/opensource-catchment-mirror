@@ -45,6 +45,7 @@ import {
   RETENTION_DEFAULTS_MS,
 } from '../core/retention.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
+import { DEFAULT_PULL_DEADLINE_MS } from '../core/watchdog.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
 import {
   CALENDAR_FILL_PAGE_BUDGET_DEFAULT,
@@ -251,6 +252,19 @@ export interface CollectorConfig {
    */
   httpTimeoutMs: number;
   /**
+   * The whole-pull deadline (Dec 15, 2026, §10.4) in
+   * milliseconds: the watchdog bound on one pull-shaped leg —
+   * the collation alarm's sync legs, the /sync route's engine
+   * legs, and the reader read-fills (src/core/watchdog.ts). The
+   * per-call timeout above bounds each call; this bounds the
+   * leg as a whole, so a never-settling step anywhere in a pull
+   * surfaces as a recorded TimeoutError failure instead of
+   * freezing the account's Object. From
+   * CM_PULL_DEADLINE_SECONDS; falls back to the designed
+   * 10-minute default when absent or unparseable.
+   */
+  pullDeadlineMs: number;
+  /**
    * Mail retention (spec §13.2) in milliseconds: cached mail is
    * trimmed once it is this old. From CM_MAIL_RETENTION_DAYS
    * (whole days); falls back to the ruled 30-day module default
@@ -438,6 +452,13 @@ export interface CollectorEnv extends Record<string, unknown> {
    * default when absent or unparseable; parsing never throws.
    */
   CM_HTTP_TIMEOUT_SECONDS?: string;
+  /**
+   * Whole-pull deadline in SECONDS (Dec 15, 2026, §10.4) — a
+   * plain var, never a secret. The watchdog bound on one
+   * pull-shaped leg; falls back to the designed 10-minute
+   * default when absent or unparseable; parsing never throws.
+   */
+  CM_PULL_DEADLINE_SECONDS?: string;
   /**
    * Mail retention in whole DAYS (spec §13.2) — a plain var, never
    * a secret. Falls back to the ruled 30-day default when absent
@@ -859,6 +880,7 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     pullMaxRecords: parseBoundedInt(env.CM_PULL_MAX_RECORDS, DEFAULT_PULL_MAX_RECORDS, 1),
     pullSubBatchPauseMs: secondsVar(env.CM_PULL_SUBBATCH_PAUSE_SECONDS, DEFAULT_PULL_SUBBATCH_PAUSE_MS),
     httpTimeoutMs: secondsVar(env.CM_HTTP_TIMEOUT_SECONDS, DEFAULT_HTTP_TIMEOUT_MS, 1),
+    pullDeadlineMs: secondsVar(env.CM_PULL_DEADLINE_SECONDS, DEFAULT_PULL_DEADLINE_MS, 1),
     mailRetentionMs:
       parseBoundedInt(env.CM_MAIL_RETENTION_DAYS, MAIL_RETENTION_DEFAULT_MS / DAY_MS, 1) * DAY_MS,
     calendarRetentionMs:
@@ -1002,6 +1024,7 @@ export function configFingerprint(cfg: CollectorConfig): string {
     cfg.pullMaxRecords,
     cfg.pullSubBatchPauseMs,
     cfg.httpTimeoutMs,
+    cfg.pullDeadlineMs,
     cfg.mailRetentionMs,
     cfg.calendarRetentionMs,
     cfg.calendarWindowBackMs,
@@ -1150,6 +1173,12 @@ export function validateConfig(
     hard.push({
       invariant: 'feature_has_prerequisites',
       detail: 'the per-call HTTP timeout is not positive: no external call could ever run',
+    });
+  }
+  if (cfg.pullDeadlineMs <= 0) {
+    hard.push({
+      invariant: 'feature_has_prerequisites',
+      detail: 'the whole-pull deadline is not positive: every pull would expire before it could run',
     });
   }
 
