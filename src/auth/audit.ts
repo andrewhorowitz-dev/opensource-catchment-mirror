@@ -23,6 +23,7 @@ export type AuditEventType =
   | 'purge-complete'
   | 'rebaseline'
   | 'calendar-probe'
+  | 'calendar-selection-warning'
   | 'client-session-claim'
   | 'unknown-user-detected';
 

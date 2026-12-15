@@ -31,6 +31,7 @@ import {
   CALENDAR_SCOPES,
   CALENDAR_WINDOW_EDGE_DEFAULT_MS,
   CalendarModule,
+  type CalendarSelectionWarning,
   type CalendarSyncOutcome,
 } from '../feeds/calendar/calendar.js';
 import { RestGmailClient } from '../google/gmail-rest.js';
@@ -165,7 +166,7 @@ export function buildAccountEngine(deps: {
     store: stores.tenantStore,
     stateStore: stores.calendarStateStore,
     coordinator,
-    extraCalendarIds: cfg.calendarIds,
+    excludedCalendarNames: cfg.calendarExcludeNames,
     windowBackMs: cfg.calendarWindowBackMs,
     windowForwardMs: cfg.calendarWindowForwardMs,
   });
@@ -208,6 +209,34 @@ export function buildAccountEngine(deps: {
     }
   }
 
+  /**
+   * Audit-log a calendar pass's selection warnings (§8.3
+   * pattern, Dec 15, 2026): a configured exclusion name that
+   * resolved to no writable calendar, or one that named the
+   * primary and was ignored. Identifiers and facts only — the
+   * name is the operator's own configuration value.
+   */
+  async function auditCalendarSelectionWarnings(
+    warnings: CalendarSelectionWarning[] | undefined,
+  ): Promise<void> {
+    for (const warning of warnings ?? []) {
+      await stores.audit.append({
+        type: 'calendar-selection-warning',
+        tenantId,
+        accountId,
+        at: Date.now(),
+        detail: {
+          feed: 'calendar',
+          warning: warning.kind,
+          name: warning.name,
+          ...(warning.kind === 'primary-exclusion-ignored'
+            ? { calendarId: warning.calendarId }
+            : {}),
+        },
+      });
+    }
+  }
+
   /** Run the calendar sync and audit-log its rebaselines (§8.3). */
   async function runCalendarSync(): Promise<{
     upserted: number;
@@ -217,6 +246,7 @@ export function buildAccountEngine(deps: {
   }> {
     const outcome = await calendar.syncAccount(ctx);
     await auditCalendarRebaselines(outcome);
+    await auditCalendarSelectionWarnings(outcome.selectionWarnings);
     return outcome.result;
   }
 
@@ -343,7 +373,8 @@ export function buildAccountEngine(deps: {
       // hold→on its incremental catch-up from the same call.
       // Channels register once the sync lands.
       syncResult = await runCalendarSync();
-      await calendar.ensureChannels(ctx, calendarWebhookAddress(cfg));
+      const channels = await calendar.ensureChannels(ctx, calendarWebhookAddress(cfg));
+      await auditCalendarSelectionWarnings(channels.selectionWarnings);
     } else if (configured === 'off') {
       // Into 'off': actively stop the channels, but keep the
       // stored sync state — a later 'on' resumes from the kept
@@ -484,7 +515,8 @@ export function buildAccountEngine(deps: {
       // within the hour even when no notification drives a sync
       // first. The applied record makes a repeat check a no-op.
       await applyCalendarWindowCatchup();
-      await calendar.ensureChannels(ctx, calendarWebhookAddress(cfg));
+      const channels = await calendar.ensureChannels(ctx, calendarWebhookAddress(cfg));
+      await auditCalendarSelectionWarnings(channels.selectionWarnings);
     },
     async stopCalendarChannels() {
       await calendar.stopChannels(ctx);

@@ -40,8 +40,8 @@ function ev(id: string, calendarId: string, overrides: Partial<CalendarEvent> = 
 function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
   return {
     calendarList: async () => [
-      { id: 'cal-primary', primary: true },
-      { id: 'cal-other', primary: false },
+      { id: 'cal-primary', primary: true, summary: 'Main', accessRole: 'owner' },
+      { id: 'cal-other', primary: false, summary: 'Reference', accessRole: 'reader' },
     ],
     eventsList: async () => ({ events: [], nextSyncToken: 'tok-next' }),
     eventsListWindow: async () => ({ events: [], nextSyncToken: 'tok-window' }),
@@ -53,7 +53,7 @@ function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
 
 function makeModule(
   client: CalendarClient,
-  extra: { extraCalendarIds?: string[]; windowBackMs?: number; windowForwardMs?: number } = {},
+  extra: { excludedCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number } = {},
 ) {
   const store = new InMemoryTenantStore();
   const stateStore = new InMemoryCalendarStateStore();
@@ -64,7 +64,7 @@ function makeModule(
     coordinator: coordinator(),
     now: () => NOW,
     newChannelId: () => 'chan-fixed',
-    ...(extra.extraCalendarIds ? { extraCalendarIds: extra.extraCalendarIds } : {}),
+    ...(extra.excludedCalendarNames ? { excludedCalendarNames: extra.excludedCalendarNames } : {}),
     ...(extra.windowBackMs !== undefined ? { windowBackMs: extra.windowBackMs } : {}),
     ...(extra.windowForwardMs !== undefined ? { windowForwardMs: extra.windowForwardMs } : {}),
   });
@@ -164,34 +164,108 @@ describe('calendar module sync', () => {
     expect(state?.syncToken).toBe('tok-2');
   });
 
-  it('syncs only the primary calendar plus configured extras', async () => {
-    const listed: string[] = [];
-    const client = stubClient({
-      eventsListWindow: async (calendarId) => {
-        listed.push(calendarId);
-        return { events: [], nextSyncToken: 't' };
-      },
-    });
-    const { mod } = makeModule(client, { extraCalendarIds: ['cal-other'] });
-    await mod.syncAccount(CTX);
-    expect(listed.sort()).toEqual(['cal-other', 'cal-primary']);
-
-    const primaryOnly = makeModule(client);
-    listed.length = 0;
-    await primaryOnly.mod.syncAccount(CTX);
-    expect(listed).toEqual(['cal-primary']);
-  });
-
   it('one calendar failing does not stop the others, and the failure still surfaces', async () => {
     const client = stubClient({
+      calendarList: async () => [
+        { id: 'cal-primary', primary: true, summary: 'Main', accessRole: 'owner' },
+        { id: 'cal-other', primary: false, summary: 'Other', accessRole: 'owner' },
+      ],
       eventsListWindow: async (calendarId) => {
         if (calendarId === 'cal-primary') throw new Error('primary exploded');
         return { events: [ev('e9', calendarId)], nextSyncToken: 't' };
       },
     });
-    const { mod, store } = makeModule(client, { extraCalendarIds: ['cal-other'] });
+    const { mod, store } = makeModule(client);
     await expect(mod.syncAccount(CTX)).rejects.toThrow('primary exploded');
     expect(await store.getItem('tenant-1', 'calendar', 'cal-other:e9')).toBeDefined();
+  });
+});
+
+describe('calendar selection (Dec 15, 2026)', () => {
+  const RICH_LIST = [
+    { id: 'cal-primary', primary: true, summary: 'Main', accessRole: 'owner' },
+    { id: 'cal-family', primary: false, summary: 'Family', accessRole: 'owner' },
+    { id: 'cal-shared', primary: false, summary: 'Shared', accessRole: 'writer' },
+    { id: 'cal-bands', primary: false, summary: 'WOHS Bands', accessRole: 'reader' },
+    { id: 'cal-holidays', primary: false, summary: 'Holidays', accessRole: 'freeBusyReader' },
+  ];
+
+  function richClient(synced: string[]) {
+    return stubClient({
+      calendarList: async () => RICH_LIST,
+      eventsListWindow: async (calendarId) => {
+        synced.push(calendarId);
+        return { events: [], nextSyncToken: 't' };
+      },
+    });
+  }
+
+  it('selects the primary and every writable calendar, and never a read-only one', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(richClient(synced));
+    const outcome = await mod.syncAccount(CTX);
+    expect(synced.sort()).toEqual(['cal-family', 'cal-primary', 'cal-shared']);
+    expect(outcome.selectionWarnings).toBeUndefined();
+  });
+
+  it('an exclusion by name removes the named writable calendar', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['Family'] });
+    const outcome = await mod.syncAccount(CTX);
+    expect(synced.sort()).toEqual(['cal-primary', 'cal-shared']);
+    expect(outcome.selectionWarnings).toBeUndefined();
+  });
+
+  it('exclusion names match trimmed and case-insensitively', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: [' family '] });
+    await mod.syncAccount(CTX);
+    expect(synced.sort()).toEqual(['cal-primary', 'cal-shared']);
+  });
+
+  it('naming the primary in the exclusions is ignored, and the guard reports itself', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['Main'] });
+    const outcome = await mod.syncAccount(CTX);
+    expect(synced).toContain('cal-primary');
+    expect(outcome.selectionWarnings).toEqual([
+      { kind: 'primary-exclusion-ignored', name: 'Main', calendarId: 'cal-primary' },
+    ]);
+  });
+
+  it('an exclusion naming a read-only calendar reports as unmatched', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['WOHS Bands'] });
+    const outcome = await mod.syncAccount(CTX);
+    expect(synced.sort()).toEqual(['cal-family', 'cal-primary', 'cal-shared']);
+    expect(outcome.selectionWarnings).toEqual([
+      { kind: 'exclusion-unmatched', name: 'WOHS Bands' },
+    ]);
+  });
+
+  it('an exclusion naming no calendar at all reports as unmatched', async () => {
+    const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Famly'] });
+    const outcome = await mod.syncAccount(CTX);
+    expect(outcome.selectionWarnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Famly' }]);
+  });
+
+  it('planSelection resolves names against the list it is handed, on every call', () => {
+    const { mod } = makeModule(stubClient(), { excludedCalendarNames: ['Family'] });
+    const before = mod.planSelection(RICH_LIST);
+    expect(before.selected.map((e) => e.id)).toEqual(['cal-primary', 'cal-shared']);
+    // A rename on the account is picked up by the next pass: the
+    // same configured name now matches nothing and reports.
+    const renamed = RICH_LIST.map((e) => (e.id === 'cal-family' ? { ...e, summary: 'Household' } : e));
+    const after = mod.planSelection(renamed);
+    expect(after.selected.map((e) => e.id)).toEqual(['cal-primary', 'cal-family', 'cal-shared']);
+    expect(after.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Family' }]);
+  });
+
+  it('ensureChannels registers channels for the selected calendars only and reports warnings', async () => {
+    const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Family', 'Nope'] });
+    const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(outcome.registered.sort()).toEqual(['cal-primary', 'cal-shared']);
+    expect(outcome.selectionWarnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
   });
 });
 
@@ -280,7 +354,7 @@ describe('calendar module channels', () => {
         stopped.push(channelId);
       },
     });
-    const { mod, stateStore } = makeModule(client, { extraCalendarIds: ['cal-other'] });
+    const { mod, stateStore } = makeModule(client);
     for (const calendarId of ['cal-primary', 'cal-other']) {
       await stateStore.putCalendarState({
         tenantId: 'tenant-1',

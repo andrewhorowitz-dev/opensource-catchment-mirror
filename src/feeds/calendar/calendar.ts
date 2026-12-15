@@ -38,10 +38,23 @@
  *    IDs are unique only within their calendar, so keying the
  *    cache by the bare event ID would let two calendars overwrite
  *    — or cancel away — each other's events.
- *  - Which calendars are cached is a selection, not a sweep: the
- *    account's primary calendar, plus any calendar the host names
- *    in its configuration (CM_CALENDAR_IDS). Nothing else is
- *    watched or pulled.
+ *  - Which calendars are cached is a selection over the
+ *    account's WRITABLE calendars (Dec 15, 2026): every calendar
+ *    the account owns or can write (accessRole owner or writer)
+ *    is cached, minus the exclusions the host names in its
+ *    configuration (CM_CALENDAR_EXCLUDE_NAMES — calendar names,
+ *    resolved against the live calendar list on every pass).
+ *    Read-only calendars are never cached, whatever the
+ *    configuration says: read-only calendars should not derive
+ *    travel events; writable calendars duplicate what's
+ *    important. The account's primary calendar is always
+ *    cached, even if named in the exclusions. An exclusion
+ *    naming no writable calendar (a typo, a rename, a read-only
+ *    calendar) is reported on the pass's outcome and audit-logged
+ *    by the engine — never a silent no-op. (This supersedes the
+ *    primary-plus-CM_CALENDAR_IDS selection the module shipped
+ *    with, whose ID list never carried usable values live, so
+ *    only the primary ever synced.)
  *
  * Recording discipline (§10.4): this module never records sync
  * success or failure itself. The account's freshness signals and
@@ -92,6 +105,8 @@ export interface CalendarListEntry {
   id: string;
   primary: boolean;
   summary?: string;
+  /** The account's access to the calendar ('owner' | 'writer' | 'reader' | 'freeBusyReader'), as Google reports it. */
+  accessRole?: string;
 }
 
 export interface CalendarClient {
@@ -166,8 +181,13 @@ export interface CalendarModuleDeps {
   store: TenantStore;
   stateStore: CalendarStateStore;
   coordinator: AccountCoordinator;
-  /** Additional calendar IDs to cache beyond the account's primary (host configuration). */
-  extraCalendarIds?: readonly string[];
+  /**
+   * Calendar NAMES to leave out of the cache (host configuration,
+   * CM_CALENDAR_EXCLUDE_NAMES). Matched against each calendar's
+   * summary — trimmed, case-insensitively — on every pass. Only
+   * writable calendars can be excluded; the primary never is.
+   */
+  excludedCalendarNames?: readonly string[];
   /**
    * The window sync's back edge, in milliseconds before now
    * (host configuration, CM_CALENDAR_WINDOW_BACK_DAYS). Defaults
@@ -192,6 +212,25 @@ export interface SingleCalendarSync {
   rebaselineReason?: 'initial' | 'sync-token-gone' | 'window-widened';
 }
 
+/**
+ * A selection fact an operator needs to see (Dec 15, 2026):
+ * the configured exclusions are names typed by a human, and a
+ * name that resolves to nothing would otherwise fail exactly
+ * the way the old ID list did — silently. The module reports
+ * these on the sync and channel outcomes; the engine
+ * audit-logs them (§8.3 pattern).
+ */
+export type CalendarSelectionWarning =
+  /** The name matched no writable calendar (misspelled, renamed, or it names a read-only calendar). */
+  | { kind: 'exclusion-unmatched'; name: string }
+  /** The name matched the primary calendar, which is always cached: the exclusion was ignored. */
+  | { kind: 'primary-exclusion-ignored'; name: string; calendarId: string };
+
+export interface CalendarSelection {
+  selected: CalendarListEntry[];
+  warnings: CalendarSelectionWarning[];
+}
+
 export interface CalendarSyncOutcome {
   /** Aggregate over the account's selected calendars. */
   result: SyncResult;
@@ -200,6 +239,8 @@ export interface CalendarSyncOutcome {
     rebaselined: boolean;
     rebaselineReason?: 'initial' | 'sync-token-gone' | 'window-widened';
   }[];
+  /** Selection warnings from this pass; absent when every configured exclusion resolved. */
+  selectionWarnings?: CalendarSelectionWarning[];
 }
 
 export class CalendarModule implements FeedModule {
@@ -237,10 +278,58 @@ export class CalendarModule implements FeedModule {
     return { action: 'enqueue-sync', calendarId: registration.calendarId };
   }
 
-  /** The calendars this host caches for an account: the primary, plus configured extras. */
+  /** The calendars this host caches for an account (see planSelection). */
   selectCalendars(entries: readonly CalendarListEntry[]): CalendarListEntry[] {
-    const extra = new Set(this.deps.extraCalendarIds ?? []);
-    return entries.filter((entry) => entry.primary || extra.has(entry.id));
+    return this.planSelection(entries).selected;
+  }
+
+  /**
+   * Resolve the selection against one live calendar list
+   * (Dec 15, 2026): every writable calendar (accessRole owner
+   * or writer), minus the configured name exclusions; the
+   * primary is always selected — an exclusion naming it is
+   * ignored and reported. Read-only calendars are never
+   * selected, and an exclusion naming only a read-only calendar
+   * (or nothing at all) is reported as unmatched. Name matching
+   * is trimmed and case-insensitive: the list is operator-typed
+   * configuration, and a case slip must not silently change
+   * the selection.
+   */
+  planSelection(entries: readonly CalendarListEntry[]): CalendarSelection {
+    const excluded = new Map<string, string>();
+    for (const raw of this.deps.excludedCalendarNames ?? []) {
+      const name = raw.trim();
+      if (name.length > 0) excluded.set(name.toLowerCase(), name);
+    }
+    const matched = new Set<string>();
+    const warnings: CalendarSelectionWarning[] = [];
+    const selected: CalendarListEntry[] = [];
+    for (const entry of entries) {
+      const key = entry.summary !== undefined ? entry.summary.trim().toLowerCase() : undefined;
+      const named = key !== undefined && excluded.has(key);
+      if (entry.primary) {
+        if (named) {
+          matched.add(key);
+          warnings.push({
+            kind: 'primary-exclusion-ignored',
+            name: excluded.get(key)!,
+            calendarId: entry.id,
+          });
+        }
+        selected.push(entry);
+        continue;
+      }
+      if (entry.accessRole !== 'owner' && entry.accessRole !== 'writer') continue;
+      if (named) {
+        matched.add(key!);
+        continue;
+      }
+      selected.push(entry);
+    }
+    for (const [key, name] of excluded) {
+      if (!matched.has(key)) warnings.push({ kind: 'exclusion-unmatched', name });
+    }
+    return { selected, warnings };
   }
 
   private toCachedItem(ctx: FeedContext, ev: CalendarEvent): CachedItem {
@@ -447,7 +536,8 @@ export class CalendarModule implements FeedModule {
    * from perCalendar (§8.3).
    */
   async syncAccount(ctx: FeedContext): Promise<CalendarSyncOutcome> {
-    const calendars = this.selectCalendars(await this.deps.client.calendarList());
+    const plan = this.planSelection(await this.deps.client.calendarList());
+    const calendars = plan.selected;
     const perCalendar: CalendarSyncOutcome['perCalendar'] = [];
     let upserted = 0;
     const tombstonedIds: string[] = [];
@@ -482,6 +572,7 @@ export class CalendarModule implements FeedModule {
         ...(tombstonedIds.length > 0 ? { tombstonedIds } : {}),
       },
       perCalendar,
+      ...(plan.warnings.length > 0 ? { selectionWarnings: plan.warnings } : {}),
     };
   }
 
@@ -498,9 +589,15 @@ export class CalendarModule implements FeedModule {
   async ensureChannels(
     ctx: FeedContext,
     webhookAddress: string,
-  ): Promise<{ registered: string[]; renewed: string[]; kept: string[] }> {
+  ): Promise<{
+    registered: string[];
+    renewed: string[];
+    kept: string[];
+    selectionWarnings?: CalendarSelectionWarning[];
+  }> {
     const { client, stateStore } = this.deps;
-    const calendars = this.selectCalendars(await client.calendarList());
+    const plan = this.planSelection(await client.calendarList());
+    const calendars = plan.selected;
     const registered: string[] = [];
     const renewed: string[] = [];
     const kept: string[] = [];
@@ -542,7 +639,12 @@ export class CalendarModule implements FeedModule {
       }
     }
     if (failed) throw firstError;
-    return { registered, renewed, kept };
+    return {
+      registered,
+      renewed,
+      kept,
+      ...(plan.warnings.length > 0 ? { selectionWarnings: plan.warnings } : {}),
+    };
   }
 
   /**

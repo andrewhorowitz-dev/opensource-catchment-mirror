@@ -246,12 +246,17 @@ export interface CollectorConfig {
   calendarWindowBackMs: number;
   calendarWindowForwardMs: number;
   /**
-   * Additional calendar IDs to cache beyond each account's
-   * primary calendar (Phase 2): the calendar selection is the
-   * primary plus this list, never a sweep of every calendar the
-   * account can see. From CM_CALENDAR_IDS (comma-separated).
+   * Calendar NAMES to leave out of the cache (Dec 15, 2026):
+   * the selection is every writable calendar on the account
+   * minus this list, resolved against the live calendar list
+   * on every pass; read-only calendars are never selected and
+   * the primary never excluded. From CM_CALENDAR_EXCLUDE_NAMES
+   * (comma-separated). This supersedes CM_CALENDAR_IDS —
+   * retired the same day: the old list named IDs to ADD to a
+   * primary-only selection, and it never carried usable values
+   * live, so only the primary ever synced.
    */
-  calendarIds: readonly string[];
+  calendarExcludeNames: readonly string[];
   /**
    * The client-token lifetime (spec §11.2) in milliseconds: a
    * token issued by POST /authenticate expires this long after
@@ -375,11 +380,12 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_CALENDAR_WINDOW_BACK_DAYS?: string;
   CM_CALENDAR_WINDOW_FORWARD_DAYS?: string;
   /**
-   * Additional calendar IDs to cache beyond each account's
-   * primary calendar (Phase 2) — a comma-separated plain var,
-   * never a secret. Absent means primary only.
+   * Calendar names to exclude from the cache (Dec 15, 2026) —
+   * a comma-separated plain var, never a secret. The selection
+   * is every writable calendar minus these names; absent means
+   * no exclusions. (Supersedes CM_CALENDAR_IDS, retired.)
    */
-  CM_CALENDAR_IDS?: string;
+  CM_CALENDAR_EXCLUDE_NAMES?: string;
   /**
    * Client-token lifetime in whole MINUTES (§11.2) — a plain var,
    * never a secret. Falls back to the designed 60-minute default
@@ -618,10 +624,10 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
         CALENDAR_WINDOW_EDGE_DEFAULT_MS / DAY_MS,
         1,
       ) * DAY_MS,
-    calendarIds: (env.CM_CALENDAR_IDS ?? '')
+    calendarExcludeNames: (env.CM_CALENDAR_EXCLUDE_NAMES ?? '')
       .split(',')
-      .map((id) => id.trim())
-      .filter((id) => id.length > 0),
+      .map((name) => name.trim())
+      .filter((name) => name.length > 0),
     clientTokenTtlMs: parseBoundedInt(env.CM_CLIENT_TOKEN_TTL_MINUTES, 60, 1) * 60_000,
   };
 }
@@ -726,7 +732,7 @@ export function configFingerprint(cfg: CollectorConfig): string {
     cfg.calendarRetentionMs,
     cfg.calendarWindowBackMs,
     cfg.calendarWindowForwardMs,
-    cfg.calendarIds.join(','),
+    cfg.calendarExcludeNames.join(','),
     cfg.clientTokenTtlMs,
     cfg.logLevel,
     cfg.usageBudget.dailyReads,
