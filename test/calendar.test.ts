@@ -39,10 +39,7 @@ function ev(id: string, calendarId: string, overrides: Partial<CalendarEvent> = 
 
 function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
   return {
-    calendarList: async () => [
-      { id: 'cal-primary', primary: true, summary: 'Main', accessRole: 'owner' },
-      { id: 'cal-other', primary: false, summary: 'Reference', accessRole: 'reader' },
-    ],
+    calendarList: async () => [{ id: 'cal-primary', primary: true, summary: 'Main' }],
     eventsList: async () => ({ events: [], nextSyncToken: 'tok-next' }),
     eventsListWindow: async () => ({ events: [], nextSyncToken: 'tok-window' }),
     watch: async () => ({ resourceId: 'res-new', expiration: NOW + 30 * DAY }),
@@ -167,8 +164,8 @@ describe('calendar module sync', () => {
   it('one calendar failing does not stop the others, and the failure still surfaces', async () => {
     const client = stubClient({
       calendarList: async () => [
-        { id: 'cal-primary', primary: true, summary: 'Main', accessRole: 'owner' },
-        { id: 'cal-other', primary: false, summary: 'Other', accessRole: 'owner' },
+        { id: 'cal-primary', primary: true, summary: 'Main' },
+        { id: 'cal-other', primary: false, summary: 'Other' },
       ],
       eventsListWindow: async (calendarId) => {
         if (calendarId === 'cal-primary') throw new Error('primary exploded');
@@ -183,12 +180,13 @@ describe('calendar module sync', () => {
 
 describe('calendar selection (Dec 15, 2026)', () => {
   const RICH_LIST = [
-    { id: 'cal-primary', primary: true, summary: 'Main', accessRole: 'owner' },
-    { id: 'cal-family', primary: false, summary: 'Family', accessRole: 'owner' },
-    { id: 'cal-shared', primary: false, summary: 'Shared', accessRole: 'writer' },
-    { id: 'cal-bands', primary: false, summary: 'WOHS Bands', accessRole: 'reader' },
-    { id: 'cal-holidays', primary: false, summary: 'Holidays', accessRole: 'freeBusyReader' },
+    { id: 'cal-primary', primary: true, summary: 'Main' },
+    { id: 'cal-family', primary: false, summary: 'Family' },
+    { id: 'cal-shared', primary: false, summary: 'Shared' },
+    { id: 'cal-bands', primary: false, summary: 'WOHS Bands' },
+    { id: 'cal-holidays', primary: false, summary: 'Holidays' },
   ];
+  const ALL_IDS = ['cal-bands', 'cal-family', 'cal-holidays', 'cal-primary', 'cal-shared'];
 
   function richClient(synced: string[]) {
     return stubClient({
@@ -200,19 +198,19 @@ describe('calendar selection (Dec 15, 2026)', () => {
     });
   }
 
-  it('selects the primary and every writable calendar, and never a read-only one', async () => {
+  it('selects every calendar on the list, read-only reference calendars included', async () => {
     const synced: string[] = [];
     const { mod } = makeModule(richClient(synced));
     const outcome = await mod.syncAccount(CTX);
-    expect(synced.sort()).toEqual(['cal-family', 'cal-primary', 'cal-shared']);
+    expect(synced.sort()).toEqual(ALL_IDS);
     expect(outcome.selectionWarnings).toBeUndefined();
   });
 
-  it('an exclusion by name removes the named writable calendar', async () => {
+  it('an exclusion by name removes the named calendar', async () => {
     const synced: string[] = [];
     const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['Family'] });
     const outcome = await mod.syncAccount(CTX);
-    expect(synced.sort()).toEqual(['cal-primary', 'cal-shared']);
+    expect(synced.sort()).toEqual(['cal-bands', 'cal-holidays', 'cal-primary', 'cal-shared']);
     expect(outcome.selectionWarnings).toBeUndefined();
   });
 
@@ -220,7 +218,7 @@ describe('calendar selection (Dec 15, 2026)', () => {
     const synced: string[] = [];
     const { mod } = makeModule(richClient(synced), { excludedCalendarNames: [' family '] });
     await mod.syncAccount(CTX);
-    expect(synced.sort()).toEqual(['cal-primary', 'cal-shared']);
+    expect(synced.sort()).toEqual(['cal-bands', 'cal-holidays', 'cal-primary', 'cal-shared']);
   });
 
   it('naming the primary in the exclusions is ignored, and the guard reports itself', async () => {
@@ -233,14 +231,12 @@ describe('calendar selection (Dec 15, 2026)', () => {
     ]);
   });
 
-  it('an exclusion naming a read-only calendar reports as unmatched', async () => {
+  it('an exclusion by name removes a read-only reference calendar too', async () => {
     const synced: string[] = [];
     const { mod } = makeModule(richClient(synced), { excludedCalendarNames: ['WOHS Bands'] });
     const outcome = await mod.syncAccount(CTX);
-    expect(synced.sort()).toEqual(['cal-family', 'cal-primary', 'cal-shared']);
-    expect(outcome.selectionWarnings).toEqual([
-      { kind: 'exclusion-unmatched', name: 'WOHS Bands' },
-    ]);
+    expect(synced.sort()).toEqual(['cal-family', 'cal-holidays', 'cal-primary', 'cal-shared']);
+    expect(outcome.selectionWarnings).toBeUndefined();
   });
 
   it('an exclusion naming no calendar at all reports as unmatched', async () => {
@@ -252,19 +248,29 @@ describe('calendar selection (Dec 15, 2026)', () => {
   it('planSelection resolves names against the list it is handed, on every call', () => {
     const { mod } = makeModule(stubClient(), { excludedCalendarNames: ['Family'] });
     const before = mod.planSelection(RICH_LIST);
-    expect(before.selected.map((e) => e.id)).toEqual(['cal-primary', 'cal-shared']);
+    expect(before.selected.map((e) => e.id).sort()).toEqual([
+      'cal-bands',
+      'cal-holidays',
+      'cal-primary',
+      'cal-shared',
+    ]);
     // A rename on the account is picked up by the next pass: the
     // same configured name now matches nothing and reports.
     const renamed = RICH_LIST.map((e) => (e.id === 'cal-family' ? { ...e, summary: 'Household' } : e));
     const after = mod.planSelection(renamed);
-    expect(after.selected.map((e) => e.id)).toEqual(['cal-primary', 'cal-family', 'cal-shared']);
+    expect(after.selected.map((e) => e.id).sort()).toEqual(ALL_IDS);
     expect(after.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Family' }]);
   });
 
   it('ensureChannels registers channels for the selected calendars only and reports warnings', async () => {
     const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Family', 'Nope'] });
     const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
-    expect(outcome.registered.sort()).toEqual(['cal-primary', 'cal-shared']);
+    expect(outcome.registered.sort()).toEqual([
+      'cal-bands',
+      'cal-holidays',
+      'cal-primary',
+      'cal-shared',
+    ]);
     expect(outcome.selectionWarnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
   });
 });

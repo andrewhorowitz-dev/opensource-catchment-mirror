@@ -212,7 +212,7 @@ export function buildAccountEngine(deps: {
   /**
    * Audit-log a calendar pass's selection warnings (§8.3
    * pattern, Dec 15, 2026): a configured exclusion name that
-   * resolved to no writable calendar, or one that named the
+   * resolved to no calendar at all, or one that named the
    * primary and was ignored. Identifiers and facts only — the
    * name is the operator's own configuration value.
    */
