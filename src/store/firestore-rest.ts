@@ -28,6 +28,7 @@ import {
   calendarFeedStatePath,
   calendarStatePath,
   type CalendarStateStore,
+  type CalendarSyncRotation,
   type CalendarSyncState,
   type CalendarWindowEdges,
 } from './calendar-state.js';
@@ -951,6 +952,37 @@ export class FirestoreCalendarStateStore implements CalendarStateStore {
       accountId,
       windowBackDays: edges.backDays,
       windowForwardDays: edges.forwardDays,
+    });
+  }
+
+  async getSyncRotation(
+    tenantId: TenantId,
+    accountId: AccountId,
+  ): Promise<CalendarSyncRotation | undefined> {
+    const f = await this.client.getDoc(calendarFeedStatePath(tenantId, accountId));
+    if (!f) return undefined;
+    // Same defense-in-depth as the other records on this doc:
+    // a doc whose fields disagree with its path is not this
+    // scope's record, and a non-string cursor is no cursor.
+    if (f.tenantId !== tenantId || f.accountId !== accountId) return undefined;
+    const last = f.syncRotationLastCalendarId;
+    if (typeof last !== 'string' || last.length === 0) return undefined;
+    return { lastWorkedCalendarId: last };
+  }
+
+  async putSyncRotation(
+    tenantId: TenantId,
+    accountId: AccountId,
+    rotation: CalendarSyncRotation,
+  ): Promise<void> {
+    // A field on the SAME calendarFeedStates doc as the applied
+    // feed state and window edges (see putAppliedCalendarWindow).
+    // An absent cursor is written as null — patchDoc's mask
+    // cannot delete a field, and null reads back as no cursor.
+    await this.client.patchDoc(calendarFeedStatePath(tenantId, accountId), {
+      tenantId,
+      accountId,
+      syncRotationLastCalendarId: rotation.lastWorkedCalendarId ?? null,
     });
   }
 }

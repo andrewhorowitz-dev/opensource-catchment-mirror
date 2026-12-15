@@ -211,6 +211,52 @@ export class RestCalendarClient implements CalendarClient {
   }
 
   /**
+   * Fetch ONE page of an events.list call shape. A page carries
+   * a nextPageToken (more pages follow), a nextSyncToken (the
+   * final page), or — from a well-formed Google response —
+   * never neither: a page with no continuation of either kind
+   * means the listing cannot be resumed or adopted, which is
+   * an error in the same class as a missing final token.
+   */
+  private async listEventsPage(
+    operation: string,
+    calendarId: string,
+    baseParams: URLSearchParams,
+    pageToken: string | undefined,
+  ): Promise<{ events: CalendarEvent[]; nextPageToken?: string; nextSyncToken?: string }> {
+    const params = new URLSearchParams(baseParams);
+    params.set('maxResults', String(PAGE_SIZE));
+    if (pageToken !== undefined) params.set('pageToken', pageToken);
+    let data: { items?: EventJson[]; nextPageToken?: string; nextSyncToken?: string };
+    try {
+      data = (await this.request(
+        operation,
+        `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${params.toString()}`,
+      )) as typeof data;
+    } catch (err) {
+      if (err instanceof CalendarApiError && err.status === 410) {
+        throw new SyncTokenGoneError();
+      }
+      throw err;
+    }
+    const events: CalendarEvent[] = [];
+    for (const item of data.items ?? []) {
+      const ev = toCalendarEvent(calendarId, item);
+      if (ev) events.push(ev);
+    }
+    const nextPageToken = typeof data.nextPageToken === 'string' ? data.nextPageToken : undefined;
+    const nextSyncToken = typeof data.nextSyncToken === 'string' ? data.nextSyncToken : undefined;
+    if (nextPageToken === undefined && nextSyncToken === undefined) {
+      throw new CalendarApiError(operation, 0, 'missingSyncToken');
+    }
+    return {
+      events,
+      ...(nextPageToken !== undefined ? { nextPageToken } : {}),
+      ...(nextSyncToken !== undefined ? { nextSyncToken } : {}),
+    };
+  }
+
+  /**
    * Page through one events.list call shape to its end. With a
    * syncToken, Google returns cancelled events in the delta and
    * puts nextSyncToken only on the final page; the loop follows
@@ -225,27 +271,10 @@ export class RestCalendarClient implements CalendarClient {
     let pageToken: string | undefined;
     let nextSyncToken: string | undefined;
     for (;;) {
-      const params = new URLSearchParams(baseParams);
-      params.set('maxResults', String(PAGE_SIZE));
-      if (pageToken !== undefined) params.set('pageToken', pageToken);
-      let data: { items?: EventJson[]; nextPageToken?: string; nextSyncToken?: string };
-      try {
-        data = (await this.request(
-          operation,
-          `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${params.toString()}`,
-        )) as typeof data;
-      } catch (err) {
-        if (err instanceof CalendarApiError && err.status === 410) {
-          throw new SyncTokenGoneError();
-        }
-        throw err;
-      }
-      for (const item of data.items ?? []) {
-        const ev = toCalendarEvent(calendarId, item);
-        if (ev) events.push(ev);
-      }
-      if (typeof data.nextSyncToken === 'string') nextSyncToken = data.nextSyncToken;
-      pageToken = data.nextPageToken;
+      const page = await this.listEventsPage(operation, calendarId, baseParams, pageToken);
+      events.push(...page.events);
+      if (page.nextSyncToken !== undefined) nextSyncToken = page.nextSyncToken;
+      pageToken = page.nextPageToken;
       if (pageToken === undefined) break;
     }
     if (nextSyncToken === undefined) {
@@ -267,11 +296,8 @@ export class RestCalendarClient implements CalendarClient {
     return this.listAllEvents('eventsList', calendarId, params);
   }
 
-  async eventsListWindow(
-    calendarId: string,
-    timeMin: number,
-    timeMax: number,
-  ): Promise<{ events: CalendarEvent[]; nextSyncToken: string }> {
+  /** The window listing's call shape (see eventsListWindow). */
+  private windowParams(timeMin: number, timeMax: number): URLSearchParams {
     const params = new URLSearchParams();
     params.set('timeMin', new Date(timeMin).toISOString());
     params.set('timeMax', new Date(timeMax).toISOString());
@@ -283,7 +309,38 @@ export class RestCalendarClient implements CalendarClient {
     // Cancelled events inside the window must arrive too, so a
     // re-sync reconciles deletions instead of leaving ghosts.
     params.set('showDeleted', 'true');
-    return this.listAllEvents('eventsListWindow', calendarId, params);
+    return params;
+  }
+
+  async eventsListWindow(
+    calendarId: string,
+    timeMin: number,
+    timeMax: number,
+  ): Promise<{ events: CalendarEvent[]; nextSyncToken: string }> {
+    return this.listAllEvents('eventsListWindow', calendarId, this.windowParams(timeMin, timeMax));
+  }
+
+  /**
+   * One page of the window listing, for the module's bounded
+   * fill (§3.2): the caller applies each page as it lands and
+   * persists the continuation, so a baseline too large for one
+   * pass resumes instead of restarting. A 410 — Google has
+   * invalidated the stored page token — maps to
+   * SyncTokenGoneError, exactly as on the full listing: the
+   * caller restarts that calendar's window listing.
+   */
+  async eventsListWindowPage(
+    calendarId: string,
+    timeMin: number,
+    timeMax: number,
+    pageToken?: string,
+  ): Promise<{ events: CalendarEvent[]; nextPageToken?: string; nextSyncToken?: string }> {
+    return this.listEventsPage(
+      'eventsListWindow',
+      calendarId,
+      this.windowParams(timeMin, timeMax),
+      pageToken,
+    );
   }
 
   async watch(

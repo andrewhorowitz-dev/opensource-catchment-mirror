@@ -87,6 +87,16 @@ CM_ACCOUNT_FEEDS = ""
 # the forward edge (e.g. 365) caches a year of upcoming events.
 CM_CALENDAR_WINDOW_BACK_DAYS = "30"
 CM_CALENDAR_WINDOW_FORWARD_DAYS = "30"
+# Calendar sync pass bounds (§3.2, Dec 15, 2026): one account
+# pass works at most CM_CALENDAR_PASS_MAX_CALENDARS calendars
+# (in rotation order — every calendar gets a turn before any
+# repeats), and applies at most CM_CALENDAR_FILL_PAGE_BUDGET
+# window-listing pages to one calendar's fill per pass, with
+# the frontier persisted between passes. The defaults shown
+# are the module's designed bounds; they apply even when the
+# vars are unset, so no pass is ever unbounded.
+CM_CALENDAR_PASS_MAX_CALENDARS = "5"
+CM_CALENDAR_FILL_PAGE_BUDGET = "4"
 # Client-token lifetime for the token-first read API (§11.2), in
 # whole minutes: POST /authenticate issues tokens that live this
 # long. Default 60 when unset.

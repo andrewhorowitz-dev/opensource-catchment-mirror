@@ -44,6 +44,54 @@ export interface CalendarWindowEdges {
   forwardDays: number;
 }
 
+/** Why a window fill is running: the baseline it is establishing. */
+export type CalendarFillReason = 'initial' | 'sync-token-gone' | 'window-widened';
+
+/**
+ * An in-progress window fill (Dec 15, 2026, §3.2): a window
+ * listing too large for one pass is applied page by page, and
+ * the frontier persists here so the next pass resumes where
+ * this one stopped instead of restarting the listing. The
+ * window bounds are frozen at the fill's start — a resumed
+ * fill lists the SAME window it began, never a drifting one.
+ * The Google page token is a listing cursor, in the same
+ * custody class as the syncToken beside it. The fill's
+ * nextSyncToken is adopted (and this record cleared) only
+ * when the listing completes: a calendar with a fill in
+ * progress has NOT established its baseline, whatever events
+ * the cache already holds for it.
+ */
+export interface CalendarFillProgress {
+  /** The frozen window the listing is walking, epoch ms. */
+  timeMin: number;
+  timeMax: number;
+  /** Google's continuation token for the next page; absent before the first page lands. */
+  nextPageToken?: string;
+  /** Events applied so far by this fill (upserts and tombstones). */
+  appliedEvents: number;
+  /** Pages applied so far by this fill. */
+  pagesApplied: number;
+  /** Epoch ms when the fill began (a 410 restart of the listing keeps the original start). */
+  startedAt: number;
+  /** Epoch ms of the most recent page application. */
+  updatedAt: number;
+  /** The baseline this fill is establishing. */
+  reason: CalendarFillReason;
+}
+
+/**
+ * The account's sync rotation cursor (Dec 15, 2026, §3.2):
+ * the calendar the last sync pass worked most recently.
+ * Passes are bounded, so the next pass resumes AFTER this
+ * calendar (wrapping) — every selected calendar gets a turn
+ * before any calendar gets a second one. Account-level, like
+ * the applied feed state and window edges; it lives with
+ * those records and never appears in listCalendarStates.
+ */
+export interface CalendarSyncRotation {
+  lastWorkedCalendarId?: string;
+}
+
 /** Everything the sync path persists for one calendar of one account. */
 export interface CalendarSyncState {
   tenantId: TenantId;
@@ -51,6 +99,15 @@ export interface CalendarSyncState {
   calendarId: string;
   /** The per-calendar incremental-sync cursor; absent before the first sync. */
   syncToken?: string;
+  /**
+   * The in-progress window fill, when one is running (see
+   * CalendarFillProgress). `null` is the explicit clear: the
+   * Firestore store writes through an update mask that only
+   * touches named fields, so a completed fill is cleared by
+   * writing null, never by omitting the field. Readers treat
+   * null exactly as absent.
+   */
+  fillInProgress?: CalendarFillProgress | null;
   /** The live push-channel registration, when one is registered. */
   channel?: CalendarChannelRegistration;
   /**
@@ -126,6 +183,16 @@ export interface CalendarStateStore {
     accountId: AccountId,
     edges: CalendarWindowEdges,
   ): Promise<void>;
+  /**
+   * The account's sync rotation cursor (see
+   * CalendarSyncRotation): which calendar the last bounded
+   * sync pass worked most recently, so the next pass can
+   * resume after it. Absent means no pass has recorded one
+   * yet — the next pass starts at the head of the list.
+   */
+  getSyncRotation(tenantId: TenantId, accountId: AccountId): Promise<CalendarSyncRotation | undefined>;
+  /** Persist the account's sync rotation cursor (see getSyncRotation). */
+  putSyncRotation(tenantId: TenantId, accountId: AccountId, rotation: CalendarSyncRotation): Promise<void>;
 }
 
 /**
@@ -164,6 +231,7 @@ export class InMemoryCalendarStateStore implements CalendarStateStore {
   private readonly data = new Map<string, CalendarSyncState>();
   private readonly appliedFeedStates = new Map<string, FeedState>();
   private readonly appliedWindows = new Map<string, CalendarWindowEdges>();
+  private readonly syncRotations = new Map<string, CalendarSyncRotation>();
 
   private key(tenantId: TenantId, accountId: AccountId, calendarId: string): string {
     return calendarStatePath(tenantId, accountId, calendarId);
@@ -211,6 +279,7 @@ export class InMemoryCalendarStateStore implements CalendarStateStore {
     }
     this.appliedFeedStates.delete(calendarFeedStatePath(tenantId, accountId));
     this.appliedWindows.delete(calendarFeedStatePath(tenantId, accountId));
+    this.syncRotations.delete(calendarFeedStatePath(tenantId, accountId));
     return states.length;
   }
 
@@ -236,5 +305,14 @@ export class InMemoryCalendarStateStore implements CalendarStateStore {
     edges: CalendarWindowEdges,
   ): Promise<void> {
     this.appliedWindows.set(calendarFeedStatePath(tenantId, accountId), { ...edges });
+  }
+
+  async getSyncRotation(tenantId: TenantId, accountId: AccountId): Promise<CalendarSyncRotation | undefined> {
+    const rotation = this.syncRotations.get(calendarFeedStatePath(tenantId, accountId));
+    return rotation ? { ...rotation } : undefined;
+  }
+
+  async putSyncRotation(tenantId: TenantId, accountId: AccountId, rotation: CalendarSyncRotation): Promise<void> {
+    this.syncRotations.set(calendarFeedStatePath(tenantId, accountId), { ...rotation });
   }
 }

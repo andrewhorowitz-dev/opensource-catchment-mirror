@@ -228,6 +228,8 @@ export function buildAccountEngine(deps: {
     },
     windowBackMs: cfg.calendarWindowBackMs,
     windowForwardMs: cfg.calendarWindowForwardMs,
+    passMaxCalendars: cfg.calendarPassMaxCalendars,
+    fillPageBudget: cfg.calendarFillPageBudget,
   });
   const ctx = { tenantId, accountId };
 
@@ -327,7 +329,11 @@ export function buildAccountEngine(deps: {
    * the catch-up throws, the record is NOT updated and the
    * error propagates to the caller's failure recording, so the
    * next cycle retries the catch-up — the feed-state
-   * transition discipline, verbatim. The check runs only in
+   * transition discipline, verbatim. The same stale-record
+   * discipline covers a catch-up that ends bounded-but-
+   * unfinished (fills in progress, Dec 15, 2026): no error
+   * propagates — budget exhaustion is never a failure — but
+   * the record waits for the cycle that completes it. The check runs only in
    * state 'on' with the calendar scope granted: 'hold' pulls
    * nothing and 'off' is fully stopped, and a widening that
    * lands in either is caught up on the cycle the feed returns
@@ -362,7 +368,15 @@ export function buildAccountEngine(deps: {
     }
     const outcome = await calendar.syncWindowCatchup(ctx);
     await auditCalendarRebaselines(outcome);
-    await stores.calendarStateStore.putAppliedCalendarWindow(tenantId, accountId, configured);
+    // A bounded catch-up can end with fills still in progress
+    // (Dec 15, 2026): that is not a failure, but it is not
+    // done either — the record stays stale on the outcome's
+    // fillIncomplete signal exactly as it does on a throw, so
+    // the next cycle resumes the catch-up where it stopped.
+    // Only a complete catch-up earns the record update.
+    if (outcome.fillIncomplete !== true) {
+      await stores.calendarStateStore.putAppliedCalendarWindow(tenantId, accountId, configured);
+    }
     return outcome.result;
   }
 

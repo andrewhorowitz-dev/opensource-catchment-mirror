@@ -46,7 +46,11 @@ import {
 } from '../core/retention.js';
 import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 import { MAX_PULL_WINDOW_MS } from '../feeds/mail/mail.js';
-import { CALENDAR_WINDOW_EDGE_DEFAULT_MS } from '../feeds/calendar/calendar.js';
+import {
+  CALENDAR_FILL_PAGE_BUDGET_DEFAULT,
+  CALENDAR_PASS_MAX_CALENDARS_DEFAULT,
+  CALENDAR_WINDOW_EDGE_DEFAULT_MS,
+} from '../feeds/calendar/calendar.js';
 import {
   DEFAULT_PULL_BATCH_SIZE,
   DEFAULT_PULL_MAX_RECORDS,
@@ -292,6 +296,20 @@ export interface CollectorConfig {
    * and it never carried usable values live, so only the
    * primary ever synced.
    */
+  /**
+   * The calendar sync pass bounds (Dec 15, 2026, §3.2): the
+   * per-pass calendar cap and the per-calendar fill page
+   * budget. From CM_CALENDAR_PASS_MAX_CALENDARS /
+   * CM_CALENDAR_FILL_PAGE_BUDGET (whole counts); each falls
+   * back to the module's designed default
+   * (CALENDAR_PASS_MAX_CALENDARS_DEFAULT /
+   * CALENDAR_FILL_PAGE_BUDGET_DEFAULT) when absent or
+   * unparseable. The bounds are the fairness rule's shape:
+   * bounded work in every pass, baseline included, with the
+   * rotation cursor sharing the slices across calendars.
+   */
+  calendarPassMaxCalendars: number;
+  calendarFillPageBudget: number;
   calendarExcludeNames: readonly string[];
   /**
    * Calendar NAMES the host pre-marks as push-unsupported
@@ -453,6 +471,19 @@ export interface CollectorEnv extends Record<string, unknown> {
    * Absent means no pre-marks; refusals are learned instead.
    */
   CM_CALENDAR_NO_PUSH_NAMES?: string;
+  /**
+   * The calendar sync pass bounds (Dec 15, 2026, §3.2) — plain
+   * vars, never secrets. CM_CALENDAR_PASS_MAX_CALENDARS caps
+   * how many calendars one account pass works;
+   * CM_CALENDAR_FILL_PAGE_BUDGET caps how many window-listing
+   * pages one pass applies to a single calendar's fill. Each
+   * falls back to the module's designed default when absent
+   * or unparseable; parsing never throws, and the bounds hold
+   * at the defaults even when the vars are never set — no
+   * pass is unbounded, baseline included.
+   */
+  CM_CALENDAR_PASS_MAX_CALENDARS?: string;
+  CM_CALENDAR_FILL_PAGE_BUDGET?: string;
   /**
    * Client-token lifetime in whole MINUTES (§11.2) — a plain var,
    * never a secret. Falls back to the designed 60-minute default
@@ -842,6 +873,16 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
         CALENDAR_WINDOW_EDGE_DEFAULT_MS / DAY_MS,
         1,
       ) * DAY_MS,
+    calendarPassMaxCalendars: parseBoundedInt(
+      env.CM_CALENDAR_PASS_MAX_CALENDARS,
+      CALENDAR_PASS_MAX_CALENDARS_DEFAULT,
+      1,
+    ),
+    calendarFillPageBudget: parseBoundedInt(
+      env.CM_CALENDAR_FILL_PAGE_BUDGET,
+      CALENDAR_FILL_PAGE_BUDGET_DEFAULT,
+      1,
+    ),
     calendarExcludeNames: (env.CM_CALENDAR_EXCLUDE_NAMES ?? '')
       .split(',')
       .map((name) => name.trim())

@@ -70,6 +70,29 @@ describe('calendar config', () => {
     ).toEqual(['WOHS Bands', 'School ICS']);
   });
 
+  it('CM_CALENDAR_PASS_MAX_CALENDARS and CM_CALENDAR_FILL_PAGE_BUDGET parse as counts and default to the module bounds', () => {
+    const dflt = configFromEnv({});
+    expect(dflt.calendarPassMaxCalendars).toBe(5);
+    expect(dflt.calendarFillPageBudget).toBe(4);
+    const cfg = configFromEnv({
+      CM_CALENDAR_PASS_MAX_CALENDARS: '9',
+      CM_CALENDAR_FILL_PAGE_BUDGET: '12',
+    });
+    expect(cfg.calendarPassMaxCalendars).toBe(9);
+    expect(cfg.calendarFillPageBudget).toBe(12);
+  });
+
+  it('unparseable or non-positive pass bounds fall back to the module defaults', () => {
+    for (const bad of ['abc', '0', '-2', '1.5']) {
+      const cfg = configFromEnv({
+        CM_CALENDAR_PASS_MAX_CALENDARS: bad,
+        CM_CALENDAR_FILL_PAGE_BUDGET: bad,
+      });
+      expect(cfg.calendarPassMaxCalendars).toBe(5);
+      expect(cfg.calendarFillPageBudget).toBe(4);
+    }
+  });
+
   it('calendarWebhookAddress derives from the configured hostname', () => {
     const cfg = configFromEnv({ CM_HOSTNAME: 'collector.example' });
     expect(calendarWebhookAddress(cfg)).toBe('https://collector.example/calendar/notify');

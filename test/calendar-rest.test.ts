@@ -104,6 +104,47 @@ describe('RestCalendarClient', () => {
     expect(result.events[0]?.end).toBe(Date.parse('2026-12-05T10:00:00Z'));
   });
 
+  it('eventsListWindowPage returns one page with its continuation token, then the final page with the sync token', async () => {
+    const urls: string[] = [];
+    const fetchFn = (async (input: unknown) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes('pageToken=p2')) {
+        return jsonResponse({
+          items: [{ id: 'e2', status: 'confirmed', updated: '2026-12-01T00:00:00Z' }],
+          nextSyncToken: 'tok-final',
+        });
+      }
+      return jsonResponse({
+        items: [{ id: 'e1', status: 'confirmed', updated: '2026-12-01T00:00:00Z' }],
+        nextPageToken: 'p2',
+      });
+    }) as typeof fetch;
+    const client = makeClient(fetchFn);
+    const first = await client.eventsListWindowPage('cal-1', 1000, 2000);
+    expect(first.events.map((e) => e.id)).toEqual(['e1']);
+    expect(first.nextPageToken).toBe('p2');
+    expect(first.nextSyncToken).toBeUndefined();
+    // The window call shape is the full listing's: time bounds
+    // and showDeleted ride every page.
+    const firstUrl = new URL(urls[0]!);
+    expect(firstUrl.searchParams.get('timeMin')).toBe(new Date(1000).toISOString());
+    expect(firstUrl.searchParams.get('showDeleted')).toBe('true');
+    const second = await client.eventsListWindowPage('cal-1', 1000, 2000, first.nextPageToken);
+    expect(second.events.map((e) => e.id)).toEqual(['e2']);
+    expect(second.nextPageToken).toBeUndefined();
+    expect(second.nextSyncToken).toBe('tok-final');
+    expect(new URL(urls[1]!).searchParams.get('pageToken')).toBe('p2');
+  });
+
+  it('eventsListWindowPage maps a 410 to SyncTokenGoneError', async () => {
+    const fetchFn = (async () =>
+      jsonResponse({ error: { errors: [{ reason: 'gone' }] } }, 410)) as typeof fetch;
+    await expect(
+      makeClient(fetchFn).eventsListWindowPage('cal-1', 1000, 2000, 'stale-page'),
+    ).rejects.toBeInstanceOf(SyncTokenGoneError);
+  });
+
   it('watch posts the registration and returns resourceId and expiration', async () => {
     let seenBody: unknown;
     const fetchFn = (async (_input: unknown, init?: RequestInit) => {
