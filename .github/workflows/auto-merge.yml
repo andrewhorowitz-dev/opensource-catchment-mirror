@@ -2,13 +2,13 @@ name: Enable Auto-Merge
 
 # Thin caller — there is NO arming logic in this file, by design.
 # The real logic and the central exceptions list live once in fleet-kit
-# (auto-merge/arm-auto-merge.sh + auto-merge/exceptions.txt), and this
-# file only forwards the pull_request event to fleet-kit's reusable
-# workflow — the same caller shape the fleet's Repo Guard workflows use.
-# The caller maps the repo's FLEET_KIT_READ_TOKEN secret into the
-# kit's KIT_TOKEN parameter (the same read-only fleet-kit token the
-# Repo Guard caller passes). A repo named in fleet-kit's exceptions list gets a
-# green no-op run here: its auto-merge is never armed.
+# (auto-merge/arm-auto-merge.sh + auto-merge/exceptions.txt). This repo is
+# outside the fleet-kit org, and GitHub bars cross-org calls to private
+# reusable workflows, so this file forwards the pull_request event to the
+# dev org's own auto-merge wrapper (andrewhorowitz-dev/.github), which runs
+# the same steps as fleet-kit's reusable workflow inline — the same shape
+# the fleet's Repo Guard workflows use. A repo named in fleet-kit's
+# exceptions list gets a green no-op run here: its auto-merge is never armed.
 
 on:
   pull_request:
@@ -23,6 +23,5 @@ permissions:
 
 jobs:
   enable-auto-merge:
-    uses: andrewlabresearchstudio/fleet-kit/.github/workflows/auto-merge.yml@main
-    secrets:
-      KIT_TOKEN: ${{ secrets.FLEET_KIT_READ_TOKEN }}
+    uses: andrewhorowitz-dev/.github/.github/workflows/auto-merge.yml@main
+    secrets: inherit
