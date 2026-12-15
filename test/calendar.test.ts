@@ -52,7 +52,7 @@ function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
 
 function makeModule(
   client: CalendarClient,
-  extra: { excludedCalendarNames?: string[]; noPushCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number } = {},
+  extra: { excludedCalendarNames?: string[]; noPushCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number; feedState?: 'on' | 'hold' | 'off' } = {},
 ) {
   const store = new InMemoryTenantStore();
   const stateStore = new InMemoryCalendarStateStore();
@@ -67,6 +67,7 @@ function makeModule(
     ...(extra.noPushCalendarNames ? { noPushCalendarNames: extra.noPushCalendarNames } : {}),
     ...(extra.windowBackMs !== undefined ? { windowBackMs: extra.windowBackMs } : {}),
     ...(extra.windowForwardMs !== undefined ? { windowForwardMs: extra.windowForwardMs } : {}),
+    ...(extra.feedState ? { feedState: extra.feedState } : {}),
   });
   return { mod, store, stateStore };
 }
@@ -276,6 +277,35 @@ describe('calendar selection (Dec 15, 2026)', () => {
       { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', accessClass: 'reference', primary: false, status: 'mirrored', pushUnsupported: false },
     ]);
     expect(coverage.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
+  });
+
+  it('calendarCoverage reports not-collecting for selected calendars when the feed state is off', async () => {
+    const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Family'], feedState: 'off' });
+    const coverage = await mod.calendarCoverage(CTX);
+    // 'mirrored' must be impossible for an off feed: selection
+    // still applies (Family stays excluded), but nothing the
+    // feed would collect may claim to be mirrored, and no
+    // calendar may claim polling coverage it is not getting.
+    expect(coverage.calendars.map((c) => [c.calendarId, c.status, c.pushUnsupported])).toEqual([
+      ['cal-primary', 'not-collecting', false],
+      ['cal-family', 'excluded', false],
+      ['cal-shared', 'not-collecting', false],
+      ['cal-bands', 'not-collecting', false],
+      ['cal-holidays', 'not-collecting', false],
+    ]);
+  });
+
+  it('calendarCoverage reports not-collecting when the feed state is hold', async () => {
+    const { mod } = makeModule(richClient([]), { feedState: 'hold' });
+    const coverage = await mod.calendarCoverage(CTX);
+    expect(coverage.calendars.every((c) => c.status === 'not-collecting')).toBe(true);
+    expect(coverage.calendars.some((c) => c.status === 'mirrored')).toBe(false);
+  });
+
+  it('calendarCoverage reports mirrored when the feed state is explicitly on', async () => {
+    const { mod } = makeModule(richClient([]), { feedState: 'on' });
+    const coverage = await mod.calendarCoverage(CTX);
+    expect(coverage.calendars.every((c) => c.status === 'mirrored')).toBe(true);
   });
 
   it('classifyCalendar separates reference (never writable) from shared-read (grantable)', () => {

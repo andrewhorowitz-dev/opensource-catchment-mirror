@@ -36,7 +36,11 @@ export function renderHealthHtml(health: CollectorHealth): string {
   if (health.config) {
     parts.push(
       `<p>Config fingerprint <code>${esc(health.config.fingerprint)}</code> · ` +
-        `hard failures ${health.config.hardFailures.length} · warnings ${health.config.warnings.length}</p>`,
+        `hard failures ${health.config.hardFailures.length} · warnings ${health.config.warnings.length}` +
+        (health.config.feeds
+          ? ` · feeds: mail ${esc(health.config.feeds.mail)} · calendar ${esc(health.config.feeds.calendar)}`
+          : '') +
+        '</p>',
     );
     for (const issue of [...health.config.hardFailures, ...health.config.warnings]) {
       parts.push(`<p class="warn">${esc(issue.invariant)}: ${esc(issue.detail)}</p>`);

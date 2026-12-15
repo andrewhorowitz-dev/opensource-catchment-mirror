@@ -155,3 +155,44 @@ describe('buildHealth lastSyncError pass-through (§10.6)', () => {
     expect(health.accounts[0]).not.toHaveProperty('lastSyncError');
   });
 });
+
+describe('buildHealth feed-state surfacing', () => {
+  it('surfaces the effective per-feed states on the config section', async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      configValidation: { fingerprint: 'abcd1234', hard: [], soft: [] },
+      feedStates: { mail: 'on', calendar: 'off' },
+      probe: probeWith({}),
+    });
+    // A switched-off feed must be visible on the health
+    // surface itself (Dec 15, 2026: an off calendar feed was
+    // invisible here while coverage claimed every calendar
+    // mirrored).
+    expect(health.config).toEqual({
+      fingerprint: 'abcd1234',
+      hardFailures: [],
+      warnings: [],
+      feeds: { mail: 'on', calendar: 'off' },
+    });
+  });
+
+  it('omits feeds from the config section when the host does not wire the states', async () => {
+    const health = await buildHealth({
+      registry: await registryWithBoundAccount(),
+      tenantId: 'tenant-1',
+      ingestionEnabled: true,
+      knownEmails: ['andrew@example.com'],
+      configValidation: { fingerprint: 'abcd1234', hard: [], soft: [] },
+      probe: probeWith({}),
+    });
+    expect(health.config).toEqual({
+      fingerprint: 'abcd1234',
+      hardFailures: [],
+      warnings: [],
+    });
+    expect(health.config).not.toHaveProperty('feeds');
+  });
+});

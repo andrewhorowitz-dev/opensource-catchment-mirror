@@ -370,6 +370,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             configValidation: validateConfig(w.cfg, {
               debugSyncErrors: debugSyncErrorsEnabled(env),
             }),
+            feedStates: { mail: w.cfg.mailState, calendar: w.cfg.calendarState },
             probe: async (tenantId, accountId) => {
               const stub = w.accountStub(tenantId, accountId);
               const res = await stub.fetch('https://do/health');

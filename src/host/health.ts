@@ -31,7 +31,7 @@ import type { AccountStreamStats } from '../core/stream-stats.js';
 
 export type { AccountStreamStats } from '../core/stream-stats.js';
 import type { LastSyncError } from '../core/sync-error.js';
-import type { AccountId, TenantId } from '../core/types.js';
+import type { AccountId, FeedState, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
 import type { CalendarCoverage } from '../feeds/calendar/calendar.js';
 import type { ConfigIssue, ConfigValidation } from './config.js';
@@ -194,6 +194,16 @@ export interface ConfigHealth {
   fingerprint: string;
   hardFailures: ConfigIssue[];
   warnings: ConfigIssue[];
+  /**
+   * The effective per-feed states (§19) the deployment is
+   * running under — the same values the sync gates consult.
+   * Present when the host wires them in. A feed that is not
+   * 'on' collects nothing; until this field existed, a
+   * switched-off (or unparseable) calendar feed was invisible
+   * here while the coverage below still claimed every
+   * calendar mirrored (Dec 15, 2026).
+   */
+  feeds?: { mail: FeedState; calendar: FeedState };
 }
 
 export interface CollectorHealth {
@@ -237,6 +247,12 @@ export interface HealthDeps {
   debugSyncErrors?: boolean;
   /** The config-coherence validation of the effective config, when computed. */
   configValidation?: ConfigValidation;
+  /**
+   * The effective per-feed states (§19) from the host's
+   * config, surfaced on the health payload's config section
+   * so a switched-off feed is visible at a glance.
+   */
+  feedStates?: { mail: FeedState; calendar: FeedState };
   /** Per-account DO health probe. */
   probe: (tenantId: TenantId, accountId: AccountId) => Promise<{
     freshness: FreshnessVerdict;
@@ -361,6 +377,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
             fingerprint: deps.configValidation.fingerprint,
             hardFailures: deps.configValidation.hard,
             warnings: deps.configValidation.soft,
+            ...(deps.feedStates ? { feeds: deps.feedStates } : {}),
           },
         }
       : {}),

@@ -178,6 +178,7 @@ export function buildAccountEngine(deps: {
     coordinator,
     excludedCalendarNames: cfg.calendarExcludeNames,
     noPushCalendarNames: cfg.calendarNoPushNames,
+    feedState: cfg.calendarState,
     windowBackMs: cfg.calendarWindowBackMs,
     windowForwardMs: cfg.calendarWindowForwardMs,
   });

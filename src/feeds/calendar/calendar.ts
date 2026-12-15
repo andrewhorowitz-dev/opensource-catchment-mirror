@@ -67,7 +67,7 @@
  * paths, exactly as a mail failure does.
  */
 
-import type { CachedItem } from '../../core/types.js';
+import type { CachedItem, FeedState } from '../../core/types.js';
 import type { AccountCoordinator } from '../../core/coordinator.js';
 import type { TenantStore } from '../../store/firestore.js';
 import type {
@@ -221,6 +221,18 @@ export interface CalendarModuleDeps {
    */
   noPushCalendarNames?: readonly string[];
   /**
+   * The calendar feed's configured state (host configuration,
+   * CM_CALENDAR_STATE — §19). Coverage reports against it: a
+   * feed that is not 'on' collects nothing, so a selected
+   * calendar reports 'not-collecting', never 'mirrored'
+   * (Dec 15, 2026: a silently-off calendar feed left health
+   * claiming every calendar mirrored while sync returned
+   * zeros — the coverage surface must not be able to say
+   * 'mirrored' for a feed that cannot collect). Defaults to
+   * 'on' when the host does not wire it.
+   */
+  feedState?: FeedState;
+  /**
    * The window sync's back edge, in milliseconds before now
    * (host configuration, CM_CALENDAR_WINDOW_BACK_DAYS). Defaults
    * to CALENDAR_WINDOW_EDGE_DEFAULT_MS.
@@ -327,7 +339,7 @@ export interface CalendarCoverageEntry {
   /** The calendar's writability class (see classifyCalendar) — 'reference' is the truly read-only class. */
   accessClass: CalendarAccessClass;
   primary: boolean;
-  status: 'mirrored' | 'excluded';
+  status: 'mirrored' | 'excluded' | 'not-collecting';
   /**
    * True when the calendar is covered by polling only because
    * push is unsupported for it — learned (a persisted refusal
@@ -335,7 +347,9 @@ export interface CalendarCoverageEntry {
    * (CM_CALENDAR_NO_PUSH_NAMES), or super-public by class
    * (Google's browse calendars take no push by definition).
    * Always false for an excluded calendar: it is not
-   * collected at all.
+   * collected at all. Always false for a not-collecting
+   * calendar too: with the feed off there is no polling
+   * either — nothing covers it.
    */
   pushUnsupported: boolean;
 }
@@ -479,9 +493,15 @@ export class CalendarModule implements FeedModule {
       states.filter((s) => s.pushUnsupported === true).map((s) => s.calendarId),
     );
     const namedNoPush = this.noPushNameSet();
+    // The feed-state gate (§19): 'mirrored' is a claim that
+    // collection is happening. When the feed is not 'on' the
+    // sync paths collect nothing, so a selected calendar is
+    // 'not-collecting' — the claim this surface exists to keep
+    // honest (Dec 15, 2026).
+    const collecting = (this.deps.feedState ?? 'on') === 'on';
     return {
       calendars: entries.map((entry) => {
-        const mirrored = selectedIds.has(entry.id);
+        const mirrored = selectedIds.has(entry.id) && collecting;
         const key = this.nameKey(entry.summary);
         return {
           calendarId: entry.id,
@@ -489,7 +509,11 @@ export class CalendarModule implements FeedModule {
           accessRole: entry.accessRole ?? null,
           accessClass: classifyCalendar(entry),
           primary: entry.primary,
-          status: mirrored ? ('mirrored' as const) : ('excluded' as const),
+          status: !selectedIds.has(entry.id)
+            ? ('excluded' as const)
+            : collecting
+              ? ('mirrored' as const)
+              : ('not-collecting' as const),
           pushUnsupported:
             mirrored &&
             (learnedNoPush.has(entry.id) ||
