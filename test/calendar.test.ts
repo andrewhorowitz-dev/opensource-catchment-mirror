@@ -180,11 +180,11 @@ describe('calendar module sync', () => {
 
 describe('calendar selection (Dec 15, 2026)', () => {
   const RICH_LIST = [
-    { id: 'cal-primary', primary: true, summary: 'Main' },
-    { id: 'cal-family', primary: false, summary: 'Family' },
-    { id: 'cal-shared', primary: false, summary: 'Shared' },
-    { id: 'cal-bands', primary: false, summary: 'WOHS Bands' },
-    { id: 'cal-holidays', primary: false, summary: 'Holidays' },
+    { id: 'cal-primary', primary: true, summary: 'Main', accessRole: 'owner' },
+    { id: 'cal-family', primary: false, summary: 'Family', accessRole: 'owner' },
+    { id: 'cal-shared', primary: false, summary: 'Shared', accessRole: 'writer' },
+    { id: 'cal-bands', primary: false, summary: 'WOHS Bands', accessRole: 'reader' },
+    { id: 'cal-holidays', primary: false, summary: 'Holidays', accessRole: 'freeBusyReader' },
   ];
   const ALL_IDS = ['cal-bands', 'cal-family', 'cal-holidays', 'cal-primary', 'cal-shared'];
 
@@ -260,6 +260,28 @@ describe('calendar selection (Dec 15, 2026)', () => {
     const after = mod.planSelection(renamed);
     expect(after.selected.map((e) => e.id).sort()).toEqual(ALL_IDS);
     expect(after.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Family' }]);
+  });
+
+  it('calendarCoverage reports every calendar with its effective status', async () => {
+    const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Family', 'Nope'] });
+    const coverage = await mod.calendarCoverage();
+    expect(coverage.calendars).toEqual([
+      { calendarId: 'cal-primary', name: 'Main', accessRole: 'owner', primary: true, status: 'mirrored' },
+      { calendarId: 'cal-family', name: 'Family', accessRole: 'owner', primary: false, status: 'excluded' },
+      { calendarId: 'cal-shared', name: 'Shared', accessRole: 'writer', primary: false, status: 'mirrored' },
+      { calendarId: 'cal-bands', name: 'WOHS Bands', accessRole: 'reader', primary: false, status: 'mirrored' },
+      { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', primary: false, status: 'mirrored' },
+    ]);
+    expect(coverage.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
+  });
+
+  it('calendarCoverage marks the primary mirrored even when it is named in the exclusions', async () => {
+    const { mod } = makeModule(richClient([]), { excludedCalendarNames: ['Main'] });
+    const coverage = await mod.calendarCoverage();
+    expect(coverage.calendars.find((c) => c.calendarId === 'cal-primary')?.status).toBe('mirrored');
+    expect(coverage.warnings).toEqual([
+      { kind: 'primary-exclusion-ignored', name: 'Main', calendarId: 'cal-primary' },
+    ]);
   });
 
   it('ensureChannels registers channels for the selected calendars only and reports warnings', async () => {

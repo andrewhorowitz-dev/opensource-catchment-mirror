@@ -33,7 +33,10 @@ export type { AccountStreamStats } from '../core/stream-stats.js';
 import type { LastSyncError } from '../core/sync-error.js';
 import type { AccountId, TenantId } from '../core/types.js';
 import type { AccountRegistry } from '../auth/oauth.js';
+import type { CalendarCoverage } from '../feeds/calendar/calendar.js';
 import type { ConfigIssue, ConfigValidation } from './config.js';
+
+export type { CalendarCoverage } from '../feeds/calendar/calendar.js';
 
 /**
  * The collation scheduler state as carried on the health surface
@@ -128,6 +131,21 @@ export interface AccountHealth {
    * verdict's hard failures and warnings.
    */
   config?: AccountConfigHealth;
+  /**
+   * The account's calendar coverage (Dec 15, 2026) — present
+   * when the probe reports it: every calendar the account can
+   * see — name, Google calendar ID, accessRole, primary flag,
+   * and its effective status under the live configuration
+   * (mirrored / excluded) — computed at read time from the
+   * live calendar list, plus the selection warnings from the
+   * same computation. No event content. This is the published
+   * derived calendar list for fleet consumers (travel logic,
+   * the tracker, status pages read it rather than re-deriving
+   * the selection), and the per-calendar signal whose absence
+   * let the Family/Logistics coverage hole sit behind green
+   * account freshness (board item 833, first form).
+   */
+  calendars?: CalendarCoverage;
   /**
    * The account's collation scheduler state (§10.5) — present
    * when the probe reports it: the current pull window, the
@@ -230,6 +248,7 @@ export interface HealthDeps {
     usage?: UsageView;
     bufferStats?: BufferStatsView;
     config?: AccountConfigHealth;
+    calendars?: CalendarCoverage;
     collation?: AccountCollationHealth;
     streams?: AccountStreamStats;
     recentTombstones?: TombstoneRecord[];
@@ -271,6 +290,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         ...(probeResult.usage !== undefined ? { usage: probeResult.usage } : {}),
         ...(probeResult.bufferStats !== undefined ? { bufferStats: probeResult.bufferStats } : {}),
         ...(probeResult.config !== undefined ? { config: probeResult.config } : {}),
+        ...(probeResult.calendars !== undefined ? { calendars: probeResult.calendars } : {}),
         ...(probeResult.collation !== undefined ? { collation: probeResult.collation } : {}),
         ...(probeResult.streams !== undefined ? { streams: probeResult.streams } : {}),
         ...(probeResult.recentTombstones !== undefined && probeResult.recentTombstones.length > 0

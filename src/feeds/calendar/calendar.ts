@@ -105,6 +105,15 @@ export interface CalendarListEntry {
   id: string;
   primary: boolean;
   summary?: string;
+  /**
+   * The account's access to the calendar ('owner' | 'writer' |
+   * 'reader' | 'freeBusyReader'), as Google reports it. The
+   * selection never reads this — collection is a sweep — but
+   * the coverage surface publishes it: downstream consumers
+   * (travel logic, the tracker, status pages) key their own
+   * rules off it, Andrew's read-only/travel rule among them.
+   */
+  accessRole?: string;
 }
 
 export interface CalendarClient {
@@ -229,6 +238,31 @@ export interface CalendarSelection {
   warnings: CalendarSelectionWarning[];
 }
 
+/**
+ * One calendar's effective status in the cache, for the health
+ * surface (Dec 15, 2026 — the first form of the per-calendar
+ * coverage signal): every calendar the account can see, with
+ * the status the selection gives it. Computed from the live
+ * calendar list and the live configuration at read time —
+ * never stored — so the surface cannot drift from the rule
+ * the sync paths actually apply.
+ */
+export interface CalendarCoverageEntry {
+  calendarId: string;
+  /** The calendar's display name, when Google reports one. */
+  name: string | null;
+  /** The account's access to the calendar, when Google reports it (published for downstream consumers). */
+  accessRole: string | null;
+  primary: boolean;
+  status: 'mirrored' | 'excluded';
+}
+
+export interface CalendarCoverage {
+  calendars: CalendarCoverageEntry[];
+  /** Selection warnings from the same computation (unmatched names, the primary guard). */
+  warnings: CalendarSelectionWarning[];
+}
+
 export interface CalendarSyncOutcome {
   /** Aggregate over the account's selected calendars. */
   result: SyncResult;
@@ -326,6 +360,28 @@ export class CalendarModule implements FeedModule {
       if (!matched.has(key)) warnings.push({ kind: 'exclusion-unmatched', name });
     }
     return { selected, warnings };
+  }
+
+  /**
+   * The account's calendar coverage for the health surface:
+   * the live calendar list with each calendar's effective
+   * status under the current configuration. Read-time only —
+   * this lists and plans, it never syncs.
+   */
+  async calendarCoverage(): Promise<CalendarCoverage> {
+    const entries = await this.deps.client.calendarList();
+    const plan = this.planSelection(entries);
+    const selectedIds = new Set(plan.selected.map((entry) => entry.id));
+    return {
+      calendars: entries.map((entry) => ({
+        calendarId: entry.id,
+        name: entry.summary ?? null,
+        accessRole: entry.accessRole ?? null,
+        primary: entry.primary,
+        status: selectedIds.has(entry.id) ? ('mirrored' as const) : ('excluded' as const),
+      })),
+      warnings: plan.warnings,
+    };
   }
 
   private toCachedItem(ctx: FeedContext, ev: CalendarEvent): CachedItem {

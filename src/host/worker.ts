@@ -60,11 +60,13 @@ import {
   buildHealth,
   type AccountCollationHealth,
   type AccountConfigHealth,
+  type CalendarCoverage,
   type AccountStreamStats,
   type BufferStatsView,
   type SyncPauseState,
   type UsageView,
 } from './health.js';
+import { renderHealthHtml } from './health-html.js';
 import type { LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
@@ -368,6 +370,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 usage?: UsageView;
                 bufferStats?: BufferStatsView;
                 config?: AccountConfigHealth;
+                calendars?: CalendarCoverage;
                 collation?: AccountCollationHealth;
                 streams?: AccountStreamStats;
                 recentTombstones?: { id: string; at: number }[];
@@ -376,6 +379,15 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
               };
             },
           });
+          // Two presentations of the one payload (Dec 15,
+          // 2026): JSON for machines, a readable page for a
+          // person — a browser's Accept header asks for the
+          // page; API clients keep the JSON.
+          if ((request.headers.get('accept') ?? '').includes('text/html')) {
+            return new Response(renderHealthHtml(health), {
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            });
+          }
           return Response.json(health);
         }
         case '/revoke': {
