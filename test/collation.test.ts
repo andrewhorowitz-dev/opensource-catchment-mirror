@@ -19,7 +19,7 @@ import { configFromEnv, type CollectorEnv } from '../src/host/config.js';
 import { createCollectorWorker } from '../src/host/worker.js';
 import { InMemoryTenantStore } from '../src/store/firestore.js';
 import { createMemoryStores } from '../src/store/memory.js';
-import { NOW } from './helpers.js';
+import { AlarmStorage, NOW } from './helpers.js';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -650,30 +650,9 @@ const oauthHttp: GoogleOAuthHttp = {
   },
 };
 
-class RecordingStorage {
-  private readonly map = new Map<string, unknown>();
-  alarmAt: number | null = null;
-
-  async get<T>(key: string): Promise<T | undefined> {
-    return this.map.get(key) as T | undefined;
-  }
-  async put(key: string, value: unknown): Promise<void> {
-    this.map.set(key, value);
-  }
-  async delete(key: string): Promise<boolean> {
-    return this.map.delete(key);
-  }
-  async setAlarm(at: number): Promise<void> {
-    this.alarmAt = at;
-  }
-  async getAlarm(): Promise<number | null> {
-    return this.alarmAt;
-  }
-}
-
 function makeDO() {
   const stores = createMemoryStores();
-  const storage = new RecordingStorage();
+  const storage = new AlarmStorage();
   const env: CoordinatorEnv = {
     CM_TENANT_ID: 'tenant-1',
     CM_PROJECT_ID: 'catchment-mirror-test',
@@ -714,7 +693,7 @@ async function makeEmptyDO() {
     exchanger: { async refresh() { return { accessToken: 'x', expiresAt: Date.now() + 3600_000 }; } },
   });
   await vault.putRefreshToken('tenant-1', 'sub-123', 'rt-seed');
-  const storage = new RecordingStorage();
+  const storage = new AlarmStorage();
   const env: CoordinatorEnv = {
     CM_TENANT_ID: 'tenant-1',
     CM_PROJECT_ID: 'catchment-mirror-test',
@@ -845,7 +824,7 @@ async function makeCountedDO(counter: { watch: number; history: number; total: n
     exchanger: { async refresh() { return { accessToken: 'x', expiresAt: Date.now() + 3600_000 }; } },
   });
   await vault.putRefreshToken('tenant-1', 'sub-123', 'rt-seed');
-  const storage = new RecordingStorage();
+  const storage = new AlarmStorage();
   const env: CoordinatorEnv = {
     CM_TENANT_ID: 'tenant-1',
     CM_PROJECT_ID: 'catchment-mirror-test',
@@ -1026,7 +1005,7 @@ describe('Durable Object cursor cap under a failing reconciliation leg', () => {
       },
     });
     await vault.putRefreshToken('tenant-1', 'sub-123', 'rt-seed');
-    const storage = new RecordingStorage();
+    const storage = new AlarmStorage();
     const env: CoordinatorEnv = {
       CM_TENANT_ID: 'tenant-1',
       CM_PROJECT_ID: 'catchment-mirror-test',
@@ -1056,7 +1035,7 @@ describe('Durable Object cursor cap under a failing reconciliation leg', () => {
 
   async function expectCapRebaseline(
     instance: AccountSyncDO,
-    storage: RecordingStorage,
+    storage: AlarmStorage,
     stores: ReturnType<typeof createMemoryStores>,
   ) {
     // The stale cursor was never pulled from: consuming it
@@ -1217,7 +1196,7 @@ describe('worker /collation/reset route', () => {
 
   function makeWorkerEnv(operatorKey?: string) {
     const stores = createMemoryStores();
-    const storages = new Map<string, RecordingStorage>();
+    const storages = new Map<string, AlarmStorage>();
     const namespace = {
       idFromName(name: string) {
         return { name };
@@ -1225,7 +1204,7 @@ describe('worker /collation/reset route', () => {
       get(id: { name: string }) {
         let storage = storages.get(id.name);
         if (!storage) {
-          storage = new RecordingStorage();
+          storage = new AlarmStorage();
           storages.set(id.name, storage);
         }
         const doEnv: CoordinatorEnv = {
@@ -1293,7 +1272,7 @@ describe('worker /collation/reset route', () => {
 
   it('resets the account collation to fresh state and audits it', async () => {
     const { stores, env, handlers, storages } = makeWorkerEnv(OPERATOR_KEY);
-    const storage = new RecordingStorage();
+    const storage = new AlarmStorage();
     storages.set('andrew:sub-1', storage);
     await storage.put('collation', {
       windowMs: 2050 * SECOND,

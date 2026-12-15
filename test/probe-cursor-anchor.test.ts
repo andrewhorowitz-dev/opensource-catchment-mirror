@@ -13,7 +13,7 @@ import {
 import { AccountCoordinator, MemoryStorage } from '../src/core/coordinator.js';
 import { AccountSyncDO, type CoordinatorEnv } from '../src/core/durable-object.js';
 import { createMemoryStores } from '../src/store/memory.js';
-import { NOW } from './helpers.js';
+import { AlarmStorage, NOW } from './helpers.js';
 
 /**
  * The probe is cursor-anchored (Dec 14, 2026 ruling): staleness
@@ -153,27 +153,6 @@ const oauthHttp: GoogleOAuthHttp = {
     return { sub: 'sub-1', email: 'user@example.com', email_verified: true };
   },
 };
-
-class AlarmStorage {
-  private readonly map = new Map<string, unknown>();
-  alarmAt: number | null = null;
-
-  async get<T>(key: string): Promise<T | undefined> {
-    return this.map.get(key) as T | undefined;
-  }
-  async put(key: string, value: unknown): Promise<void> {
-    this.map.set(key, value);
-  }
-  async delete(key: string): Promise<boolean> {
-    return this.map.delete(key);
-  }
-  async setAlarm(at: number): Promise<void> {
-    this.alarmAt = at;
-  }
-  async getAlarm(): Promise<number | null> {
-    return this.alarmAt;
-  }
-}
 
 /** Fake Gmail transport for a healthy, empty mailbox, counting calls. */
 function countingGmailFetch(counter: { total: number }) {
