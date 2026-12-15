@@ -320,6 +320,17 @@ Recording is not alerting. Workers Issues detects uncaught exceptions, failed in
 
 The account carries a `workers_observability_real_time_issue` notification policy (email), so a first occurrence reaches the operator in minutes instead of at the next health poll. Emission is unconditional — error is the top of the §10.8 ladder, above every floor — and it is one line per recorded failure, so log volume stays proportionate (no success-path logging is added anywhere).
 
+### 10.10 The per-feed pull gate (Dec 15, 2026 — Phase 1 of the strict mirror ruling)
+
+The account Object records pull state per feed: the last attempt, the last success, the last failure (error class, machine code, failure class — the §10.6 sanitized shape), the consecutive-failure count, and the next-retry time. Every pull entry point (reader-driven fills, explicit sync calls, the alarm's sync legs) consults the gate for the feed it is about to pull, AFTER the §10.4 gate:
+
+- a pending push notification admits a pull at any time;
+- otherwise a pull is admitted only when the next-retry time is unset (never attempted) or reached;
+- admission stamps the attempt AND sets the next-retry time one probe interval out (§10.5's `CM_COLLATE_PROBE_AFTER_HOURS`, one hour by default) BEFORE the pull runs — the cadence holds on the attempt alone, whether the pull succeeds, fails, or its outcome is never recorded;
+- a recorded failure re-anchors the next retry to one interval after the failure; a recorded success clears the failure count and anchors the next probe one interval after it.
+
+The state is served in the owner health payload per account (`pulls`), sourced only from Object state. The defect this repairs: the §10.5 probe pacing anchored on the last PULL, which was stamped only on gate admission — a feed whose pulls were driven by reader fills (which pass the sync gate but were not the collation probe) could be re-probed at window pace indefinitely with no failure ever recorded against it, so a rate-limited account (the Dec 15, 2026 `rateLimitExceeded` run) kept being probed and kept its own rate limit alive. Rationale (Andrew, Dec 15, 2026): while we keep probing, we keep rate-limiting ourselves further; once the hourly gate holds, the upstream rate limit eases on its own.
+
 ## 11. Read contract
 
 Callers see one interface and no layers. Every read is served from the Durable Object cache; a caller never reads the bottom layer (Google) directly, and values found by a bottom-layer pull are never handed straight back — they land in the cache first and the caller is then served from there. A fill makes a read slower, never different in shape. Concurrent misses for one account collapse into a single pull via the Durable Object's serialization (§7).

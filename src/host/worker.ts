@@ -64,6 +64,7 @@ import {
   type CalendarCoverage,
   type AccountStreamStats,
   type BufferStatsView,
+  type PullGateView,
   type SyncPauseState,
   type UsageView,
 } from './health.js';
@@ -384,6 +385,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
                 pause?: SyncPauseState | null;
                 usage?: UsageView;
                 bufferStats?: BufferStatsView;
+                pulls?: PullGateView;
                 config?: AccountConfigHealth;
                 feeds?: { mail: EffectiveFeedState; calendar: EffectiveFeedState };
                 calendars?: CalendarCoverage;
