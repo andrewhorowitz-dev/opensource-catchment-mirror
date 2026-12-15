@@ -381,8 +381,22 @@ export class AccountSyncDO implements DurableObject {
         // no failure — the read is served from whatever the cache
         // holds (or the contract's retry-later outcomes), and no
         // attempt reaches the upstream API.
+        // Capture the notification marker BEFORE the sync gate:
+        // the gate's collation admission consumes it, and the
+        // pull gate below must judge by the state the path
+        // started with.
+        const notificationPending =
+          ((await this.coordinator.getCollationState()).pendingNotificationAt ?? null) !== null;
         const gate = await this.syncGate();
         if (!gate.allowed) return;
+        // The per-feed pull gate (Dec 15, 2026): without a push
+        // notification, this feed was already probed inside the
+        // probe interval — the fill does not run, and the read
+        // serves the cache as it stands. This is the gate that
+        // stops reader traffic from re-probing a rate-limited
+        // account into its own rate limit.
+        const pullGate = await this.coordinator.pullGate(feed, { notificationPending });
+        if (!pullGate.allowed) return;
         try {
           setSpanAttributes({ 'trigger.kind': 'read-fill' });
           // The fill pulls the feed the read asked for (Phase 2):
@@ -402,6 +416,7 @@ export class AccountSyncDO implements DurableObject {
           } else if (feed === 'mail') {
             await withPullDeadline(Promise.resolve(this.engine?.syncMail()), cfg.pullDeadlineMs);
           }
+          await this.coordinator.recordFeedPullSuccess(feed);
         } catch (err) {
           // A failed fill IS a failed sync: record it in the health
           // signals, the same recording the alarm path has always
@@ -413,6 +428,11 @@ export class AccountSyncDO implements DurableObject {
           // (§10.6), which the span records here as well.
           const errorRecord = await this.coordinator.recordSyncFailure({ error: err });
           if (errorRecord) recordSpanSyncError(errorRecord);
+          // The per-feed gate record (§pull-gate): the failure
+          // lands in the feed's own state — class/code, time,
+          // count, next retry — the record the gate and the
+          // health surface both read.
+          await this.coordinator.recordFeedPullFailure(feed, err);
           if ((await this.debugCapture()).on) {
             this.debugLastSyncError = describeErrorForDebug(err);
           }
@@ -774,6 +794,13 @@ export class AccountSyncDO implements DurableObject {
           // usage section — the cheap layer's ratio against the
           // metered layer it protects.
           const bufferStats = await this.coordinator.getBufferStats();
+          // The per-feed pull-gate records (Dec 15, 2026): last
+          // attempt / success / failure per feed, the failure
+          // marker, the consecutive count, and the next-retry
+          // time — all from this Object's own state, so the
+          // failing account's discipline is visible exactly
+          // where the failure is recorded.
+          const pulls = await this.coordinator.getPullGateView();
           // The config-coherence state (§10.5): the cached
           // verdict this Object's gate acts on, the fingerprint
           // it was stored under, the fingerprint the effective
@@ -854,6 +881,7 @@ export class AccountSyncDO implements DurableObject {
             ...(pause !== null ? { pause } : {}),
             usage,
             bufferStats,
+            pulls,
             config,
             ...(feeds !== undefined ? { feeds } : {}),
             collation: {
@@ -931,6 +959,11 @@ export class AccountSyncDO implements DurableObject {
           // retrying a gated call would recreate the hammering
           // the gate exists to stop. stop-watch and purge are
           // exempt: revocation work always continues.
+          // Capture the notification marker before the sync
+          // gate consumes it (the pull gate below judges by the
+          // state the path started with).
+          const notificationPending =
+            ((await this.coordinator.getCollationState()).pendingNotificationAt ?? null) !== null;
           if (body.kind !== 'stop-watch' && body.kind !== 'purge') {
             const gate = await this.syncGate();
             if (!gate.allowed) {
@@ -943,6 +976,30 @@ export class AccountSyncDO implements DurableObject {
             }
           }
           const { engine, stores } = this.wiring();
+          // The per-feed pull gate (Dec 15, 2026) on the
+          // pull-shaped kinds: a direct /sync is an automatic
+          // attempt too — without a notification it obeys the
+          // probe cadence exactly like a fill. Kinds that are
+          // not pulls (stop-watch, purge, renewals) are exempt,
+          // as they are from the sync gate above. A gated kind
+          // answers the same success-shaped skip.
+          const kindFeed: FeedId | null =
+            body.kind === 'sync-calendar'
+              ? 'calendar'
+              : body.kind === undefined || body.kind === 'sync' || body.kind === 'reconcile'
+                ? 'mail'
+                : null;
+          if (kindFeed !== null) {
+            const pullGate = await this.coordinator.pullGate(kindFeed, { notificationPending });
+            if (!pullGate.allowed) {
+              return Response.json({
+                ok: true,
+                kind: body.kind ?? 'sync',
+                skipped: pullGate.reason,
+                retryAt: pullGate.retryAt,
+              });
+            }
+          }
           // The pull-shaped legs run under the whole-pull
           // watchdog (§10.4): a never-settling leg expires as a
           // TimeoutError and is recorded by the catch below,
@@ -964,11 +1021,13 @@ export class AccountSyncDO implements DurableObject {
                 return Response.json({ ok: true, kind: 'renew-calendar-channels' });
               case 'sync-calendar': {
                 const summary = await withPullDeadline(engine.syncCalendar(), pullDeadlineMs);
+                await this.coordinator.recordFeedPullSuccess('calendar');
                 await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'sync-calendar', ...summary });
               }
               case 'reconcile': {
                 const summary = await withPullDeadline(engine.reconcile(), pullDeadlineMs);
+                await this.coordinator.recordFeedPullSuccess('mail');
                 await this.coordinator.markReconciled();
                 await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'reconcile', ...summary });
@@ -981,6 +1040,7 @@ export class AccountSyncDO implements DurableObject {
               }
               default: {
                 const summary = await withPullDeadline(engine.syncMail(), pullDeadlineMs);
+                await this.coordinator.recordFeedPullSuccess('mail');
                 await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'sync', ...summary });
               }
@@ -1000,6 +1060,9 @@ export class AccountSyncDO implements DurableObject {
             }
             const errorRecord = await this.coordinator.recordSyncFailure({ error: err });
             if (errorRecord) recordSpanSyncError(errorRecord);
+            if (kindFeed !== null) {
+              await this.coordinator.recordFeedPullFailure(kindFeed, err);
+            }
             await this.rearmQuietly();
             throw err;
           }
@@ -1391,6 +1454,11 @@ export class AccountSyncDO implements DurableObject {
       // pull runs; and with no notification pending and the probe
       // not due, the fire does nothing external at all — there
       // is no reason to make the call.
+      // Capture the notification marker before the collation
+      // gate consumes it (see the fill path): the pull gate
+      // below judges by the state this fire started with.
+      const notificationPending =
+        ((await this.coordinator.getCollationState()).pendingNotificationAt ?? null) !== null;
       const collation = await this.coordinator.collationGate();
       if (!collation.allowed) return;
       // The hard-class pause (§10.7): the alarm's sync leg
@@ -1416,15 +1484,30 @@ export class AccountSyncDO implements DurableObject {
       // finally re-arms. Before the watchdog, one parked leg
       // froze the whole account for ~1 hour with no failure on
       // record (Dec 15, 2026).
-      try {
-        await withPullDeadline(engine.syncMail(), cfg.pullDeadlineMs);
-      } catch (err) {
-        if (await recordFailure(err)) return;
+      // The per-feed pull gate (Dec 15, 2026) on the alarm's
+      // sync legs: a leg whose feed was already probed inside
+      // the interval (and has no notification pending) is
+      // skipped WITHOUT recording anything — a gated skip is
+      // not a failure, and the leg runs at the next due probe.
+      // The gate admission stamps the attempt, so the cadence
+      // holds even when a leg's outcome goes unrecorded.
+      if ((await this.coordinator.pullGate('mail', { notificationPending })).allowed) {
+        try {
+          await withPullDeadline(engine.syncMail(), cfg.pullDeadlineMs);
+          await this.coordinator.recordFeedPullSuccess('mail');
+        } catch (err) {
+          await this.coordinator.recordFeedPullFailure('mail', err);
+          if (await recordFailure(err)) return;
+        }
       }
-      try {
-        await withPullDeadline(engine.syncCalendar(), cfg.pullDeadlineMs);
-      } catch (err) {
-        await recordFailure(err);
+      if ((await this.coordinator.pullGate('calendar', { notificationPending })).allowed) {
+        try {
+          await withPullDeadline(engine.syncCalendar(), cfg.pullDeadlineMs);
+          await this.coordinator.recordFeedPullSuccess('calendar');
+        } catch (err) {
+          await this.coordinator.recordFeedPullFailure('calendar', err);
+          await recordFailure(err);
+        }
       }
     } catch (err) {
       await recordFailure(err);

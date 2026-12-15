@@ -28,6 +28,9 @@ import type {
 
 export type { BufferStatsView, SyncPauseState, UsageView } from '../core/coordinator.js';
 import type { AccountStreamStats } from '../core/stream-stats.js';
+import type { PullGateView } from '../core/pull-gate.js';
+
+export type { PullGateView } from '../core/pull-gate.js';
 
 export type { AccountStreamStats } from '../core/stream-stats.js';
 import type { LastSyncError } from '../core/sync-error.js';
@@ -123,6 +126,16 @@ export interface AccountHealth {
    * is the buffer's justification, readable at a glance.
    */
   bufferStats?: BufferStatsView;
+  /**
+   * The account's per-feed pull-gate records (Dec 15, 2026) —
+   * present when the probe reports them: per feed, the last
+   * attempt / success / failure timestamps, the failure marker
+   * (class/code only), the consecutive-failure count, and the
+   * next-retry time the probe cadence enforces. Read from the
+   * account Object's own state — the same record the gate
+   * consults — so the discipline and its evidence are one thing.
+   */
+  pulls?: PullGateView;
   /**
    * The account's config-coherence state (§10.5) — present when
    * the probe reports it: the cached verdict's fingerprint, the
@@ -281,6 +294,7 @@ export interface HealthDeps {
     pause?: SyncPauseState | null;
     usage?: UsageView;
     bufferStats?: BufferStatsView;
+    pulls?: PullGateView;
     config?: AccountConfigHealth;
     feeds?: { mail: EffectiveFeedState; calendar: EffectiveFeedState };
     calendars?: CalendarCoverage;
@@ -324,6 +338,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
         ...(probeResult.pause ? { pause: probeResult.pause } : {}),
         ...(probeResult.usage !== undefined ? { usage: probeResult.usage } : {}),
         ...(probeResult.bufferStats !== undefined ? { bufferStats: probeResult.bufferStats } : {}),
+        ...(probeResult.pulls !== undefined ? { pulls: probeResult.pulls } : {}),
         ...(probeResult.config !== undefined ? { config: probeResult.config } : {}),
         ...(probeResult.feeds !== undefined ? { feeds: probeResult.feeds } : {}),
         ...(probeResult.calendars !== undefined ? { calendars: probeResult.calendars } : {}),

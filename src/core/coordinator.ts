@@ -54,6 +54,18 @@ import {
   logSyncFailure,
   type LastSyncError,
 } from './sync-error.js';
+import {
+  applyPullAttempt,
+  applyPullFailure as applyGateFailure,
+  applyPullSuccess as applyGateSuccess,
+  pullGateDecision,
+  EMPTY_FEED_PULL_STATE,
+  type FeedPullState,
+  type PullGateDecision,
+  type PullGateView,
+} from './pull-gate.js';
+
+export type { FeedPullState, PullGateDecision, PullGateView } from './pull-gate.js';
 
 export type { LastSyncError } from './sync-error.js';
 export type { CollationGateDecision, CollationLogEntry, CollationPolicy, CollationState } from './collation.js';
@@ -113,6 +125,7 @@ const PAUSE_KEY = 'sync-pause';
 const USAGE_KEY = 'usage-counters';
 const BUFFER_STATS_KEY = 'buffer-stats';
 const CONFIG_STATE_KEY = 'config-state';
+const PULL_GATE_KEY = 'pull-gate';
 
 /**
  * The interval at which the full reconciliation (watch renewal +
@@ -924,6 +937,87 @@ export class AccountCoordinator {
     return { day, feeds };
   }
 
+  // ------------------------------------------------------------------
+  // The per-feed pull gate (Dec 15, 2026, src/core/pull-gate.ts):
+  // the probe cadence and the failure record the health surface
+  // serves. Persisted per feed in this Object's storage — the
+  // gate's state is DO state, so a probe decision never needs a
+  // Firestore read, and the failure a pull records is the same
+  // record the next gate consults.
+  // ------------------------------------------------------------------
+
+  /** One feed's pull-gate record. */
+  async getFeedPullState(feed: FeedId): Promise<FeedPullState> {
+    const states = await this.storage.get<Partial<Record<FeedId, FeedPullState>>>(PULL_GATE_KEY);
+    return states?.[feed] ?? { ...EMPTY_FEED_PULL_STATE };
+  }
+
+  private async putFeedPullState(feed: FeedId, state: FeedPullState): Promise<void> {
+    const states = (await this.storage.get<Partial<Record<FeedId, FeedPullState>>>(PULL_GATE_KEY)) ?? {};
+    await this.storage.put(PULL_GATE_KEY, { ...states, [feed]: state });
+  }
+
+  /** Every feed's pull-gate record (the health surface's pulls section). */
+  async getPullGateView(): Promise<PullGateView> {
+    const view = {} as PullGateView;
+    for (const feed of FEED_IDS) view[feed] = await this.getFeedPullState(feed);
+    return view;
+  }
+
+  /**
+   * Consult the pull gate for one feed AND, on admission, stamp
+   * the attempt — the stamp is what holds the probe cadence for
+   * the next hour even when the attempt's outcome is never
+   * recorded. Notification pendingness is the collation state's
+   * marker (account-level: the push channels stamp one marker —
+   * either feed's channel arriving is push evidence).
+   */
+  async pullGate(feed: FeedId, opts: { notificationPending?: boolean } = {}): Promise<PullGateDecision> {
+    const state = await this.getFeedPullState(feed);
+    // The pending marker may be captured by the caller BEFORE
+    // the collation gate consumes it (the sync gate and the
+    // alarm both admit through collation first, and admission
+    // clears the marker): a notification that was pending when
+    // the path started must still count at this gate.
+    const notificationPending =
+      opts.notificationPending ??
+      ((await this.getCollationState()).pendingNotificationAt ?? null) !== null;
+    const decision = pullGateDecision(state, this.now(), {
+      notificationPending,
+    });
+    if (decision.allowed) {
+      await this.putFeedPullState(
+        feed,
+        applyPullAttempt(state, this.now(), this.collationPolicy.probeAfterMs),
+      );
+    }
+    return decision;
+  }
+
+  /** Record one feed's failed pull in the gate state (alongside the account-level recording). */
+  async recordFeedPullFailure(feed: FeedId, error: unknown): Promise<void> {
+    const marker = classifySyncError(error);
+    const code = failureCode(marker);
+    const state = await this.getFeedPullState(feed);
+    await this.putFeedPullState(
+      feed,
+      applyGateFailure(state, this.now(), this.collationPolicy.probeAfterMs, {
+        class: marker.class,
+        ...(code !== undefined ? { code } : {}),
+        failureClass: classifyFailureClass(marker),
+      }),
+    );
+  }
+
+  /** Record one feed's successful pull in the gate state. */
+  async recordFeedPullSuccess(feed: FeedId): Promise<void> {
+    const state = await this.getFeedPullState(feed);
+    await this.putFeedPullState(
+      feed,
+      applyGateSuccess(state, this.now(), this.collationPolicy.probeAfterMs),
+    );
+  }
+
   async freshness(feedSignals?: Partial<HealthSignals>): Promise<FreshnessVerdict> {
     const signals = { ...(await this.getSignals()), ...feedSignals };
     return computeFreshness(signals, this.now());
@@ -1088,6 +1182,7 @@ export class AccountCoordinator {
       await this.storage.delete(USAGE_KEY);
       await this.storage.delete(BUFFER_STATS_KEY);
       await this.storage.delete(CONFIG_STATE_KEY);
+      await this.storage.delete(PULL_GATE_KEY);
     });
   }
 }
