@@ -67,12 +67,13 @@ import {
   type UsageView,
 } from './health.js';
 import { renderHealthHtml } from './health-html.js';
-import type { LastSyncError } from '../core/sync-error.js';
+import { classifySyncError, type LastSyncError } from '../core/sync-error.js';
 import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
 import { handleCalendarWebhook } from './calendar-webhook.js';
 import { handleAuthenticate, handleRead, handleReadStream } from './reader.js';
 import { resolveReaderKey } from './reader-keys.js';
+import { TokenResolutionCache } from './token-cache.js';
 import { loadReadKeyPair, type ReadKeyPair } from '../core/read-encrypt.js';
 
 export interface CollectorWorkerDeps {
@@ -113,6 +114,14 @@ function htmlPage(title: string, body: string): Response {
 }
 
 export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
+  // The token-resolution cache (#846): one instance per Worker
+  // (isolate) — it fronts the Firestore-backed token stores for
+  // /authenticate, the data routes, and /health's auth leg, so a
+  // warm isolate stops paying Firestore reads per request. Its
+  // TTL is the revocation bound for new resolutions; see
+  // token-cache.ts for the tradeoff and what is NOT cached
+  // (stream liveness, negative results).
+  const tokenCache = new TokenResolutionCache();
   // The stored read-encryption pair (§11.2), loaded lazily and
   // memoized per deposited value: key loading involves a WebCrypto
   // import + a correspondence check, and the pair changes only
@@ -310,6 +319,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
             clientTokenStore: w.stores.writer.clientTokenStore,
+            tokenCache,
             auditLog: w.stores.writer.auditLog,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
@@ -323,6 +333,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
             clientTokenStore: w.stores.writer.clientTokenStore,
+            tokenCache,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
             readKeyPair: () => readKeyPair(w.secrets),
@@ -335,6 +346,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             cfg: w.cfg,
             readerKeyStore: w.stores.reader.readerKeyStore,
             clientTokenStore: w.stores.writer.clientTokenStore,
+            tokenCache,
             tenantIds: [w.cfg.tenantId],
             accountStub: w.accountStub,
             readKeyPair: () => readKeyPair(w.secrets),
@@ -346,6 +358,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             w.stores.reader.readerKeyStore,
             [w.cfg.tenantId],
             request.headers.get('authorization'),
+            tokenCache,
           );
           if (!resolved) return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
           const health = await buildHealth({
@@ -594,7 +607,15 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       }
     } catch (err) {
       // Minimal surface (§8.2): no internal detail in responses.
-      void err;
+      // The failure is still EMITTED at error level (§10.9) with
+      // the sanitized class marker only — class name and machine
+      // code, never the message — so Workers Issues and the
+      // account alert policy see a handled failure that the bare
+      // 500 alone would leave invisible.
+      const marker = classifySyncError(err);
+      console.error(
+        `request failed: class=${marker.class} code=${marker.code ?? 'none'}`,
+      );
       return new Response('request failed', { status: 500 });
     }
   }
