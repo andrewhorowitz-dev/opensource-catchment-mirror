@@ -30,13 +30,13 @@ describe('RestCalendarClient', () => {
         return jsonResponse({ items: [{ id: 'cal-b' }] });
       }
       return jsonResponse({
-        items: [{ id: 'cal-a', primary: true, summary: 'Main', accessRole: 'owner' }],
+        items: [{ id: 'cal-a', primary: true, summary: 'Main' }],
         nextPageToken: 'next-1',
       });
     }) as typeof fetch;
     const entries = await makeClient(fetchFn).calendarList();
     expect(entries).toEqual([
-      { id: 'cal-a', primary: true, summary: 'Main', accessRole: 'owner' },
+      { id: 'cal-a', primary: true, summary: 'Main' },
       { id: 'cal-b', primary: false },
     ]);
     expect(urls).toHaveLength(2);

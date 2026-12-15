@@ -38,23 +38,23 @@
  *    IDs are unique only within their calendar, so keying the
  *    cache by the bare event ID would let two calendars overwrite
  *    — or cancel away — each other's events.
- *  - Which calendars are cached is a selection over the
- *    account's WRITABLE calendars (Dec 15, 2026): every calendar
- *    the account owns or can write (accessRole owner or writer)
- *    is cached, minus the exclusions the host names in its
- *    configuration (CM_CALENDAR_EXCLUDE_NAMES — calendar names,
- *    resolved against the live calendar list on every pass).
- *    Read-only calendars are never cached, whatever the
- *    configuration says: read-only calendars should not derive
- *    travel events; writable calendars duplicate what's
- *    important. The account's primary calendar is always
- *    cached, even if named in the exclusions. An exclusion
- *    naming no writable calendar (a typo, a rename, a read-only
- *    calendar) is reported on the pass's outcome and audit-logged
- *    by the engine — never a silent no-op. (This supersedes the
- *    primary-plus-CM_CALENDAR_IDS selection the module shipped
- *    with, whose ID list never carried usable values live, so
- *    only the primary ever synced.)
+ *  - Which calendars are cached is a full sweep minus named
+ *    exclusions (Dec 15, 2026): the collector is collection
+ *    only, and collection mirrors EVERY calendar the account
+ *    can see — owner, writer, and reader alike — minus the
+ *    exclusions the host names in its configuration
+ *    (CM_CALENDAR_EXCLUDE_NAMES — calendar names, resolved
+ *    against the live calendar list on every pass). The
+ *    account's primary calendar is always cached, even if
+ *    named in the exclusions. An exclusion naming no calendar
+ *    at all (a typo, a rename) is reported on the pass's
+ *    outcome and audit-logged by the engine — never a silent
+ *    no-op. Andrew's rule that read-only calendars should not
+ *    derive travel events lives DOWNSTREAM, in the readers
+ *    that consume the cache, not in collection. (This
+ *    supersedes the primary-plus-CM_CALENDAR_IDS selection the
+ *    module shipped with, whose ID list never carried usable
+ *    values live, so only the primary ever synced.)
  *
  * Recording discipline (§10.4): this module never records sync
  * success or failure itself. The account's freshness signals and
@@ -105,8 +105,6 @@ export interface CalendarListEntry {
   id: string;
   primary: boolean;
   summary?: string;
-  /** The account's access to the calendar ('owner' | 'writer' | 'reader' | 'freeBusyReader'), as Google reports it. */
-  accessRole?: string;
 }
 
 export interface CalendarClient {
@@ -184,8 +182,8 @@ export interface CalendarModuleDeps {
   /**
    * Calendar NAMES to leave out of the cache (host configuration,
    * CM_CALENDAR_EXCLUDE_NAMES). Matched against each calendar's
-   * summary — trimmed, case-insensitively — on every pass. Only
-   * writable calendars can be excluded; the primary never is.
+   * summary — trimmed, case-insensitively — on every pass. Any
+   * calendar can be excluded except the primary, which never is.
    */
   excludedCalendarNames?: readonly string[];
   /**
@@ -221,7 +219,7 @@ export interface SingleCalendarSync {
  * audit-logs them (§8.3 pattern).
  */
 export type CalendarSelectionWarning =
-  /** The name matched no writable calendar (misspelled, renamed, or it names a read-only calendar). */
+  /** The name matched no calendar on the account (misspelled or renamed). */
   | { kind: 'exclusion-unmatched'; name: string }
   /** The name matched the primary calendar, which is always cached: the exclusion was ignored. */
   | { kind: 'primary-exclusion-ignored'; name: string; calendarId: string };
@@ -285,13 +283,12 @@ export class CalendarModule implements FeedModule {
 
   /**
    * Resolve the selection against one live calendar list
-   * (Dec 15, 2026): every writable calendar (accessRole owner
-   * or writer), minus the configured name exclusions; the
-   * primary is always selected — an exclusion naming it is
-   * ignored and reported. Read-only calendars are never
-   * selected, and an exclusion naming only a read-only calendar
-   * (or nothing at all) is reported as unmatched. Name matching
-   * is trimmed and case-insensitive: the list is operator-typed
+   * (Dec 15, 2026): every calendar on the list, minus the
+   * configured name exclusions; the primary is always
+   * selected — an exclusion naming it is ignored and
+   * reported. An exclusion naming no calendar at all is
+   * reported as unmatched. Name matching is trimmed and
+   * case-insensitive: the list is operator-typed
    * configuration, and a case slip must not silently change
    * the selection.
    */
@@ -319,7 +316,6 @@ export class CalendarModule implements FeedModule {
         selected.push(entry);
         continue;
       }
-      if (entry.accessRole !== 'owner' && entry.accessRole !== 'writer') continue;
       if (named) {
         matched.add(key!);
         continue;

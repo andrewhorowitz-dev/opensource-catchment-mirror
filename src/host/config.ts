@@ -247,14 +247,14 @@ export interface CollectorConfig {
   calendarWindowForwardMs: number;
   /**
    * Calendar NAMES to leave out of the cache (Dec 15, 2026):
-   * the selection is every writable calendar on the account
-   * minus this list, resolved against the live calendar list
-   * on every pass; read-only calendars are never selected and
-   * the primary never excluded. From CM_CALENDAR_EXCLUDE_NAMES
-   * (comma-separated). This supersedes CM_CALENDAR_IDS —
-   * retired the same day: the old list named IDs to ADD to a
-   * primary-only selection, and it never carried usable values
-   * live, so only the primary ever synced.
+   * collection is a full sweep — every calendar the account
+   * can see is mirrored minus this list, resolved against the
+   * live calendar list on every pass; the primary is never
+   * excluded. From CM_CALENDAR_EXCLUDE_NAMES (comma-separated).
+   * This supersedes CM_CALENDAR_IDS — retired the same day:
+   * the old list named IDs to ADD to a primary-only selection,
+   * and it never carried usable values live, so only the
+   * primary ever synced.
    */
   calendarExcludeNames: readonly string[];
   /**
@@ -381,9 +381,9 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_CALENDAR_WINDOW_FORWARD_DAYS?: string;
   /**
    * Calendar names to exclude from the cache (Dec 15, 2026) —
-   * a comma-separated plain var, never a secret. The selection
-   * is every writable calendar minus these names; absent means
-   * no exclusions. (Supersedes CM_CALENDAR_IDS, retired.)
+   * a comma-separated plain var, never a secret. Collection
+   * mirrors every visible calendar minus these names; absent
+   * means no exclusions. (Supersedes CM_CALENDAR_IDS, retired.)
    */
   CM_CALENDAR_EXCLUDE_NAMES?: string;
   /**
