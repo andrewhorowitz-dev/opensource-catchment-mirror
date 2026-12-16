@@ -1,0 +1,6 @@
+# Fleet standard — repo-standards (fleet-kit): one catch-all owner, so
+# GitHub requests Andrew's review on every pull request. The request is
+# never made of a PR's own author; that is what pairs this file with
+# bot authorship under the fleet's approval regime. Change the standard
+# in fleet-kit, not this file.
+* @andrewdhorowitz
