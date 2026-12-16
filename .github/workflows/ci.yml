@@ -1,7 +1,15 @@
 name: CI
 
+# Concurrency (Dec 16, 2026): one run of this workflow per ref at a
+# time — a new PR head cancels the stale head's run instead of letting
+# both run to completion and burn runner minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
