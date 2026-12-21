@@ -46,7 +46,10 @@ delivered by the Google Calendar API under the read-only scope
 - Event titles, descriptions, start/end times, locations,
   attendee email addresses, recurrence rules, and event status.
 - Per-calendar sync cursors (`syncToken`) and notification-channel
-  registrations, and per-account health signals (last
+  registrations (including the highest notification sequence
+  number processed per channel, kept only so a redelivered
+  notification is recognized and dropped instead of processed
+  twice), and per-account health signals (last
   successful/failed sync times, consecutive failure counts, and
   stream counters — per feed, streams served, how each ended, and
   followers open; counts only, never client identities, token

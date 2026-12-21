@@ -17,6 +17,7 @@ import { MemoryClientTokenStore, type ClientTokenStore } from '../host/client-to
 import type { StoreBundle } from '../host/stores.js';
 import { InMemoryTenantStore, type TenantStore } from './firestore.js';
 import { InMemoryCalendarStateStore, type CalendarStateStore } from './calendar-state.js';
+import { InMemoryPushDeliveryStore, type PushDeliveryStore } from './push-deliveries.js';
 
 export interface MemoryStores extends StoreBundle {
   tenantStore: TenantStore;
@@ -27,6 +28,7 @@ export interface MemoryStores extends StoreBundle {
   readerKeyStore: ReaderKeyStore;
   clientTokenStore: ClientTokenStore;
   calendarStateStore: CalendarStateStore;
+  pushDeliveryStore: PushDeliveryStore;
 }
 
 export function createMemoryStores(): MemoryStores {
@@ -39,5 +41,6 @@ export function createMemoryStores(): MemoryStores {
     readerKeyStore: new MemoryReaderKeyStore(),
     clientTokenStore: new MemoryClientTokenStore(),
     calendarStateStore: new InMemoryCalendarStateStore(),
+    pushDeliveryStore: new InMemoryPushDeliveryStore(),
   };
 }

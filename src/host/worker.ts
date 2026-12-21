@@ -279,6 +279,10 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             verifier: w.verifier,
             registry: w.stores.reader.registry,
             tenantId: w.cfg.tenantId,
+            // Seen-delivery record for messageId dedupe (audit
+            // item 5): written on the writer bundle (the reader
+            // bundle is read-only), read back on each delivery.
+            deliveries: w.stores.writer.pushDeliveryStore,
             // Stamp the arrival on the account's Object (§10.5):
             // pulls are notification-gated, and the stamp is the
             // gate's only arrival signal — the handler reaches

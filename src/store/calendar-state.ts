@@ -30,6 +30,16 @@ export interface CalendarChannelRegistration {
   calendarId: string;
   /** Epoch ms when the channel expires (TTL at most ~30 days, §3.2). */
   expiration: number;
+  /**
+   * The highest X-Goog-Message-Number processed on this channel
+   * (request-ID audit item 5, Dec 21, 2026). Google numbers each
+   * channel's notifications in sequence, so a delivery at or below
+   * this mark is a replay of one already acted on and is acked
+   * without a stamp. The mark lives on the registration because
+   * the sequence is per-channel: a re-registered channel starts a
+   * new sequence, and its fresh registration carries no mark.
+   */
+  lastMessageNumber?: number;
 }
 
 /**

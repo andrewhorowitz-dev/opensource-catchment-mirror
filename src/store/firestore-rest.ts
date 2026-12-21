@@ -32,6 +32,7 @@ import {
   type CalendarSyncState,
   type CalendarWindowEdges,
 } from './calendar-state.js';
+import { pushDeliveriesPath, type PushDeliveryStore } from './push-deliveries.js';
 import { importPKCS8, SignJWT } from 'jose';
 
 const webCrypto = (globalThis as unknown as { crypto: Crypto }).crypto;
@@ -1042,6 +1043,39 @@ export class FirestoreCalendarStateStore implements CalendarStateStore {
   }
 }
 
+// --- Push delivery store ---------------------------------------------------------
+
+export class FirestorePushDeliveryStore implements PushDeliveryStore {
+  constructor(private readonly client: FirestoreClient) {}
+
+  async getSeenMessageIds(tenantId: TenantId, accountId: AccountId): Promise<string[]> {
+    const f = await this.client.getDoc(pushDeliveriesPath(tenantId, accountId));
+    if (!f) return [];
+    // Defense in depth, as in the sibling stores: a doc whose
+    // fields disagree with its path is not this scope's record,
+    // and a non-string entry is no delivery ID.
+    if (f.tenantId !== tenantId || f.accountId !== accountId) return [];
+    const ids = f.messageIds;
+    if (!Array.isArray(ids)) return [];
+    return ids.filter((id): id is string => typeof id === 'string');
+  }
+
+  async putSeenMessageIds(tenantId: TenantId, accountId: AccountId, messageIds: string[]): Promise<void> {
+    await this.client.patchDoc(pushDeliveriesPath(tenantId, accountId), {
+      tenantId,
+      accountId,
+      messageIds,
+    });
+  }
+
+  async deleteSeenMessageIds(tenantId: TenantId, accountId: AccountId): Promise<boolean> {
+    const f = await this.client.getDoc(pushDeliveriesPath(tenantId, accountId));
+    if (!f) return false;
+    await this.client.deleteDoc(pushDeliveriesPath(tenantId, accountId));
+    return true;
+  }
+}
+
 // --- Factory ---------------------------------------------------------------------
 
 export function createFirestoreStores(deps: FirestoreClientDeps): {
@@ -1053,6 +1087,7 @@ export function createFirestoreStores(deps: FirestoreClientDeps): {
   readerKeyStore: FirestoreReaderKeyStore;
   clientTokenStore: FirestoreClientTokenStore;
   calendarStateStore: FirestoreCalendarStateStore;
+  pushDeliveryStore: FirestorePushDeliveryStore;
 } {
   const client = deps.client ?? new FirestoreClient(deps);
   return {
@@ -1064,5 +1099,6 @@ export function createFirestoreStores(deps: FirestoreClientDeps): {
     readerKeyStore: new FirestoreReaderKeyStore(client),
     clientTokenStore: new FirestoreClientTokenStore(client),
     calendarStateStore: new FirestoreCalendarStateStore(client),
+    pushDeliveryStore: new FirestorePushDeliveryStore(client),
   };
 }

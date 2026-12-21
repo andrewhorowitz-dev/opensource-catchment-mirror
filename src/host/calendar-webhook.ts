@@ -17,6 +17,17 @@
  * response is the SAME minimal 200 as every other outcome, so the
  * endpoint is no oracle and a malformed or forged delivery never
  * triggers a Google retry storm.
+ *
+ * Sequence dedupe (request-ID audit item 5, Dec 21, 2026): Google
+ * numbers each channel's notifications in sequence
+ * (X-Goog-Message-Number). The registration stores the highest
+ * number processed; a verified notification at or below that mark
+ * is a replay of one already acted on and is acked WITHOUT a
+ * stamp, so a redelivered notification no longer buys a duplicate
+ * sync. A higher number stamps and advances the mark. The dedupe
+ * never changes the response — a replay gets the same minimal 200
+ * as every other outcome — and a notification WITHOUT a usable
+ * message number processes exactly as it did before dedupe.
  */
 
 import type { AccountId, TenantId } from '../core/types.js';
@@ -39,6 +50,18 @@ function ok(): Response {
   return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } });
 }
 
+/**
+ * Parse an X-Goog-Message-Number header: a non-negative integer in
+ * plain decimal. Anything else — absent, signed, fractional, too
+ * large to represent exactly — is not a usable sequence number and
+ * the delivery processes without dedupe, exactly as it did before.
+ */
+function parseMessageNumber(raw: string | null): number | undefined {
+  if (raw === null || !/^\d+$/.test(raw)) return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
 export async function handleCalendarWebhook(
   request: Request,
   deps: CalendarWebhookDeps,
@@ -46,6 +69,7 @@ export async function handleCalendarWebhook(
   const channelId = request.headers.get('x-goog-channel-id');
   const resourceId = request.headers.get('x-goog-resource-id');
   const resourceState = request.headers.get('x-goog-resource-state');
+  const messageNumber = parseMessageNumber(request.headers.get('x-goog-message-number'));
 
   // The registration handshake: acknowledged, never parsed, never
   // stamped, and no registration is resolved for it (§3.2).
@@ -71,6 +95,18 @@ export async function handleCalendarWebhook(
     return ok();
   }
 
+  // Sequence dedupe (audit item 5): a verified notification whose
+  // message number is at or below the channel's recorded mark is a
+  // replay — ack it with the same minimal 200 and stamp nothing.
+  const channel = found.state.channel;
+  if (
+    messageNumber !== undefined &&
+    channel?.lastMessageNumber !== undefined &&
+    messageNumber <= channel.lastMessageNumber
+  ) {
+    return ok();
+  }
+
   // Verified: stamp the account exactly as a Pub/Sub push stamps
   // a mail account — the stamp is a hint, and the pull itself is
   // gated by the account's collation state. A failed stamp is
@@ -81,6 +117,20 @@ export async function handleCalendarWebhook(
     await deps.notify(deps.tenantId, found.accountId);
   } catch {
     /* the hourly probe is the backstop */
+  }
+
+  // Advance the channel's mark past this delivery. Best-effort,
+  // like the stamp: a lost mark costs at most a duplicate stamp on
+  // the next replay, never a lost notification.
+  if (messageNumber !== undefined && channel !== undefined) {
+    try {
+      await deps.calendarStateStore.putCalendarState({
+        ...found.state,
+        channel: { ...channel, lastMessageNumber: messageNumber },
+      });
+    } catch {
+      /* the hourly probe is the backstop */
+    }
   }
   return ok();
 }
