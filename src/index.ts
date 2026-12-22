@@ -45,6 +45,7 @@ export {
   type CalendarSyncOutcome,
 } from './feeds/calendar/calendar.js';
 export * from './store/calendar-state.js';
+export * from './store/push-deliveries.js';
 export { TasksModule, TASKS_SCOPES } from './feeds/tasks/tasks.js';
 export { NotesModule, NOTES_SCOPES } from './feeds/notes/notes.js';
 

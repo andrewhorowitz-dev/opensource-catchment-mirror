@@ -10,6 +10,7 @@ import type { AccountRegistry, StateStore } from '../auth/oauth.js';
 import type { TokenRecordStore } from '../auth/token-vault.js';
 import type { TenantStore } from '../store/firestore.js';
 import type { CalendarStateStore } from '../store/calendar-state.js';
+import type { PushDeliveryStore } from '../store/push-deliveries.js';
 import type { ReaderKeyStore } from './reader-keys.js';
 import type { ClientTokenStore } from './client-tokens.js';
 
@@ -24,4 +25,6 @@ export interface StoreBundle {
   clientTokenStore: ClientTokenStore;
   /** Per-calendar sync state (syncTokens + channel registrations), Phase 2. */
   calendarStateStore: CalendarStateStore;
+  /** Seen Pub/Sub delivery IDs per account, for push dedupe (audit item 5). */
+  pushDeliveryStore: PushDeliveryStore;
 }

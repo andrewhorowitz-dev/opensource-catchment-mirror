@@ -1053,6 +1053,7 @@ export class AccountSyncDO implements DurableObject {
               case 'purge': {
                 const purged = await stores.tenantStore.purgeAccount(this.tenantId, this.accountId);
                 await stores.calendarStateStore.purgeAccount(this.tenantId, this.accountId);
+                await stores.pushDeliveryStore.deleteSeenMessageIds(this.tenantId, this.accountId);
                 await this.coordinator.purgeLocal();
                 return Response.json({ ok: true, kind: 'purge', purged });
               }

@@ -103,6 +103,161 @@ describe('handleCalendarWebhook', () => {
     expect(probes).toEqual([{ channelId: 'chan-forged' }]);
   });
 
+  it('a first numbered notification stamps and advances the channel mark', async () => {
+    const store = await seededStore();
+    const stamps: string[] = [];
+    const res = await handleCalendarWebhook(
+      webhookRequest({
+        'x-goog-channel-id': 'chan-1',
+        'x-goog-resource-id': 'res-1',
+        'x-goog-resource-state': 'exists',
+        'x-goog-message-number': '7',
+      }),
+      {
+        tenantId: TENANT,
+        calendarStateStore: store,
+        notify: async (_tenantId, accountId) => {
+          stamps.push(accountId);
+        },
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(stamps).toEqual(['sub-123']);
+    const state = await store.getCalendarState(TENANT, 'sub-123', 'cal-1');
+    expect(state?.channel?.lastMessageNumber).toBe(7);
+  });
+
+  it('a replayed message number acks without stamping and leaves the mark', async () => {
+    const store = await seededStore();
+    let notified = 0;
+    const deps = {
+      tenantId: TENANT,
+      calendarStateStore: store,
+      notify: async () => {
+        notified++;
+      },
+    };
+    const headers = {
+      'x-goog-channel-id': 'chan-1',
+      'x-goog-resource-id': 'res-1',
+      'x-goog-resource-state': 'exists',
+      'x-goog-message-number': '7',
+    };
+    await handleCalendarWebhook(webhookRequest(headers), deps);
+    const res = await handleCalendarWebhook(webhookRequest(headers), deps);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('ok');
+    expect(notified).toBe(1);
+    const state = await store.getCalendarState(TENANT, 'sub-123', 'cal-1');
+    expect(state?.channel?.lastMessageNumber).toBe(7);
+  });
+
+  it('a lower message number is a replay too: no stamp, no mark movement', async () => {
+    const store = await seededStore();
+    let notified = 0;
+    const deps = {
+      tenantId: TENANT,
+      calendarStateStore: store,
+      notify: async () => {
+        notified++;
+      },
+    };
+    const at = (n: string) =>
+      webhookRequest({
+        'x-goog-channel-id': 'chan-1',
+        'x-goog-resource-id': 'res-1',
+        'x-goog-resource-state': 'exists',
+        'x-goog-message-number': n,
+      });
+    await handleCalendarWebhook(at('9'), deps);
+    const res = await handleCalendarWebhook(at('4'), deps);
+    expect(res.status).toBe(200);
+    expect(notified).toBe(1);
+    const state = await store.getCalendarState(TENANT, 'sub-123', 'cal-1');
+    expect(state?.channel?.lastMessageNumber).toBe(9);
+  });
+
+  it('a higher message number stamps and advances the mark', async () => {
+    const store = await seededStore();
+    let notified = 0;
+    const deps = {
+      tenantId: TENANT,
+      calendarStateStore: store,
+      notify: async () => {
+        notified++;
+      },
+    };
+    const at = (n: string) =>
+      webhookRequest({
+        'x-goog-channel-id': 'chan-1',
+        'x-goog-resource-id': 'res-1',
+        'x-goog-resource-state': 'exists',
+        'x-goog-message-number': n,
+      });
+    await handleCalendarWebhook(at('3'), deps);
+    await handleCalendarWebhook(at('4'), deps);
+    expect(notified).toBe(2);
+    const state = await store.getCalendarState(TENANT, 'sub-123', 'cal-1');
+    expect(state?.channel?.lastMessageNumber).toBe(4);
+  });
+
+  it('the sync handshake always processes: acked, never stamped, and it never moves the mark', async () => {
+    const store = await seededStore();
+    let notified = 0;
+    const deps = {
+      tenantId: TENANT,
+      calendarStateStore: store,
+      notify: async () => {
+        notified++;
+      },
+    };
+    await handleCalendarWebhook(
+      webhookRequest({
+        'x-goog-channel-id': 'chan-1',
+        'x-goog-resource-id': 'res-1',
+        'x-goog-resource-state': 'exists',
+        'x-goog-message-number': '5',
+      }),
+      deps,
+    );
+    const res = await handleCalendarWebhook(
+      webhookRequest({
+        'x-goog-channel-id': 'chan-1',
+        'x-goog-resource-id': 'res-1',
+        'x-goog-resource-state': 'sync',
+        'x-goog-message-number': '6',
+      }),
+      deps,
+    );
+    expect(res.status).toBe(200);
+    expect(notified).toBe(1);
+    const state = await store.getCalendarState(TENANT, 'sub-123', 'cal-1');
+    expect(state?.channel?.lastMessageNumber).toBe(5);
+  });
+
+  it('a notification without a message number stamps as before and records no mark', async () => {
+    const store = await seededStore();
+    let notified = 0;
+    const res = await handleCalendarWebhook(
+      webhookRequest({
+        'x-goog-channel-id': 'chan-1',
+        'x-goog-resource-id': 'res-1',
+        'x-goog-resource-state': 'exists',
+      }),
+      {
+        tenantId: TENANT,
+        calendarStateStore: store,
+        notify: async () => {
+          notified++;
+        },
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(notified).toBe(1);
+    const state = await store.getCalendarState(TENANT, 'sub-123', 'cal-1');
+    expect(state?.channel?.lastMessageNumber).toBeUndefined();
+  });
+
   it('a resource ID mismatch on a known channel is probing, not a stamp', async () => {
     const store = await seededStore();
     let notified = 0;

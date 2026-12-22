@@ -21,6 +21,11 @@ INBOX mail as delivered by the Gmail API under the read-only scope
   and stream counters: per feed, how many read streams were served,
   how each ended, and how many follow streams are open — counts
   only, never client identities, token material, or content).
+- A bounded record of the most recent Pub/Sub push delivery
+  identifiers (the platform's `messageId`s, at most 500 per
+  account), kept only so a redelivered notification is recognized
+  and dropped instead of processed twice. Delivery identifiers
+  only — no message content.
 - OAuth refresh tokens, **envelope-encrypted** (per-tenant data key
   wrapped by an operator-held key-encryption key); only ciphertext is
   stored. Access tokens are minted in memory and never stored.

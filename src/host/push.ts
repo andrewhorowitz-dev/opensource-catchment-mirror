@@ -23,10 +23,26 @@
  * notification — the hourly probe (§10.5) checks in regardless
  * of notifications, so a dropped stamp delays a pull by at most
  * the probe interval.
+ *
+ * Delivery dedupe (request-ID audit item 5, Dec 21, 2026): the
+ * envelope's messageId is the platform's delivery ID — a
+ * redelivery of the same notification carries the same one. When
+ * the host wires the `deliveries` store, the handler checks the
+ * account's seen-ID record before stamping: a delivery already
+ * recorded is acknowledged as a duplicate ('duplicate', 200)
+ * without a second stamp, so a redelivered poke no longer buys a
+ * duplicate pull cycle. An ID is recorded ONLY once the delivery
+ * has been processed — a failed stamp records nothing, because a
+ * failure is exactly what a redelivery (same messageId) exists
+ * to retry, and the retry must still do the work. The dedupe
+ * record is itself best-effort, like the stamp: a store failure
+ * on the check or the write degrades to the pre-dedupe behavior
+ * (stamp, record nothing), never to a failed push.
  */
 
 import type { AccountRegistry } from '../auth/oauth.js';
 import type { AccountId, TenantId } from '../core/types.js';
+import { appendSeenMessageId, type PushDeliveryStore } from '../store/push-deliveries.js';
 
 export interface PushVerifier {
   verify(authorization: string | null): Promise<{ email: string }>;
@@ -42,6 +58,13 @@ export interface PubSubPushDeps {
    * comment): the hourly probe is the backstop.
    */
   notify?: (tenantId: TenantId, accountId: AccountId) => Promise<void>;
+  /**
+   * Seen-delivery record for messageId dedupe (audit item 5).
+   * Optional: a host that does not wire it gets the pre-dedupe
+   * behavior — every authenticated delivery for a bound account
+   * stamps.
+   */
+  deliveries?: PushDeliveryStore;
 }
 
 interface PushEnvelope {
@@ -51,6 +74,7 @@ interface PushEnvelope {
 
 const REJECT = () => new Response('rejected', { status: 401 });
 const OK = () => new Response('ok', { status: 200 });
+const DUPLICATE = () => new Response('duplicate', { status: 200 });
 
 export async function handlePubSubPush(request: Request, deps: PubSubPushDeps): Promise<Response> {
   // 1. Authenticate the delivery before any processing (§8.2).
@@ -62,7 +86,10 @@ export async function handlePubSubPush(request: Request, deps: PubSubPushDeps): 
 
   // 2. Decode the envelope. The body names a mailbox; it is a lookup
   //    key only — tenant/account context comes from the registry.
+  //    The envelope's messageId is captured alongside: it is the
+  //    delivery ID the dedupe below keys on, never a context source.
   let emailAddress: string | undefined;
+  let messageId: string | undefined;
   try {
     const envelope = (await request.json()) as PushEnvelope;
     const data = envelope.message?.data;
@@ -72,6 +99,9 @@ export async function handlePubSubPush(request: Request, deps: PubSubPushDeps): 
     ) as { emailAddress?: unknown; historyId?: unknown };
     if (typeof decoded.emailAddress !== 'string') return OK();
     emailAddress = decoded.emailAddress;
+    if (typeof envelope.message?.messageId === 'string' && envelope.message.messageId.length > 0) {
+      messageId = envelope.message.messageId;
+    }
   } catch {
     return OK();
   }
@@ -81,17 +111,52 @@ export async function handlePubSubPush(request: Request, deps: PubSubPushDeps): 
   const account = await deps.registry.findByEmail(deps.tenantId, emailAddress);
   if (!account || account.status !== 'bound') return OK();
 
-  // 4. Stamp the arrival on the account's Object (§10.5), so the
+  // 4. Dedupe (audit item 5): a delivery whose messageId is already
+  //    recorded for this account is a redelivery — acknowledge it
+  //    as a duplicate WITHOUT stamping again. The check is
+  //    best-effort: a store failure reads as "not seen" and the
+  //    delivery processes exactly as it did before dedupe existed.
+  let seenIds: string[] | undefined;
+  if (messageId !== undefined && deps.deliveries) {
+    try {
+      seenIds = await deps.deliveries.getSeenMessageIds(deps.tenantId, account.accountId);
+    } catch {
+      seenIds = undefined;
+    }
+    if (seenIds?.includes(messageId)) return DUPLICATE();
+  }
+
+  // 5. Stamp the arrival on the account's Object (§10.5), so the
   //    notification gate sees it. The notification is a hint only:
   //    it says THAT the mailbox changed, never what to fetch — the
   //    sync pulls truth from the stored historyId (§8.1).
   //    Best-effort: a failure here never changes the ack — the
   //    hourly probe is the backstop for a lost stamp.
+  let stamped = true;
   if (deps.notify) {
     try {
       await deps.notify(deps.tenantId, account.accountId);
     } catch {
       // The probe backstop covers a lost stamp.
+      stamped = false;
+    }
+  }
+
+  // 6. Record the delivery — ONLY on success (audit item 5): a
+  //    failed stamp records nothing, so the redelivery Pub/Sub
+  //    sends under this same messageId still does the work instead
+  //    of being swallowed as a duplicate. A failed write is
+  //    swallowed the same way: the next redelivery just stamps
+  //    again, as deliveries did before dedupe.
+  if (messageId !== undefined && deps.deliveries && seenIds !== undefined && stamped) {
+    try {
+      await deps.deliveries.putSeenMessageIds(
+        deps.tenantId,
+        account.accountId,
+        appendSeenMessageId(seenIds, messageId),
+      );
+    } catch {
+      // A lost record costs at most a duplicate stamp.
     }
   }
   return OK();
