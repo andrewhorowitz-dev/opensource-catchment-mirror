@@ -15,6 +15,7 @@
 
 import type { AccountId, CachedItem } from '../core/types.js';
 import type { ReadErrorCode } from '../core/errors.js';
+import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
 
 /** The reader API's wire result: an answer, or one of the two errors. */
 export type ReaderReadResult =
@@ -138,6 +139,15 @@ export class HttpReaderApi implements ReaderApi {
     private readonly baseUrl: string,
     private readonly readerKey: string,
     private readonly fetchImpl: typeof fetch = fetch,
+    /**
+     * Per-call bound on both reader-API calls (§7 discipline):
+     * every external fetch carries an AbortSignal.timeout
+     * signal created per call, so a stalled service surfaces as
+     * a TimeoutError instead of hanging the caller. Defaults to
+     * the shared DEFAULT_HTTP_TIMEOUT_MS; a deployment's reader
+     * jobs may pass their own bound.
+     */
+    private readonly timeoutMs: number = DEFAULT_HTTP_TIMEOUT_MS,
   ) {}
 
   /**
@@ -158,6 +168,7 @@ export class HttpReaderApi implements ReaderApi {
     }
     const res = await this.fetchFn()(new URL('/authenticate', this.baseUrl).toString(), {
       method: 'POST',
+      signal: AbortSignal.timeout(this.timeoutMs),
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${this.readerKey}`,
@@ -203,6 +214,7 @@ export class HttpReaderApi implements ReaderApi {
       const session = this.session as { clientId: string; clientToken: string };
       const res = await this.fetchFn()(new URL('/read', this.baseUrl).toString(), {
         method: 'POST',
+        signal: AbortSignal.timeout(this.timeoutMs),
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${session.clientToken}`,
