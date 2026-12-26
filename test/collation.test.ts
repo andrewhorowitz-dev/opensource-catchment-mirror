@@ -8,6 +8,7 @@ import {
   collationJitterMs,
   initialCollationState,
   nextCollationFireDelayMs,
+  unsettledPullDue,
   DEFAULT_COLLATION_POLICY,
   type CollationState,
 } from '../src/core/collation.js';
@@ -40,6 +41,7 @@ describe('collation policy transitions', () => {
       pendingNotificationAt: null,
       lastNotificationAt: null,
       lastPullAt: null,
+      pullOutstandingAt: null,
     });
     // No activity has ever been recorded, so the probe is due:
     // a fresh account checks in rather than waiting for a first
@@ -1311,5 +1313,184 @@ describe('worker /collation/reset route', () => {
     });
     const audit = await stores.auditLog.list('andrew' as never);
     expect(audit.some((e) => e.type === 'collation-reset' && e.accountId === 'sub-1')).toBe(true);
+  });
+});
+
+describe('unsettled pulls: settle admissions on next contact (Dec 26, 2026)', () => {
+  it('gate admission sets the outstanding marker; both recordings clear it', async () => {
+    let t = NOW;
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
+    await coordinator.noteNotification();
+    const gate = await coordinator.collationGate();
+    expect(gate.allowed).toBe(true);
+    expect((await coordinator.getCollationState()).pullOutstandingAt).toBe(NOW);
+
+    await coordinator.recordSyncSuccess();
+    expect((await coordinator.getCollationState()).pullOutstandingAt).toBeNull();
+
+    // Admit again (the success set nextPullAt one window out;
+    // step past it) and fail this time.
+    t = NOW + HOUR;
+    await coordinator.noteNotification();
+    const gate2 = await coordinator.collationGate();
+    expect(gate2.allowed).toBe(true);
+    expect((await coordinator.getCollationState()).pullOutstandingAt).toBe(t);
+    await coordinator.recordSyncFailure({ error: new Error('boom') });
+    expect((await coordinator.getCollationState()).pullOutstandingAt).toBeNull();
+  });
+
+  it('the pure transitions clear the marker (success and failure)', () => {
+    const admitted = collationGateDecision(
+      { ...initialCollationState(), pendingNotificationAt: NOW },
+      NOW,
+      DEFAULT_COLLATION_POLICY,
+    );
+    expect(admitted.state.pullOutstandingAt).toBe(NOW);
+    expect(
+      applyPullSuccess(admitted.state, NOW, DEFAULT_COLLATION_POLICY).state.pullOutstandingAt,
+    ).toBeNull();
+    expect(
+      applyPullFailure(admitted.state, NOW, DEFAULT_COLLATION_POLICY).state.pullOutstandingAt,
+    ).toBeNull();
+  });
+
+  it('unsettledPullDue: absent and fresh markers are not due; a probe-interval-old marker is', () => {
+    const base = initialCollationState();
+    expect(unsettledPullDue(base, NOW, DEFAULT_COLLATION_POLICY)).toBe(false);
+    const fresh = { ...base, pullOutstandingAt: NOW };
+    expect(unsettledPullDue(fresh, NOW + HOUR - 1, DEFAULT_COLLATION_POLICY)).toBe(false);
+    expect(unsettledPullDue(fresh, NOW + HOUR, DEFAULT_COLLATION_POLICY)).toBe(true);
+  });
+
+  it('a stale marker settles as an unsettled-pull failure: window steps, signals move, marker clears', async () => {
+    let t = NOW;
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
+    await coordinator.noteNotification();
+    await coordinator.collationGate();
+    const before = await coordinator.getCollationState();
+    expect(before.pullOutstandingAt).toBe(NOW);
+    expect(before.windowMs).toBe(10 * SECOND);
+
+    // The admitted pull's invocation dies without recording
+    // (the timeout-abort shape). Time passes past the bound.
+    t = NOW + HOUR;
+    await expect(coordinator.settleUnsettledPull()).resolves.toBe(true);
+
+    const signals = await coordinator.getSignals();
+    expect(signals.consecutiveFailures).toBe(1);
+    expect(signals.lastFailedSyncAt).toBe(t);
+    const error = await coordinator.getLastSyncError();
+    expect(error?.class).toBe('unsettled-pull');
+    expect(error?.failureClass).toBe('transient');
+    const after = await coordinator.getCollationState();
+    expect(after.pullOutstandingAt).toBeNull();
+    expect(after.windowMs).toBe(10 * SECOND + 30 * SECOND); // floor + first error step
+    expect(after.nextPullAt).toBe(t + after.windowMs);
+    const log = await coordinator.getCollationLog();
+    expect(log.some((e) => e.kind === 'window-up' && e.toMs === after.windowMs)).toBe(true);
+
+    // Nothing left outstanding: a second settle is a no-op and
+    // records no second failure.
+    await expect(coordinator.settleUnsettledPull()).resolves.toBe(false);
+    expect((await coordinator.getSignals()).consecutiveFailures).toBe(1);
+  });
+
+  it('a fresh marker does not settle and records nothing', async () => {
+    let t = NOW;
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
+    await coordinator.noteNotification();
+    await coordinator.collationGate();
+    t = NOW + MINUTE; // a live pull can legitimately still be running
+    await expect(coordinator.settleUnsettledPull()).resolves.toBe(false);
+    expect((await coordinator.getSignals()).consecutiveFailures).toBe(0);
+    expect((await coordinator.getCollationState()).pullOutstandingAt).toBe(NOW);
+  });
+
+  it('a non-pull failure recording (collationStep: false) does not clear the marker', async () => {
+    let t = NOW;
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new MemoryStorage(), () => t);
+    await coordinator.noteNotification();
+    await coordinator.collationGate();
+    await coordinator.recordSyncFailure({ error: new Error('watch leg'), collationStep: false });
+    expect((await coordinator.getCollationState()).pullOutstandingAt).toBe(NOW);
+    // The outstanding pull is still owed its settle.
+    t = NOW + HOUR;
+    await expect(coordinator.settleUnsettledPull()).resolves.toBe(true);
+    expect((await coordinator.getSignals()).consecutiveFailures).toBe(2);
+  });
+});
+
+describe('failure recording atomicity (Dec 26, 2026)', () => {
+  /** A MemoryStorage that counts single-key vs multi-key writes. */
+  class CountingStorage extends MemoryStorage {
+    puts = 0;
+    putManys = 0;
+    override async put(key: string, value: unknown): Promise<void> {
+      this.puts += 1;
+      await super.put(key, value);
+    }
+    override async putMany(entries: Record<string, unknown>): Promise<void> {
+      this.putManys += 1;
+      await super.putMany(entries);
+    }
+  }
+
+  it('recordSyncFailure persists as exactly one atomic multi-key write', async () => {
+    const storage = new CountingStorage();
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', storage, () => NOW);
+    storage.puts = 0;
+    storage.putManys = 0;
+    await coordinator.recordSyncFailure({ error: new Error('boom') });
+    expect(storage.putManys).toBe(1);
+    expect(storage.puts).toBe(0);
+    // And the whole recording landed: signals, error record,
+    // and the stepped collation window agree with each other.
+    expect((await coordinator.getSignals()).consecutiveFailures).toBe(1);
+    expect((await coordinator.getLastSyncError())?.class).toBe('Error');
+    expect((await coordinator.getCollationState()).windowMs).toBe(10 * SECOND + 30 * SECOND);
+  });
+
+  it('a failed atomic write leaves no partial recording behind', async () => {
+    class FailingStorage extends MemoryStorage {
+      override async putMany(): Promise<void> {
+        throw new Error('storage died mid-recording');
+      }
+    }
+    const coordinator = new AccountCoordinator('tenant-1', 'sub-123', new FailingStorage(), () => NOW);
+    await expect(coordinator.recordSyncFailure({ error: new Error('boom') })).rejects.toThrow(
+      'storage died mid-recording',
+    );
+    // Nothing landed in halves: the signals/collation divergence
+    // of Dec 19–26, 2026 cannot be produced by this write shape.
+    expect((await coordinator.getSignals()).consecutiveFailures).toBe(0);
+    expect(await coordinator.getLastSyncError()).toBeNull();
+    expect((await coordinator.getCollationState()).windowMs).toBe(10 * SECOND);
+  });
+});
+
+describe('Durable Object unsettled-pull settle (Dec 26, 2026)', () => {
+  it('a health fetch settles a stale outstanding marker left by a dead invocation', async () => {
+    const { instance, storage } = makeDO();
+    // The state a killed pull leaves behind: admitted two hours
+    // ago (past the one-probe-interval staleness bound), outcome
+    // never recorded, window still at the floor.
+    await storage.put('collation', {
+      ...initialCollationState(),
+      lastPullAt: Date.now() - 2 * HOUR,
+      pullOutstandingAt: Date.now() - 2 * HOUR,
+    });
+    const res = await instance.fetch(new Request('https://do/health'));
+    expect(res.status).toBe(200);
+    const collation = (await storage.get('collation')) as {
+      pullOutstandingAt: number | null;
+      windowMs: number;
+    };
+    expect(collation.pullOutstandingAt).toBeNull();
+    expect(collation.windowMs).toBe(10 * SECOND + 30 * SECOND);
+    const signals = (await storage.get('signals')) as { consecutiveFailures: number };
+    expect(signals.consecutiveFailures).toBe(1);
+    const error = (await storage.get('last-sync-error')) as { class: string; failureClass: string };
+    expect(error.class).toBe('unsettled-pull');
+    expect(error.failureClass).toBe('transient');
   });
 });

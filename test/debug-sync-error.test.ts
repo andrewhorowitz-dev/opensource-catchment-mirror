@@ -112,7 +112,13 @@ class FakeStorage {
   async get<T>(key: string): Promise<T | undefined> {
     return this.map.get(key) as T | undefined;
   }
-  async put(key: string, value: unknown): Promise<void> {
+  async put(key: string | Record<string, unknown>, value?: unknown): Promise<void> {
+    // Both storage.put forms: a single key, or the atomic
+    // multi-key record form the failure recording writes through.
+    if (typeof key === 'object') {
+      for (const [k, v] of Object.entries(key)) this.map.set(k, v);
+      return;
+    }
     this.map.set(key, value);
   }
   async delete(key: string): Promise<boolean> {

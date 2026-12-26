@@ -130,6 +130,24 @@ export function logSyncFailure(record: LastSyncError): void {
 }
 
 /**
+ * The failure recorded when a later contact settles an
+ * admitted pull whose outcome was never recorded (Dec 26,
+ * 2026): the pull's invocation died — timeout abort, isolate
+ * kill — before its own recording could run, so no original
+ * error object exists to classify. The class name IS the
+ * record's class (`unsettled-pull`, slug-shaped by design so
+ * it passes the SAFE_NAME discipline unchanged); it carries
+ * no code, so the taxonomy prices it transient — the window
+ * steps, the cadence backs off, nothing pauses.
+ */
+export class UnsettledPullError extends Error {
+  constructor() {
+    super('admitted pull never recorded an outcome');
+    this.name = 'unsettled-pull';
+  }
+}
+
+/**
  * Reduce a thrown value to its class marker. Only the error's
  * NAME and a slug/status code are read — the message is never
  * consulted, so nothing in it can leak into the record.
