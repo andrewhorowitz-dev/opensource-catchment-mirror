@@ -14,14 +14,23 @@
  *    OAuth refresh that times out does NOT become TokenDeadError
  *    (no response body exists for invalid_grant to be read from);
  *  - no retries are added: one hanging call, exactly one fetch.
+ *
+ * The Calendar transport (the fourth chokepoint, same signal
+ * discipline) and the reader-API client (HttpReaderApi — the
+ * last unbounded fetch site in the tree) are pinned by the two
+ * sections at the end: each passes a per-call signal, and a
+ * never-resolving fetch fails with TimeoutError once the bound
+ * elapses.
  */
 import { describe, expect, it } from 'vitest';
 import { configFromEnv, type CollectorEnv } from '../src/host/config.js';
 import { GmailApiError, RestGmailClient } from '../src/google/gmail-rest.js';
+import { RestCalendarClient } from '../src/google/calendar-rest.js';
 import { FirestoreClient } from '../src/store/firestore-rest.js';
 import { fetchGoogleOAuthHttp } from '../src/host/google-http.js';
 import { GoogleOAuthClient } from '../src/auth/oauth.js';
 import { TokenDeadError } from '../src/auth/token-vault.js';
+import { HttpReaderApi } from '../src/readers/daily-digest.js';
 
 /** A fetch that never resolves on its own; it rejects with the signal's abort reason. */
 function hangingFetch(counter?: { calls: number }): typeof fetch {
@@ -202,5 +211,84 @@ describe('OAuth transport timeout (A3)', () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).name).toBe('TimeoutError');
     expect(err).not.toBeInstanceOf(TokenDeadError);
+  });
+});
+
+describe('Calendar transport timeout', () => {
+  it('a never-resolving fetch fails with TimeoutError after exactly one attempt', async () => {
+    const counter = { calls: 0 };
+    const client = new RestCalendarClient({
+      accessToken: async () => 'test-token',
+      fetchFn: hangingFetch(counter),
+      timeoutMs: 25,
+    });
+    const err = await client.calendarList().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).name).toBe('TimeoutError');
+    expect(counter.calls).toBe(1); // no retries added
+  });
+});
+
+describe('Reader API client timeout (HttpReaderApi)', () => {
+  it('passes an AbortSignal to fetch on the authenticate and read calls', async () => {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetchFn = (async (input: unknown, init?: RequestInit) => {
+      signals.push(init?.signal);
+      const payload = String(input).includes('/authenticate')
+        ? {
+            kind: 'authenticated',
+            clientId: 'client-1',
+            clientToken: 'cmc_test-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            sessionId: 'cms_test-session',
+          }
+        : { kind: 'answer', items: [] };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+    const api = new HttpReaderApi('https://collector.example.com', 'reader-key', fetchFn, 5_000);
+    await api.readMail('sub-1' as never, 10);
+    expect(signals).toHaveLength(2);
+    for (const s of signals) expect(s).toBeInstanceOf(AbortSignal);
+  });
+
+  it('a never-resolving authenticate fetch fails with TimeoutError', async () => {
+    const api = new HttpReaderApi('https://collector.example.com', 'reader-key', hangingFetch(), 25);
+    const err = await api.readMail('sub-1' as never, 10).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).name).toBe('TimeoutError');
+  });
+
+  it('a never-resolving read fetch fails with TimeoutError (session minted, read hangs)', async () => {
+    const fetchFn = (async (input: unknown, init?: RequestInit) => {
+      if (String(input).includes('/authenticate')) {
+        return new Response(
+          JSON.stringify({
+            kind: 'authenticated',
+            clientId: 'client-1',
+            clientToken: 'cmc_test-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            sessionId: 'cms_test-session',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return hangingFetch()(input as string, init);
+    }) as unknown as typeof fetch;
+    const api = new HttpReaderApi('https://collector.example.com', 'reader-key', fetchFn, 25);
+    const err = await api.readMail('sub-1' as never, 10).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).name).toBe('TimeoutError');
   });
 });
