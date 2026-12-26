@@ -40,6 +40,7 @@ import {
   applyPullSuccess,
   collationGateDecision,
   initialCollationState,
+  unsettledPullDue,
   COLLATION_LOG_LIMIT,
   DEFAULT_COLLATION_POLICY,
   type CollationGateDecision,
@@ -52,6 +53,7 @@ import {
   classifySyncError,
   failureCode,
   logSyncFailure,
+  UnsettledPullError,
   type LastSyncError,
 } from './sync-error.js';
 import {
@@ -75,6 +77,17 @@ export { DEFAULT_COLLATION_POLICY } from './collation.js';
 export interface KeyValueStorage {
   get<T>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
+  /**
+   * Write several keys as ONE atomic write: either every entry
+   * lands or none does. The Durable Object adapter maps this to
+   * the storage's multi-key put, which is atomic per call. The
+   * failure recording (recordSyncFailure) persists through this
+   * and only this, so a recording can never land in halves —
+   * the Dec 26, 2026 divergence (signals advanced, collation
+   * frozen) came from sequential single-key writes interrupted
+   * between keys.
+   */
+  putMany(entries: Record<string, unknown>): Promise<void>;
   delete(key: string): Promise<boolean>;
   /**
    * List keys under a prefix (the mirror store's enumeration). The
@@ -94,6 +107,14 @@ export class MemoryStorage implements KeyValueStorage {
   }
   async put(key: string, value: unknown): Promise<void> {
     this.map.set(key, value);
+  }
+  async putMany(entries: Record<string, unknown>): Promise<void> {
+    // Synchronous multi-set: no await intervenes, so no reader
+    // can observe a half-applied write — the in-memory analogue
+    // of the Durable Object multi-key put's atomicity.
+    for (const [key, value] of Object.entries(entries)) {
+      this.map.set(key, value);
+    }
   }
   async delete(key: string): Promise<boolean> {
     return this.map.delete(key);
@@ -670,11 +691,17 @@ export class AccountCoordinator {
 
   /** Persist a collation transition: the new state plus its log entries. */
   private async persistCollation(state: CollationState, entries: CollationLogEntry[]): Promise<void> {
-    await this.storage.put(COLLATION_KEY, state);
-    if (entries.length > 0) {
-      const next = [...(await this.getCollationLog()), ...entries];
-      await this.storage.put(COLLATION_LOG_KEY, next.slice(-COLLATION_LOG_LIMIT));
+    if (entries.length === 0) {
+      await this.storage.put(COLLATION_KEY, state);
+      return;
     }
+    // State and log land as one atomic write: a transition and
+    // its audit entry can never diverge.
+    const next = [...(await this.getCollationLog()), ...entries];
+    await this.storage.putMany({
+      [COLLATION_KEY]: state,
+      [COLLATION_LOG_KEY]: next.slice(-COLLATION_LOG_LIMIT),
+    });
   }
 
   /**
@@ -793,14 +820,30 @@ export class AccountCoordinator {
   async recordSyncFailure(
     opts: { apiHealthy?: boolean; error?: unknown; collationStep?: boolean } = {},
   ): Promise<LastSyncError | null> {
+    // The recording is computed in full, then persisted as ONE
+    // atomic multi-key write (Dec 26, 2026). It used to be a
+    // sequence of single-key writes — signals, then the error
+    // record, then the collation transition — and an invocation
+    // dying between them (the timeout-abort class) left the
+    // halves diverged: signals advanced while the collation
+    // window never stepped, so the designed pause never engaged
+    // and the account retried on the ordinary cadence for a
+    // week (the Dec 19–26, 2026 fourpshot stall). All-or-nothing
+    // makes that divergence impossible: a recording lands whole
+    // or not at all, and a recording that never lands is exactly
+    // what the unsettled-pull settle (settleUnsettledPull)
+    // detects and re-records on a later contact.
+    const now = this.now();
     const signals = await this.getSignals();
     const consecutiveFailures = signals.consecutiveFailures + 1;
-    await this.storage.put(SIGNALS_KEY, {
-      ...signals,
-      lastFailedSyncAt: this.now(),
-      consecutiveFailures,
-      ...(opts.apiHealthy !== undefined ? { apiHealthy: opts.apiHealthy } : {}),
-    });
+    const writes: Record<string, unknown> = {
+      [SIGNALS_KEY]: {
+        ...signals,
+        lastFailedSyncAt: now,
+        consecutiveFailures,
+        ...(opts.apiHealthy !== undefined ? { apiHealthy: opts.apiHealthy } : {}),
+      },
+    };
     // The last-sync-error record (§10.6): when the caller hands
     // over the thrown value, persist its class marker — class
     // name and machine code only, never the message (see
@@ -821,14 +864,9 @@ export class AccountCoordinator {
         class: marker.class,
         ...(code !== undefined ? { code } : {}),
         failureClass,
-        at: this.now(),
+        at: now,
       };
-      await this.storage.put(LAST_SYNC_ERROR_KEY, errorRecord);
-      // The error-level emission (§10.9): recording alone leaves
-      // a handled failure invisible to Workers Issues — emit the
-      // sanitized record at error level so the platform alert
-      // path sees it. Sanitized fields only (see sync-error.ts).
-      logSyncFailure(errorRecord);
+      writes[LAST_SYNC_ERROR_KEY] = errorRecord;
       if (failureClass === 'quota' || failureClass === 'auth') hardClass = failureClass;
     }
     // The hard-class pause (§10.7): the FIRST failure of a hard
@@ -841,11 +879,11 @@ export class AccountCoordinator {
     if (hardClass !== null) {
       const existingPause = await this.storage.get<SyncPauseState>(PAUSE_KEY);
       if (!existingPause) {
-        await this.storage.put(PAUSE_KEY, {
+        writes[PAUSE_KEY] = {
           failureClass: hardClass,
           code: errorRecord?.code ?? hardClass,
-          since: this.now(),
-        });
+          since: now,
+        };
       }
     }
     // The auto-debug trigger (Dec 14, 2026): the failure that
@@ -860,11 +898,10 @@ export class AccountCoordinator {
     if (consecutiveFailures >= this.debugAutoPolicy.threshold || hardClass !== null) {
       const existing = await this.storage.get<DebugAutoState>(DEBUG_AUTO_KEY);
       if (!existing) {
-        const at = this.now();
-        await this.storage.put(DEBUG_AUTO_KEY, {
-          triggeredAt: at,
-          until: at + this.debugAutoPolicy.minWindowMs,
-        });
+        writes[DEBUG_AUTO_KEY] = {
+          triggeredAt: now,
+          until: now + this.debugAutoPolicy.minWindowMs,
+        };
       }
     }
     // The same recording drives the collation scheduler (src/
@@ -881,12 +918,53 @@ export class AccountCoordinator {
     // nextPullAt past the gate check of the very fire the leg
     // failed in, denying the pull that fire was admitted for
     // and re-creating, one level down, the preemption the leg
-    // isolation exists to remove (Dec 11, 2026).
+    // isolation exists to remove (Dec 11, 2026). The transition
+    // also clears the outstanding-pull marker: this recording
+    // IS the admitted pull's outcome.
     if (opts.collationStep !== false) {
-      const collation = applyPullFailure(await this.getCollationState(), this.now(), this.collationPolicy);
-      await this.persistCollation(collation.state, collation.entries);
+      const collation = applyPullFailure(await this.getCollationState(), now, this.collationPolicy);
+      writes[COLLATION_KEY] = collation.state;
+      if (collation.entries.length > 0) {
+        const next = [...(await this.getCollationLog()), ...collation.entries];
+        writes[COLLATION_LOG_KEY] = next.slice(-COLLATION_LOG_LIMIT);
+      }
+    }
+    await this.storage.putMany(writes);
+    if (errorRecord !== null) {
+      // The error-level emission (§10.9): recording alone leaves
+      // a handled failure invisible to Workers Issues — emit the
+      // sanitized record at error level so the platform alert
+      // path sees it. Sanitized fields only (see sync-error.ts).
+      // Emitted after the write lands, so the alert never names
+      // a recording that failed to persist.
+      logSyncFailure(errorRecord);
     }
     return errorRecord ?? (await this.getLastSyncError());
+  }
+
+  /**
+   * Settle an admitted pull whose outcome was never recorded
+   * (Dec 26, 2026). Gate admission stamps the collation state's
+   * pullOutstandingAt marker before any work runs, and both
+   * outcome recordings clear it — so a marker still standing
+   * past the staleness bound (one probe interval, far beyond
+   * the whole-pull deadline) belongs to a pull whose invocation
+   * died before recording: a timeout abort or an isolate kill,
+   * the class whose catch block by construction may never run.
+   * This records that pull, here on a later living contact,
+   * through the ordinary failure path — class `unsettled-pull`,
+   * transient, window stepped, marker cleared — so the designed
+   * pause engages for the failure class that cannot record
+   * itself. Returns true when a pull was settled. Called at the
+   * top of every alarm fire and on every fetch contact (via
+   * the Object's alarm heal); a fresh marker and no marker are
+   * both no-ops.
+   */
+  async settleUnsettledPull(): Promise<boolean> {
+    const state = await this.getCollationState();
+    if (!unsettledPullDue(state, this.now(), this.collationPolicy)) return false;
+    await this.recordSyncFailure({ error: new UnsettledPullError() });
+    return true;
   }
 
   /** The persisted last-sync-error record (§10.6), or null when no failure has recorded one. */

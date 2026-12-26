@@ -213,6 +213,21 @@ export interface CollationState {
    * Optional for the same pre-gating reason as above.
    */
   lastPullAt?: number | null;
+  /**
+   * Epoch ms of the admitted pull whose outcome has not yet
+   * been recorded, or null when every admitted pull has
+   * settled. Set at gate admission (the same transition that
+   * stamps lastPullAt) and cleared by both recordings
+   * (applyPullSuccess / applyPullFailure). A marker still
+   * standing long after admission means the pull's invocation
+   * died before its recording could run — the timeout /
+   * isolate-kill class — and the next contact settles it as a
+   * failed pull (see unsettledPullDue and
+   * AccountCoordinator.settleUnsettledPull). Optional because
+   * states persisted before the marker existed carry none;
+   * readers treat an absent marker as null.
+   */
+  pullOutstandingAt?: number | null;
 }
 
 export function initialCollationState(policy: CollationPolicy = DEFAULT_COLLATION_POLICY): CollationState {
@@ -226,6 +241,7 @@ export function initialCollationState(policy: CollationPolicy = DEFAULT_COLLATIO
     pendingNotificationAt: null,
     lastNotificationAt: null,
     lastPullAt: null,
+    pullOutstandingAt: null,
   };
 }
 
@@ -292,6 +308,23 @@ export function probeDue(state: CollationState, now: number, policy: CollationPo
 }
 
 /**
+ * True when an admitted pull's outcome was never recorded and
+ * the admission is older than one probe interval. The bound is
+ * deliberately far beyond any live pull: the whole-pull
+ * deadline (§7, default 600s) caps a leg at minutes, so a
+ * marker this old cannot belong to a pull still running — its
+ * invocation died (timeout abort, isolate kill) before the
+ * recording could run, and the failure exists nowhere in the
+ * recorded state. The next contact settles it through the
+ * ordinary failure recording (class `unsettled-pull`), which
+ * steps the window and clears the marker.
+ */
+export function unsettledPullDue(state: CollationState, now: number, policy: CollationPolicy): boolean {
+  const outstanding = state.pullOutstandingAt ?? null;
+  return outstanding !== null && now - outstanding >= policy.probeAfterMs;
+}
+
+/**
  * Record a successful or empty pull: the window steps DOWN by
  * the recovery step for this success's position in the
  * consecutive-success run — the n-th consecutive success
@@ -317,7 +350,10 @@ export function applyPullSuccess(
   if (windowMs !== state.windowMs) {
     entries.push({ at: now, kind: 'window-down', fromMs: state.windowMs, toMs: windowMs });
   }
-  return { state: { ...state, windowMs, consecutiveErrors: 0, consecutiveSuccesses, nextPullAt: now + windowMs }, entries };
+  return {
+    state: { ...state, windowMs, consecutiveErrors: 0, consecutiveSuccesses, nextPullAt: now + windowMs, pullOutstandingAt: null },
+    entries,
+  };
 }
 
 /**
@@ -346,7 +382,10 @@ export function applyPullFailure(
   }
   // A failed pull ends the success run: the next success starts
   // again at the base recovery step.
-  return { state: { ...state, windowMs, consecutiveErrors, consecutiveSuccesses: 0, nextPullAt: now + windowMs }, entries };
+  return {
+    state: { ...state, windowMs, consecutiveErrors, consecutiveSuccesses: 0, nextPullAt: now + windowMs, pullOutstandingAt: null },
+    entries,
+  };
 }
 
 export type CollationGateDecision =
@@ -361,8 +400,9 @@ export type CollationGateDecision =
  *
  * An ADMITTED pull transitions the state: it consumes the
  * pending notification (the pull covers everything it
- * announced) and stamps the pull time, which re-anchors the
- * probe interval. The caller must persist the returned state
+ * announced), stamps the pull time, which re-anchors the
+ * probe interval, and sets the outstanding-pull marker the
+ * pull's outcome recording must clear. The caller must persist the returned state
  * whenever it differs. A denied pull transitions nothing and
  * records no failure — the notifications simply keep
  * collecting, or the silence keeps accumulating toward the
@@ -396,7 +436,7 @@ export function collationGateDecision(
   }
   return {
     decision: { allowed: true },
-    state: { ...state, pendingNotificationAt: null, lastPullAt: now },
+    state: { ...state, pendingNotificationAt: null, lastPullAt: now, pullOutstandingAt: now },
     entries: [],
   };
 }
