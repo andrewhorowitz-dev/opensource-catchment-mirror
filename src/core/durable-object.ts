@@ -132,6 +132,11 @@ class DOStorageAdapter implements KeyValueStorage {
   async put(key: string, value: unknown): Promise<void> {
     await this.storage.put(key, value);
   }
+  async putMany(entries: Record<string, unknown>): Promise<void> {
+    // The storage's multi-key put form: one call, atomic — the
+    // failure recording's all-or-nothing write rides on it.
+    await this.storage.put(entries);
+  }
   async delete(key: string): Promise<boolean> {
     return this.storage.delete(key);
   }
@@ -690,6 +695,14 @@ export class AccountSyncDO implements DurableObject {
       const cfg = configFromEnv(this.env);
       if (!cfg.ingestionEnabled) return;
       if (await this.coordinator.isRevoked()) return;
+      // Settle an unsettled pull on the same contact (Dec 26,
+      // 2026): an admitted pull whose invocation died before
+      // recording leaves its marker standing, and this heal
+      // rides every fetch, so the settle lands on the first
+      // contact after the staleness bound — before the desired
+      // alarm time is computed, so a settle's stepped window is
+      // the schedule the re-arm reads.
+      await this.coordinator.settleUnsettledPull();
       const desired = await this.collationAlarmTime();
       const current = await this.state.storage.getAlarm();
       if (
@@ -1457,6 +1470,14 @@ export class AccountSyncDO implements DurableObject {
         revoked = true;
         return;
       }
+      // Settle an unsettled pull before anything else (Dec 26,
+      // 2026): a previous fire's admitted pull whose invocation
+      // died before recording is recorded now, through the
+      // ordinary failure path, so its stepped window paces THIS
+      // fire's gate check below — the pause engages on the
+      // first fire after the staleness bound instead of the
+      // account retrying the dead pull's work on schedule.
+      await this.coordinator.settleUnsettledPull();
       const { engine } = this.wiring();
       // The hourly reconciliation's non-sync legs run when due,
       // gate or no gate (§10.5): the watch renewal keeps the
