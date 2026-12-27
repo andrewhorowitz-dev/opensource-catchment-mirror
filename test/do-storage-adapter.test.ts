@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { AccountCoordinator } from '../src/core/coordinator.js';
 import { DOStorageAdapter } from '../src/core/durable-object.js';
+import { DEFAULT_PULL_BATCH_SIZE } from '../src/google/gmail-rest.js';
 import { makeItem, NOW } from './helpers.js';
 
 /**
@@ -77,6 +78,19 @@ function adapterOver(storage: PagedFakeStorage): DOStorageAdapter {
   return new DOStorageAdapter(storage as never);
 }
 
+/**
+ * storage.list calls for `count` keys at the shared page size
+ * (the adapter's default is DEFAULT_PULL_BATCH_SIZE — the one
+ * CM_PULL_BATCH_SIZE knob): the full pages, plus the one empty
+ * page that ends the walk when the count is an exact multiple.
+ */
+function expectedListCalls(count: number): number {
+  return (
+    Math.ceil(count / DEFAULT_PULL_BATCH_SIZE) +
+    (count % DEFAULT_PULL_BATCH_SIZE === 0 ? 1 : 0)
+  );
+}
+
 /** A bulky stand-in payload: the enumeration must never hold many of these at once. */
 const BULK = 'x'.repeat(4096);
 
@@ -103,11 +117,11 @@ describe('DOStorageAdapter.listKeys — paged mirror enumeration', () => {
     const keys = await adapter.listKeys('mirror:mail:');
 
     expect(keys).toEqual(mailKeys);
-    // 1,700 keys at 50 per page: 34 full pages plus the empty
-    // page that proves the enumeration is exhausted.
-    expect(storage.listCalls.length).toBe(35);
-    expect(storage.listCalls.every((c) => c.limit === 50)).toBe(true);
-    expect(storage.maxPageReturned).toBeLessThanOrEqual(50);
+    // 1,700 keys at the shared page size: the full pages plus
+    // the empty page that proves the enumeration is exhausted.
+    expect(storage.listCalls.length).toBe(expectedListCalls(1700));
+    expect(storage.listCalls.every((c) => c.limit === DEFAULT_PULL_BATCH_SIZE)).toBe(true);
+    expect(storage.maxPageReturned).toBeLessThanOrEqual(DEFAULT_PULL_BATCH_SIZE);
   });
 
   it('scopes the enumeration to the prefix', async () => {
@@ -134,8 +148,8 @@ describe('DOStorageAdapter.listKeys — paged mirror enumeration', () => {
 
     const adapter = adapterOver(storage);
     expect(await adapter.listKeys('mirror:mail:')).toEqual(mailKeys);
-    // Two full pages plus the empty page that ends the walk.
-    expect(storage.listCalls.length).toBe(3);
+    // Full pages plus the empty page that ends the walk.
+    expect(storage.listCalls.length).toBe(expectedListCalls(100));
   });
 });
 
@@ -165,6 +179,6 @@ describe('the pull path over the paged adapter — a large mirror stays enumerab
     const view = await coordinator.getMirrorView();
     expect(view.feeds.mail.itemCount).toBe(1700);
     expect(view.totalItems).toBe(1700);
-    expect(storage.maxPageReturned).toBeLessThanOrEqual(50);
+    expect(storage.maxPageReturned).toBeLessThanOrEqual(DEFAULT_PULL_BATCH_SIZE);
   });
 });

@@ -83,6 +83,7 @@ import type { RetentionPolicy } from './retention.js';
 import type { AccountId, FeedId, TenantId } from './types.js';
 import { GoogleOAuthClient, type GoogleOAuthHttp } from '../auth/oauth.js';
 import { TokenVault, TokenDeadError } from '../auth/token-vault.js';
+import { DEFAULT_PULL_BATCH_SIZE } from '../google/gmail-rest.js';
 import { buildAccountEngine, type AccountEngine } from '../host/engine.js';
 import type { CalendarCoverage } from '../feeds/calendar/calendar.js';
 import type { StoreBundle } from '../host/stores.js';
@@ -125,16 +126,22 @@ export interface CoordinatorEnv extends CollectorEnv {
 }
 
 /**
- * Entries per storage.list page in key enumeration (see
- * DOStorageAdapter.listKeys). The page is the bound on how much
- * mirrored payload the platform materializes at once, so it is
- * sized like the pull's other sub-batches, not like a key count:
- * even attachment-heavy items keep one page to a few MB.
+ * Key enumeration pages at the pull's batch size (see
+ * DOStorageAdapter.listKeys): the page is the bound on how much
+ * mirrored payload the platform materializes at once, so it
+ * rides the SAME knob as the mail pull's sub-batch size —
+ * CM_PULL_BATCH_SIZE, resolved once in host config
+ * (configFromEnv().pullBatchSize) and handed to the adapter at
+ * construction; the adapter's own default is the shared
+ * DEFAULT_PULL_BATCH_SIZE. One knob: retuning the pull batch
+ * retunes the enumeration page with it, so the two can never
+ * drift apart.
  */
-const LIST_KEYS_PAGE_SIZE = 50;
-
 export class DOStorageAdapter implements KeyValueStorage {
-  constructor(private readonly storage: DurableObjectStorage) {}
+  constructor(
+    private readonly storage: DurableObjectStorage,
+    private readonly listPageSize: number = DEFAULT_PULL_BATCH_SIZE,
+  ) {}
   async get<T>(key: string): Promise<T | undefined> {
     return this.storage.get<T>(key);
   }
@@ -173,11 +180,11 @@ export class DOStorageAdapter implements KeyValueStorage {
     for (;;) {
       const page = await this.storage.list({
         prefix,
-        limit: LIST_KEYS_PAGE_SIZE,
+        limit: this.listPageSize,
         ...(startAfter !== undefined ? { startAfter } : {}),
       });
       for (const key of page.keys()) keys.push(key);
-      if (page.size < LIST_KEYS_PAGE_SIZE) return keys;
+      if (page.size < this.listPageSize) return keys;
       startAfter = keys[keys.length - 1];
     }
   }
@@ -198,7 +205,9 @@ export class AccountSyncDO implements DurableObject {
    */
   private streamStats(): StreamStatsTracker {
     if (!this.streamStatsTracker) {
-      this.streamStatsTracker = new StreamStatsTracker(new DOStorageAdapter(this.state.storage));
+      this.streamStatsTracker = new StreamStatsTracker(
+        new DOStorageAdapter(this.state.storage, configFromEnv(this.env).pullBatchSize),
+      );
     }
     return this.streamStatsTracker;
   }
@@ -343,7 +352,7 @@ export class AccountSyncDO implements DurableObject {
     this.coordinator = new AccountCoordinator(
       this.tenantId,
       this.accountId,
-      new DOStorageAdapter(state.storage),
+      new DOStorageAdapter(state.storage, configFromEnv(env).pullBatchSize),
       Date.now,
       configFromEnv(env).collation,
       configFromEnv(env).debugAuto,
