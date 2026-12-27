@@ -421,11 +421,11 @@ export class AccountSyncDO implements DurableObject {
           // hanging the read behind it.
           if (feed === 'calendar') {
             await withPullDeadline(
-              Promise.resolve(this.engine?.syncCalendar()),
+              (signal) => Promise.resolve(this.engine?.syncCalendar(signal)),
               cfg.pullDeadlineMs,
             );
           } else if (feed === 'mail') {
-            await withPullDeadline(Promise.resolve(this.engine?.syncMail()), cfg.pullDeadlineMs);
+            await withPullDeadline((signal) => Promise.resolve(this.engine?.syncMail(signal)), cfg.pullDeadlineMs);
           }
           await this.coordinator.recordFeedPullSuccess(feed);
         } catch (err) {
@@ -1051,13 +1051,13 @@ export class AccountSyncDO implements DurableObject {
                 await engine.ensureCalendarChannels();
                 return Response.json({ ok: true, kind: 'renew-calendar-channels' });
               case 'sync-calendar': {
-                const summary = await withPullDeadline(engine.syncCalendar(), pullDeadlineMs);
+                const summary = await withPullDeadline((signal) => engine.syncCalendar(signal), pullDeadlineMs);
                 await this.coordinator.recordFeedPullSuccess('calendar');
                 await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'sync-calendar', ...summary });
               }
               case 'reconcile': {
-                const summary = await withPullDeadline(engine.reconcile(), pullDeadlineMs);
+                const summary = await withPullDeadline((signal) => engine.reconcile(signal), pullDeadlineMs);
                 await this.coordinator.recordFeedPullSuccess('mail');
                 await this.coordinator.markReconciled();
                 await this.rearmQuietly();
@@ -1071,7 +1071,7 @@ export class AccountSyncDO implements DurableObject {
                 return Response.json({ ok: true, kind: 'purge', purged });
               }
               default: {
-                const summary = await withPullDeadline(engine.syncMail(), pullDeadlineMs);
+                const summary = await withPullDeadline((signal) => engine.syncMail(signal), pullDeadlineMs);
                 await this.coordinator.recordFeedPullSuccess('mail');
                 await this.rearmQuietly();
                 return Response.json({ ok: true, kind: 'sync', ...summary });
@@ -1575,7 +1575,7 @@ export class AccountSyncDO implements DurableObject {
       // holds even when a leg's outcome goes unrecorded.
       if ((await this.coordinator.pullGate('mail', { notificationPending })).allowed) {
         try {
-          await withPullDeadline(engine.syncMail(), cfg.pullDeadlineMs);
+          await withPullDeadline((signal) => engine.syncMail(signal), cfg.pullDeadlineMs);
           await this.coordinator.recordFeedPullSuccess('mail');
         } catch (err) {
           await this.coordinator.recordFeedPullFailure('mail', err);
@@ -1584,7 +1584,7 @@ export class AccountSyncDO implements DurableObject {
       }
       if ((await this.coordinator.pullGate('calendar', { notificationPending })).allowed) {
         try {
-          await withPullDeadline(engine.syncCalendar(), cfg.pullDeadlineMs);
+          await withPullDeadline((signal) => engine.syncCalendar(signal), cfg.pullDeadlineMs);
           await this.coordinator.recordFeedPullSuccess('calendar');
         } catch (err) {
           await this.coordinator.recordFeedPullFailure('calendar', err);

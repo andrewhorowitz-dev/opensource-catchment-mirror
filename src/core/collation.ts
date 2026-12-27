@@ -402,7 +402,16 @@ export type CollationGateDecision =
  * pending notification (the pull covers everything it
  * announced), stamps the pull time, which re-anchors the
  * probe interval, and sets the outstanding-pull marker the
- * pull's outcome recording must clear. The caller must persist the returned state
+ * pull's outcome recording must clear. A standing marker is
+ * KEPT, never re-stamped: the marker names the oldest
+ * admission whose outcome was never recorded, so the
+ * unsettled-pull settle (unsettledPullDue) ages from the
+ * first unrecorded pull no matter how often later admissions
+ * occur — re-stamping on every admission starved the settle
+ * on any account admitted more often than the probe interval
+ * (the Dec 26, 2026 fourpshot wedge: admissions 45 minutes
+ * apart against a one-hour bound, so the marker never aged
+ * out and the settle never fired). The caller must persist the returned state
  * whenever it differs. A denied pull transitions nothing and
  * records no failure — the notifications simply keep
  * collecting, or the silence keeps accumulating toward the
@@ -436,7 +445,12 @@ export function collationGateDecision(
   }
   return {
     decision: { allowed: true },
-    state: { ...state, pendingNotificationAt: null, lastPullAt: now, pullOutstandingAt: now },
+    state: {
+      ...state,
+      pendingNotificationAt: null,
+      lastPullAt: now,
+      pullOutstandingAt: state.pullOutstandingAt ?? now,
+    },
     entries: [],
   };
 }

@@ -17,6 +17,7 @@ import {
   type CalendarClient,
   type CalendarEvent,
 } from '../src/feeds/calendar/calendar.js';
+import type { CachedItem } from '../src/core/types.js';
 import { NOW } from './helpers.js';
 
 const CTX = { tenantId: 'tenant-1', accountId: 'sub-123' };
@@ -61,7 +62,9 @@ function makeModule(
     store,
     stateStore,
     coordinator: coordinator(),
-    mirrorItems: async (feed) => store.listByAccount('tenant-1', 'sub-123', feed),
+    mirrorIds: async (feed) =>
+      (await store.listByAccount('tenant-1', 'sub-123', feed)).map((item) => item.id),
+    mirrorGet: async (feed, id) => store.getItem('tenant-1', feed, id),
     now: () => NOW,
     newChannelId: () => 'chan-fixed',
     ...(extra.excludedCalendarNames ? { excludedCalendarNames: extra.excludedCalendarNames } : {}),
@@ -279,6 +282,55 @@ describe('calendar selection (Dec 15, 2026)', () => {
       { calendarId: 'cal-holidays', name: 'Holidays', accessRole: 'freeBusyReader', accessClass: 'reference', primary: false, status: 'mirrored', coverageStatus: 'not-yet-collected', classDisposition: 'skipped-by-class', pushStatus: 'push', cachedEventCount: 0, pushUnsupported: false },
     ]);
     expect(coverage.warnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
+  });
+
+  it('calendarCoverage counts cached events by streaming the mirror one item at a time', async () => {
+    // The Dec 26, 2026 streaming contract: coverage enumerates
+    // ids, then reads ONE item per id — never a whole-feed
+    // payload array (the unbounded enumeration is the isolate
+    // memory-limit kill).
+    const items = new Map<string, CachedItem>();
+    const seed = (id: string, status?: string) =>
+      items.set(id, {
+        id,
+        tenantId: 'tenant-1',
+        accountId: 'sub-123',
+        feed: 'calendar',
+        ingestionClass: 'google',
+        sourceCreatedAt: NOW,
+        sourceUpdatedAt: NOW,
+        payload: status === undefined ? {} : { status },
+      });
+    seed('cal-primary:ev1', 'confirmed');
+    seed('cal-primary:ev2', 'cancelled');
+    seed('cal-primary:ev3');
+    seed('cal-shared:ev1', 'confirmed');
+    const getCalls: string[] = [];
+    const mod = new CalendarModule({
+      client: stubClient({
+        calendarList: async () => [
+          { id: 'cal-primary', primary: true, summary: 'Main' },
+          { id: 'cal-shared', primary: false, summary: 'Shared' },
+        ],
+      }),
+      store: new InMemoryTenantStore(),
+      stateStore: new InMemoryCalendarStateStore(),
+      coordinator: coordinator(),
+      mirrorIds: async () => [...items.keys()],
+      mirrorGet: async (_feed, id) => {
+        getCalls.push(id);
+        return items.get(id);
+      },
+      now: () => NOW,
+      newChannelId: () => 'chan-fixed',
+    });
+    const coverage = await mod.calendarCoverage(CTX);
+    const counts = new Map(coverage.calendars.map((c) => [c.calendarId, c.cachedEventCount]));
+    // Tombstones (cancelled) are not events; the rest count.
+    expect(counts.get('cal-primary')).toBe(2);
+    expect(counts.get('cal-shared')).toBe(1);
+    // Exactly one read per enumerated id — the streaming shape.
+    expect(getCalls.sort()).toEqual([...items.keys()].sort());
   });
 
   it('calendarCoverage reports not-collecting for selected calendars when the feed state is off', async () => {
