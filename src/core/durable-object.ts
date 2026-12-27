@@ -83,6 +83,7 @@ import type { RetentionPolicy } from './retention.js';
 import type { AccountId, FeedId, TenantId } from './types.js';
 import { GoogleOAuthClient, type GoogleOAuthHttp } from '../auth/oauth.js';
 import { TokenVault, TokenDeadError } from '../auth/token-vault.js';
+import { DEFAULT_PULL_BATCH_SIZE } from '../google/gmail-rest.js';
 import { buildAccountEngine, type AccountEngine } from '../host/engine.js';
 import type { CalendarCoverage } from '../feeds/calendar/calendar.js';
 import type { StoreBundle } from '../host/stores.js';
@@ -124,8 +125,23 @@ export interface CoordinatorEnv extends CollectorEnv {
   };
 }
 
-class DOStorageAdapter implements KeyValueStorage {
-  constructor(private readonly storage: DurableObjectStorage) {}
+/**
+ * Key enumeration pages at the pull's batch size (see
+ * DOStorageAdapter.listKeys): the page is the bound on how much
+ * mirrored payload the platform materializes at once, so it
+ * rides the SAME knob as the mail pull's sub-batch size —
+ * CM_PULL_BATCH_SIZE, resolved once in host config
+ * (configFromEnv().pullBatchSize) and handed to the adapter at
+ * construction; the adapter's own default is the shared
+ * DEFAULT_PULL_BATCH_SIZE. One knob: retuning the pull batch
+ * retunes the enumeration page with it, so the two can never
+ * drift apart.
+ */
+export class DOStorageAdapter implements KeyValueStorage {
+  constructor(
+    private readonly storage: DurableObjectStorage,
+    private readonly listPageSize: number = DEFAULT_PULL_BATCH_SIZE,
+  ) {}
   async get<T>(key: string): Promise<T | undefined> {
     return this.storage.get<T>(key);
   }
@@ -140,10 +156,37 @@ class DOStorageAdapter implements KeyValueStorage {
   async delete(key: string): Promise<boolean> {
     return this.storage.delete(key);
   }
-  /** Key enumeration for the mirror store (§11.4): DO storage list, prefix-scoped. */
+  /**
+   * Key enumeration for the mirror store (§11.4): DO storage list,
+   * prefix-scoped and PAGED. storage.list returns key→value pairs,
+   * so a single unbounded list materializes every value under the
+   * prefix before the caller can discard them — for a mirror feed
+   * that is the feed's whole payload (tens to hundreds of MB for
+   * the large accounts) inside the isolate. #116 made the
+   * coordinator ask for ids only (mirrorIds), but the values were
+   * still loaded here, underneath it: every reconcile's retention
+   * trim enumerated both feeds this way ahead of the sync legs, so
+   * when a leg failed, the failure recording's own small storage
+   * read was the allocation that tripped the isolate memory limit
+   * — the isolate reset mid-recording and the pull died unsettled
+   * (Dec 27, 2026; the dashboard stack names getSignals, the
+   * victim allocation, not the consumer). Paging bounds the
+   * materialization to one page of values at a time; only the key
+   * strings accumulate.
+   */
   async listKeys(prefix: string): Promise<string[]> {
-    const entries = await this.storage.list({ prefix });
-    return [...entries.keys()];
+    const keys: string[] = [];
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await this.storage.list({
+        prefix,
+        limit: this.listPageSize,
+        ...(startAfter !== undefined ? { startAfter } : {}),
+      });
+      for (const key of page.keys()) keys.push(key);
+      if (page.size < this.listPageSize) return keys;
+      startAfter = keys[keys.length - 1];
+    }
   }
 }
 
@@ -162,7 +205,9 @@ export class AccountSyncDO implements DurableObject {
    */
   private streamStats(): StreamStatsTracker {
     if (!this.streamStatsTracker) {
-      this.streamStatsTracker = new StreamStatsTracker(new DOStorageAdapter(this.state.storage));
+      this.streamStatsTracker = new StreamStatsTracker(
+        new DOStorageAdapter(this.state.storage, configFromEnv(this.env).pullBatchSize),
+      );
     }
     return this.streamStatsTracker;
   }
@@ -307,7 +352,7 @@ export class AccountSyncDO implements DurableObject {
     this.coordinator = new AccountCoordinator(
       this.tenantId,
       this.accountId,
-      new DOStorageAdapter(state.storage),
+      new DOStorageAdapter(state.storage, configFromEnv(env).pullBatchSize),
       Date.now,
       configFromEnv(env).collation,
       configFromEnv(env).debugAuto,

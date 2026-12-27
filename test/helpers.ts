@@ -118,11 +118,23 @@ export class AlarmStorage {
   async setAlarm(at: number): Promise<void> {
     this.alarmAt = at;
   }
-  async list(options?: { prefix?: string }): Promise<Map<string, unknown>> {
+  async list(options?: {
+    prefix?: string;
+    startAfter?: string;
+    limit?: number;
+  }): Promise<Map<string, unknown>> {
+    // Model the real storage list: lexicographic key order, the
+    // prefix and the exclusive startAfter cursor applied by the
+    // store, and at most `limit` entries per call — key
+    // enumeration pages through this, so an unfaithful fake that
+    // returns everything at once would hide (or hang) the paging.
+    const keys = [...this.map.keys()]
+      .filter((k) => !options?.prefix || k.startsWith(options.prefix))
+      .filter((k) => options?.startAfter === undefined || k > options.startAfter)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const page = options?.limit === undefined ? keys : keys.slice(0, options.limit);
     const out = new Map<string, unknown>();
-    for (const [k, v] of this.map) {
-      if (!options?.prefix || k.startsWith(options.prefix)) out.set(k, v);
-    }
+    for (const k of page) out.set(k, this.map.get(k));
     return out;
   }
   async getAlarm(): Promise<number | null> {
