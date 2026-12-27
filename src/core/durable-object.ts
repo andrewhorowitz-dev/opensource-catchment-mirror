@@ -124,7 +124,16 @@ export interface CoordinatorEnv extends CollectorEnv {
   };
 }
 
-class DOStorageAdapter implements KeyValueStorage {
+/**
+ * Entries per storage.list page in key enumeration (see
+ * DOStorageAdapter.listKeys). The page is the bound on how much
+ * mirrored payload the platform materializes at once, so it is
+ * sized like the pull's other sub-batches, not like a key count:
+ * even attachment-heavy items keep one page to a few MB.
+ */
+const LIST_KEYS_PAGE_SIZE = 50;
+
+export class DOStorageAdapter implements KeyValueStorage {
   constructor(private readonly storage: DurableObjectStorage) {}
   async get<T>(key: string): Promise<T | undefined> {
     return this.storage.get<T>(key);
@@ -140,10 +149,37 @@ class DOStorageAdapter implements KeyValueStorage {
   async delete(key: string): Promise<boolean> {
     return this.storage.delete(key);
   }
-  /** Key enumeration for the mirror store (§11.4): DO storage list, prefix-scoped. */
+  /**
+   * Key enumeration for the mirror store (§11.4): DO storage list,
+   * prefix-scoped and PAGED. storage.list returns key→value pairs,
+   * so a single unbounded list materializes every value under the
+   * prefix before the caller can discard them — for a mirror feed
+   * that is the feed's whole payload (tens to hundreds of MB for
+   * the large accounts) inside the isolate. #116 made the
+   * coordinator ask for ids only (mirrorIds), but the values were
+   * still loaded here, underneath it: every reconcile's retention
+   * trim enumerated both feeds this way ahead of the sync legs, so
+   * when a leg failed, the failure recording's own small storage
+   * read was the allocation that tripped the isolate memory limit
+   * — the isolate reset mid-recording and the pull died unsettled
+   * (Dec 27, 2026; the dashboard stack names getSignals, the
+   * victim allocation, not the consumer). Paging bounds the
+   * materialization to one page of values at a time; only the key
+   * strings accumulate.
+   */
   async listKeys(prefix: string): Promise<string[]> {
-    const entries = await this.storage.list({ prefix });
-    return [...entries.keys()];
+    const keys: string[] = [];
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await this.storage.list({
+        prefix,
+        limit: LIST_KEYS_PAGE_SIZE,
+        ...(startAfter !== undefined ? { startAfter } : {}),
+      });
+      for (const key of page.keys()) keys.push(key);
+      if (page.size < LIST_KEYS_PAGE_SIZE) return keys;
+      startAfter = keys[keys.length - 1];
+    }
   }
 }
 
