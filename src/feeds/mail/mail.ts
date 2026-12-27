@@ -10,7 +10,7 @@
  *  - A message that 404s at fetch time (deleted or expunged between
  *    the history event and the fetch) is tombstoned — applied as a
  *    deletion and recorded on the coordinator — never an abort:
- *    one poisoned ID must not block the account's cursor.
+ *    one poisoned message must not block the account's cursor.
  *  - A stale historyId (404) triggers a bounded re-anchor
  *    (§9.3 as amended by the one-hour pull cap): the cursor is
  *    re-anchored one hour back and the pull covers only that
