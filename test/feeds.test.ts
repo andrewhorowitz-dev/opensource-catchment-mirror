@@ -48,7 +48,9 @@ describe('calendar module', () => {
       store,
       stateStore: new InMemoryCalendarStateStore(),
       coordinator: coordinator(),
-      mirrorItems: async (feed) => store.listByAccount('tenant-1', 'sub-123', feed),
+      mirrorIds: async (feed) =>
+        (await store.listByAccount('tenant-1', 'sub-123', feed)).map((item) => item.id),
+      mirrorGet: async (feed, id) => store.getItem('tenant-1', feed, id),
       now: () => NOW,
     });
   }
@@ -109,7 +111,7 @@ describe('calendar module', () => {
         nextSyncToken: 'fresh-token',
       }),
     });
-    const mod = new CalendarModule({ client, store, stateStore, coordinator: coordinator(), mirrorItems: async (feed) => store.listByAccount('tenant-1', 'sub-123', feed), now: () => NOW });
+    const mod = new CalendarModule({ client, store, stateStore, coordinator: coordinator(), mirrorIds: async (feed) => (await store.listByAccount('tenant-1', 'sub-123', feed)).map((item) => item.id), mirrorGet: async (feed, id) => store.getItem('tenant-1', feed, id), now: () => NOW });
     const { result } = await mod.syncCalendar(CTX, 'cal-1');
     expect(result).toEqual({
       feed: 'calendar',

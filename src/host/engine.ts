@@ -16,6 +16,7 @@
 import { AccountCoordinator } from '../core/coordinator.js';
 import { MirrorWriter } from '../core/mirror-writer.js';
 import { BURST_THRESHOLD } from '../core/queue.js';
+import { combineAbortSignals } from '../core/http.js';
 import {
   DAY_MS,
   effectiveLimitMs,
@@ -23,7 +24,7 @@ import {
   validateHostPolicy,
   type RetentionPolicy,
 } from '../core/retention.js';
-import type { AccountId, FeedId, TenantId } from '../core/types.js';
+import type { AccountId, CachedItem, FeedId, TenantId } from '../core/types.js';
 import type { AuditLog } from '../auth/audit.js';
 import type { AccountRegistry } from '../auth/oauth.js';
 import { TokenVault } from '../auth/token-vault.js';
@@ -75,7 +76,7 @@ export interface AccountEngine {
    * no-op — zeroes, no throw — so no failure is ever recorded
    * for a feed the operator turned off.
    */
-  syncMail(): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
+  syncMail(signal?: AbortSignal): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
   /**
    * Operator cursor re-baseline to now (fresh-start resume): adopt
    * the mailbox's current profile historyId as the sync cursor
@@ -104,7 +105,7 @@ export interface AccountEngine {
    * var composed with the per-account map) AND the account's
    * recorded grant carries the calendar scope (§14.4).
    */
-  syncCalendar(): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
+  syncCalendar(signal?: AbortSignal): Promise<{ upserted: number; deleted: number; rebaselined: boolean; tombstonedIds?: string[] }>;
   /**
    * Register/renew the calendar push channels if any is missing
    * or inside its renewal margin (§3.2). Runs in the hourly
@@ -133,7 +134,7 @@ export interface AccountEngine {
    * then apply the retention trim. Returns a small factual summary
    * (counts only — never content, never timing).
    */
-  reconcile(): Promise<{
+  reconcile(signal?: AbortSignal): Promise<{
     upserted: number;
     deleted: number;
     trimmed: number;
@@ -177,13 +178,45 @@ export function buildAccountEngine(deps: {
   // else: retention enumeration and coverage counts read the
   // mirror now, never Firestore.
   const mirrorStore = new MirrorWriter(stores.tenantStore, coordinator);
+  // The leg abort signal (Dec 26, 2026): the whole-pull
+  // watchdog hands each pull-shaped leg an AbortSignal (see
+  // withPullDeadline's factory form); the leg entry points
+  // below (syncMail / syncCalendar / reconcile) publish it in
+  // this cell for the leg's duration, and the fetch wrapper
+  // combines it into every transport call the leg makes — so
+  // when the deadline expires and the watchdog aborts, the
+  // abandoned leg's fetches reject at once instead of
+  // allocating on in the isolate while its failure is
+  // recorded. Legs run one at a time per account in every
+  // caller (alarm legs sequentially, /sync and read fills one
+  // leg per invocation); the save/restore in inLeg keeps even
+  // an overlapping leg's signal from leaking into another's.
+  const legSignal: { current: AbortSignal | undefined } = { current: undefined };
+  const bindLegSignal = (fetchFn: typeof fetch): typeof fetch =>
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const leg = legSignal.current;
+      if (leg === undefined) return fetchFn(input, init);
+      const own = init?.signal ?? undefined;
+      const signal = own === undefined || own === leg ? leg : combineAbortSignals([own, leg]);
+      return fetchFn(input, { ...init, signal });
+    }) as typeof fetch;
+  async function inLeg<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+    if (signal === undefined) return run();
+    const previous = legSignal.current;
+    legSignal.current = signal;
+    try {
+      return await run();
+    } finally {
+      legSignal.current = previous;
+    }
+  }
   const gmail = new RestGmailClient({
     accessToken: () => vault.getAccessToken(tenantId, accountId),
     pullBatchSize: cfg.pullBatchSize,
     pullMaxRecords: cfg.pullMaxRecords,
     subBatchPauseMs: cfg.pullSubBatchPauseMs,
     timeoutMs: cfg.httpTimeoutMs,
-    ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
+    fetchFn: bindLegSignal(deps.fetchFn ?? fetch),
   });
   const mail = new MailModule({
     client: gmail,
@@ -218,7 +251,7 @@ export function buildAccountEngine(deps: {
   const calendarClient = new RestCalendarClient({
     accessToken: () => vault.getAccessToken(tenantId, accountId),
     timeoutMs: cfg.httpTimeoutMs,
-    ...(deps.calendarFetchFn ? { fetchFn: deps.calendarFetchFn } : {}),
+    fetchFn: bindLegSignal(deps.calendarFetchFn ?? fetch),
   });
   const calendar = new CalendarModule({
     client: calendarClient,
@@ -240,8 +273,12 @@ export function buildAccountEngine(deps: {
     },
     // Coverage counts come from the mirror (§11.4): the
     // calendar module asks the coordinator what the mirror
-    // holds instead of listing Firestore.
-    mirrorItems: async (feed) => coordinator.mirrorList(feed),
+    // holds instead of listing Firestore — streamed one item
+    // at a time, never a whole-feed payload array (Dec 26,
+    // 2026: the unbounded enumeration is the isolate
+    // memory-limit kill).
+    mirrorIds: async (feed) => coordinator.mirrorIds(feed),
+    mirrorGet: async (feed, id) => coordinator.mirrorGet(feed, id),
     windowBackMs: cfg.calendarWindowBackMs,
     windowForwardMs: cfg.calendarWindowForwardMs,
     passMaxCalendars: cfg.calendarPassMaxCalendars,
@@ -520,50 +557,121 @@ export function buildAccountEngine(deps: {
       // machinery's own bookkeeping reads the Object-local clone,
       // never Firestore — and deletes through the write-through
       // pairing, so a trim lands in both stores or neither.
-      const items = await coordinator.mirrorList(feed);
-      const doomed = items.filter((item) => shouldTrim(item, retentionPolicy, now));
-      // Chunked under the anti-starvation rule (§12): no single pass
-      // deletes more than BURST_THRESHOLD items.
-      for (let i = 0; i < doomed.length; i += BURST_THRESHOLD) {
-        const slice = doomed.slice(i, i + BURST_THRESHOLD);
+      //
+      // The enumeration STREAMS (Dec 26, 2026): ids first, then
+      // one item at a time through mirrorGet — the mirrorPairs
+      // pattern. The previous shape materialized every mirrored
+      // item's full payload in one array (mirrorList); on the
+      // largest account that is 50–150 MB of parsed Gmail
+      // payloads and the isolate died on the 128 MB limit
+      // before the sync legs even ran — the failure then landed
+      // inside the failure recording itself. Doomed items are
+      // gathered only until a burst slice fills, deleted, and
+      // dropped, so peak retention is one slice, not the feed.
+      const ids = await coordinator.mirrorIds(feed);
+      let slice: CachedItem[] = [];
+      const flushSlice = async () => {
         for (const item of slice) {
           if (await mirrorStore.deleteItem(tenantId, feed, item.id)) trimmed++;
           await coordinator.applyChangeLocked({ kind: 'delete', item });
         }
+        slice = [];
+      };
+      for (const id of ids) {
+        const item = await coordinator.mirrorGet(feed, id);
+        if (!item || !shouldTrim(item, retentionPolicy, now)) continue;
+        slice.push(item);
+        // Chunked under the anti-starvation rule (§12): deletes
+        // land in slices of at most BURST_THRESHOLD items.
+        if (slice.length >= BURST_THRESHOLD) await flushSlice();
       }
+      await flushSlice();
     }
     return trimmed;
+  }
+
+  async function syncMailImpl() {
+    const effective = await mailEffectiveState();
+    await applyMailTransition(effective);
+    // Feed-state gate (§19): only 'on' pulls. In 'hold' the
+    // coordinator keeps collating this account's notifications
+    // (they accrue against the cursor, un-pulled), and in 'off'
+    // nothing accrues a pull either — both answer zeroes, and
+    // no success is recorded, so the collation window is left
+    // exactly as it was. The gate reads the account's
+    // EFFECTIVE state: a per-account 'off' or 'hold' skips
+    // exactly as cleanly as a global one.
+    if (effective.state !== 'on') {
+      return { upserted: 0, deleted: 0, rebaselined: false };
+    }
+    const result = await mail.sync(ctx);
+    if (result.rebaselined) {
+      await stores.audit.append({
+        type: 'rebaseline',
+        tenantId,
+        accountId,
+        at: Date.now(),
+        detail: rebaselineAuditDetail(result),
+      });
+    }
+    return result;
+  }
+
+  async function syncCalendarImpl() {
+    const effective = await calendarEffectiveState();
+    // A due transition runs first (§19); a move into 'on'
+    // already synced, and its summary feeds this call's answer.
+    const transitionSync = await applyCalendarTransition(effective);
+    // Feed-state gate (§19): only 'on' syncs, and only for an
+    // account whose recorded grant carries the scope (§14.4).
+    // The state is the account's EFFECTIVE state — a
+    // per-account config-off answers zeroes here, a
+    // success-shaped no-op, never a failure.
+    if (effective.state !== 'on' || !(await calendarScopeGranted())) {
+      return transitionSync ?? { upserted: 0, deleted: 0, rebaselined: false };
+    }
+    // A widened window edge is caught up on this cycle too
+    // (§3.2): one window sync per token-holding calendar,
+    // riding alongside the cycle's own sync — which, when the
+    // transition already synced, is the transition's summary.
+    const catchup = await applyCalendarWindowCatchup(effective);
+    const own = transitionSync ?? (await runCalendarSync());
+    return catchup ? mergeCalendarResults(catchup, own) : own;
+  }
+
+  async function reconcileImpl() {
+    const effective = await mailEffectiveState();
+    await applyMailTransition(effective);
+    // Feed-state gate (§19), leg by leg as in the alarm: the
+    // watch leg runs unless the account's effective mail
+    // state is 'off', the sync leg runs only in 'on', and the
+    // retention trim below runs in every state — it touches
+    // only the cache, and cached data must not outlive its
+    // retention because a feed is paused or stopped.
+    if (effective.state !== 'off') await mail.ensureWatch();
+    const result: SyncResult =
+      effective.state === 'on'
+        ? await mail.sync(ctx)
+        : { feed: 'mail', upserted: 0, deleted: 0, rebaselined: false };
+    if (result.rebaselined) {
+      await stores.audit.append({
+        type: 'rebaseline',
+        tenantId,
+        accountId,
+        at: Date.now(),
+        detail: rebaselineAuditDetail(result, { via: 'reconciliation' }),
+      });
+    }
+    const trimmed = await coordinator.serialize(() => trimRetention());
+    return { ...result, trimmed };
   }
 
   return {
     tenantId,
     accountId,
     coordinator,
-    async syncMail() {
-      const effective = await mailEffectiveState();
-      await applyMailTransition(effective);
-      // Feed-state gate (§19): only 'on' pulls. In 'hold' the
-      // coordinator keeps collating this account's notifications
-      // (they accrue against the cursor, un-pulled), and in 'off'
-      // nothing accrues a pull either — both answer zeroes, and
-      // no success is recorded, so the collation window is left
-      // exactly as it was. The gate reads the account's
-      // EFFECTIVE state: a per-account 'off' or 'hold' skips
-      // exactly as cleanly as a global one.
-      if (effective.state !== 'on') {
-        return { upserted: 0, deleted: 0, rebaselined: false };
-      }
-      const result = await mail.sync(ctx);
-      if (result.rebaselined) {
-        await stores.audit.append({
-          type: 'rebaseline',
-          tenantId,
-          accountId,
-          at: Date.now(),
-          detail: rebaselineAuditDetail(result),
-        });
-      }
-      return result;
+    async syncMail(signal?: AbortSignal) {
+      return inLeg(signal, syncMailImpl);
     },
     async rebaselineCursorToNow() {
       const result = await mail.rebaselineCursorToNow();
@@ -589,26 +697,8 @@ export function buildAccountEngine(deps: {
       if (effective.state === 'off') return;
       await mail.ensureWatch();
     },
-    async syncCalendar() {
-      const effective = await calendarEffectiveState();
-      // A due transition runs first (§19); a move into 'on'
-      // already synced, and its summary feeds this call's answer.
-      const transitionSync = await applyCalendarTransition(effective);
-      // Feed-state gate (§19): only 'on' syncs, and only for an
-      // account whose recorded grant carries the scope (§14.4).
-      // The state is the account's EFFECTIVE state — a
-      // per-account config-off answers zeroes here, a
-      // success-shaped no-op, never a failure.
-      if (effective.state !== 'on' || !(await calendarScopeGranted())) {
-        return transitionSync ?? { upserted: 0, deleted: 0, rebaselined: false };
-      }
-      // A widened window edge is caught up on this cycle too
-      // (§3.2): one window sync per token-holding calendar,
-      // riding alongside the cycle's own sync — which, when the
-      // transition already synced, is the transition's summary.
-      const catchup = await applyCalendarWindowCatchup(effective);
-      const own = transitionSync ?? (await runCalendarSync());
-      return catchup ? mergeCalendarResults(catchup, own) : own;
+    async syncCalendar(signal?: AbortSignal) {
+      return inLeg(signal, syncCalendarImpl);
     },
     async ensureCalendarChannels() {
       const effective = await calendarEffectiveState();
@@ -661,31 +751,8 @@ export function buildAccountEngine(deps: {
     async trimRetention() {
       return coordinator.serialize(() => trimRetention());
     },
-    async reconcile() {
-      const effective = await mailEffectiveState();
-      await applyMailTransition(effective);
-      // Feed-state gate (§19), leg by leg as in the alarm: the
-      // watch leg runs unless the account's effective mail
-      // state is 'off', the sync leg runs only in 'on', and the
-      // retention trim below runs in every state — it touches
-      // only the cache, and cached data must not outlive its
-      // retention because a feed is paused or stopped.
-      if (effective.state !== 'off') await mail.ensureWatch();
-      const result: SyncResult =
-        effective.state === 'on'
-          ? await mail.sync(ctx)
-          : { feed: 'mail', upserted: 0, deleted: 0, rebaselined: false };
-      if (result.rebaselined) {
-        await stores.audit.append({
-          type: 'rebaseline',
-          tenantId,
-          accountId,
-          at: Date.now(),
-          detail: rebaselineAuditDetail(result, { via: 'reconciliation' }),
-        });
-      }
-      const trimmed = await coordinator.serialize(() => trimRetention());
-      return { ...result, trimmed };
+    async reconcile(signal?: AbortSignal) {
+      return inLeg(signal, reconcileImpl);
     },
   };
 }

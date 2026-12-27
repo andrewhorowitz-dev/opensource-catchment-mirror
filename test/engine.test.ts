@@ -150,3 +150,118 @@ describe('one-hour pull cap — the skip is audit-recorded (§8.3)', () => {
     expect((await coordinator.getCursors()).historyId).toBe('1003');
   });
 });
+
+describe('trimRetention streams the mirror enumeration (Dec 26, 2026)', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+
+  function buildEngineWithParts() {
+    const cfg = configFromEnv({
+      CM_TENANT_ID: 'andrew',
+      CM_PROJECT_ID: 'catchment-mirror-test',
+      CM_OAUTH_CLIENT_ID: 'client-1',
+      CM_HOSTNAME: 'collector.example.com',
+    });
+    const vault = new TokenVault({
+      store: new MemoryTokenRecordStore(),
+      kekBase64: KEK,
+      exchanger: { async refresh() { return { accessToken: 'x', expiresAt: Date.now() + 3600_000 }; } },
+    });
+    const oauth = new GoogleOAuthClient({
+      clientId: 'client-1',
+      clientSecret: 's',
+      redirectUri: 'https://collector.example.com/oauth/callback',
+      http: {
+        async tokenRequest() { return { access_token: 'x', expires_in: 3600 }; },
+        async userinfo() { return { sub: 'sub-1', email: 'fourpshot@gmail.com', email_verified: true }; },
+      },
+    });
+    const coordinator = new AccountCoordinator('andrew', 'sub-1', new MemoryStorage());
+    const tenantStore = new InMemoryTenantStore();
+    const engine = buildAccountEngine({
+      cfg,
+      tenantId: 'andrew',
+      accountId: 'sub-1',
+      coordinator,
+      stores: {
+        tenantStore,
+        audit: new MemoryAuditLog(),
+        registry: new MemoryAccountRegistry(),
+        calendarStateStore: new InMemoryCalendarStateStore(),
+      },
+      vault,
+      oauth,
+      retentionPolicy: {},
+    });
+    return { engine, coordinator, tenantStore };
+  }
+
+  function mailItem(id: string, createdAt: number) {
+    return {
+      id,
+      tenantId: 'andrew' as const,
+      accountId: 'sub-1',
+      feed: 'mail' as const,
+      ingestionClass: 'google' as const,
+      sourceCreatedAt: createdAt,
+      sourceUpdatedAt: createdAt,
+      payload: { raw: 'x'.repeat(1024) },
+    };
+  }
+
+  function calendarItem(id: string, endAt: number) {
+    return {
+      id,
+      tenantId: 'andrew' as const,
+      accountId: 'sub-1',
+      feed: 'calendar' as const,
+      ingestionClass: 'google' as const,
+      sourceCreatedAt: endAt - DAY,
+      sourceUpdatedAt: endAt,
+      sourceEndAt: endAt,
+      payload: { status: 'confirmed' },
+    };
+  }
+
+  it('trims a large mirror correctly, in both stores, without a whole-feed list', async () => {
+    const { engine, coordinator, tenantStore } = buildEngineWithParts();
+    const now = Date.now();
+    // 120 expired mail items — more than two BURST_THRESHOLD
+    // slices — plus 3 fresh; 5 ended-long-ago calendar events
+    // plus 2 current. Before the streaming fix this enumeration
+    // materialized every payload at once (the isolate kill);
+    // the trim must still land exactly the expired set.
+    for (let i = 0; i < 120; i++) {
+      const item = mailItem(`old-${i}`, now - 40 * DAY);
+      await tenantStore.putItem('andrew', item);
+      await coordinator.mirrorPut(item);
+    }
+    for (let i = 0; i < 3; i++) {
+      const item = mailItem(`fresh-${i}`, now);
+      await tenantStore.putItem('andrew', item);
+      await coordinator.mirrorPut(item);
+    }
+    for (let i = 0; i < 5; i++) {
+      const item = calendarItem(`cal-1:ended-${i}`, now - 40 * DAY);
+      await tenantStore.putItem('andrew', item);
+      await coordinator.mirrorPut(item);
+    }
+    for (let i = 0; i < 2; i++) {
+      const item = calendarItem(`cal-1:current-${i}`, now + DAY);
+      await tenantStore.putItem('andrew', item);
+      await coordinator.mirrorPut(item);
+    }
+
+    const trimmed = await engine.trimRetention();
+    expect(trimmed).toBe(125);
+
+    expect((await coordinator.mirrorIds('mail')).sort()).toEqual(['fresh-0', 'fresh-1', 'fresh-2']);
+    expect((await coordinator.mirrorIds('calendar')).sort()).toEqual([
+      'cal-1:current-0',
+      'cal-1:current-1',
+    ]);
+    const storedMail = await tenantStore.listByAccount('andrew', 'sub-1', 'mail');
+    expect(storedMail.map((i) => i.id).sort()).toEqual(['fresh-0', 'fresh-1', 'fresh-2']);
+    const storedCalendar = await tenantStore.listByAccount('andrew', 'sub-1', 'calendar');
+    expect(storedCalendar.map((i) => i.id).sort()).toEqual(['cal-1:current-0', 'cal-1:current-1']);
+  });
+});

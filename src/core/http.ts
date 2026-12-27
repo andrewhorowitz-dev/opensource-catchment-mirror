@@ -36,6 +36,26 @@ export type { KyInstance } from 'ky';
  *    responses themselves from the status + body, so ky must hand
  *    the Response back untouched instead of throwing HTTPError.
  */
+/**
+ * One signal that aborts when ANY of the given signals aborts
+ * (the manual AbortSignal.any): used to compose a per-call
+ * timeout signal with a coarser leg-level abort (the whole-pull
+ * watchdog's, Dec 26, 2026) at the fetch boundary, so either
+ * bound can end the call. An already-aborted input aborts the
+ * result immediately, carrying its reason.
+ */
+export function combineAbortSignals(signals: readonly AbortSignal[]): AbortSignal {
+  const controller = new AbortController();
+  for (const signal of signals) {
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+      break;
+    }
+    signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+  }
+  return controller.signal;
+}
+
 export function boundedHttp(fetchFn: typeof fetch, timeoutMs: number): KyInstance {
   return ky.create({
     fetch: adaptFetch(fetchFn),

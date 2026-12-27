@@ -118,7 +118,9 @@ function makeModule(
     store,
     stateStore,
     coordinator: coordinator(),
-    mirrorItems: async (feed) => store.listByAccount('tenant-1', 'sub-123', feed),
+    mirrorIds: async (feed) =>
+      (await store.listByAccount('tenant-1', 'sub-123', feed)).map((item) => item.id),
+    mirrorGet: async (feed, id) => store.getItem('tenant-1', feed, id),
     now: () => NOW,
     newChannelId: () => 'chan-fixed',
     ...bounds,

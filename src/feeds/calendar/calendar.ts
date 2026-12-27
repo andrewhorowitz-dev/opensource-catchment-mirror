@@ -331,13 +331,19 @@ export interface CalendarModuleDeps {
    */
   fillPageBudget?: number;
   /**
-   * The Durable Object mirror's items for a feed (§11.4): the
-   * ONLY source coverage counts are computed from. The health
-   * path is a read path — it never reads Firestore, and there
-   * is deliberately no fallback to the store here: the host
-   * wires this to the coordinator's mirror, always.
+   * The Durable Object mirror's item access for a feed (§11.4):
+   * the ONLY source coverage counts are computed from. The
+   * health path is a read path — it never reads Firestore, and
+   * there is deliberately no fallback to the store here: the
+   * host wires this to the coordinator's mirror, always.
+   * Access is ids-then-one-item-at-a-time (the mirrorPairs
+   * pattern), never a whole-feed payload array: coverage runs
+   * inside the account Object, where materializing every
+   * mirrored payload at once is the Dec 26, 2026 isolate
+   * memory-limit kill.
    */
-  mirrorItems: (feed: FeedId) => Promise<CachedItem[]>;
+  mirrorIds: (feed: FeedId) => Promise<string[]>;
+  mirrorGet: (feed: FeedId, id: string) => Promise<CachedItem | undefined>;
   now?: () => number;
   /** Channel ID generator; injectable for tests. Defaults to crypto.randomUUID. */
   newChannelId?: () => string;
@@ -737,10 +743,15 @@ export class CalendarModule implements FeedModule {
     // real but empty and one whose contents simply have not
     // been established yet. Counts come from the mirror
     // (§11.4) — this is a read path and never touches
-    // Firestore.
-    const cachedItems = await this.deps.mirrorItems('calendar');
+    // Firestore. The enumeration streams one item at a time
+    // (mirrorIds + mirrorGet): only each item's id and payload
+    // status are read, and no whole-feed payload array is ever
+    // held (Dec 26, 2026 — the unbounded enumeration is the
+    // isolate memory-limit kill).
     const cachedEventCounts = new Map<string, number>();
-    for (const item of cachedItems) {
+    for (const id of await this.deps.mirrorIds('calendar')) {
+      const item = await this.deps.mirrorGet('calendar', id);
+      if (!item) continue;
       const payload = item.payload as { status?: unknown } | null;
       if (payload !== null && typeof payload === 'object' && payload.status === 'cancelled') continue;
       const entry = entries.find((e) => item.id.startsWith(`${e.id}:`));

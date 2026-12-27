@@ -66,6 +66,17 @@ const ANCHOR_CANDIDATE_LIMIT = 10;
 /** Renew a watch when it has less than this long left to live. */
 export const WATCH_RENEWAL_MARGIN_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Fetch/write sub-batch size for one history window (Dec 26,
+ * 2026): the fetch wave runs in chunks of this many messages,
+ * and each chunk is written through before the next is
+ * fetched, so the full payloads held at once stay bounded by
+ * the chunk — never by the window (up to the 150-record pull
+ * ceiling of format=full payloads, the retention half of the
+ * isolate memory-limit kill).
+ */
+export const FETCH_WRITE_SUB_BATCH = 25;
+
 export interface MailModuleDeps {
   client: GmailClient;
   store: TenantStore;
@@ -237,17 +248,29 @@ export class MailModule implements FeedModule {
       // out to cap² (100) requests in flight and trip Gmail's
       // per-user burst quota (403 rateLimitExceeded on the first
       // fetch wave — the second half of the Nov 30, 2026 fault).
-      const fetched = await mapWithConcurrency(ids, MAX_FETCH_CONCURRENCY, (id) =>
-        client.getMessages([id]),
-      );
-      for (const result of fetched) {
-        for (const msg of result.messages) {
-          const item = this.toCachedItem(ctx, msg);
-          await store.putItem(ctx.tenantId, item);
-          await coordinator.applyChangeLocked({ kind: 'update', item });
-          upserted++;
+      //
+      // The wave runs in fetch/write sub-batches
+      // (FETCH_WRITE_SUB_BATCH): fetch one sub-batch, write it
+      // through, drop it, fetch the next — so retained full
+      // payloads are bounded by the sub-batch, not the window
+      // (Dec 26, 2026: retaining the whole window's payloads
+      // until every fetch finished was half of the isolate
+      // memory-limit kill, and it also meant an expired pull
+      // kept a window's worth of writes queued behind it).
+      for (let i = 0; i < ids.length; i += FETCH_WRITE_SUB_BATCH) {
+        const subBatch = ids.slice(i, i + FETCH_WRITE_SUB_BATCH);
+        const fetched = await mapWithConcurrency(subBatch, MAX_FETCH_CONCURRENCY, (id) =>
+          client.getMessages([id]),
+        );
+        for (const result of fetched) {
+          for (const msg of result.messages) {
+            const item = this.toCachedItem(ctx, msg);
+            await store.putItem(ctx.tenantId, item);
+            await coordinator.applyChangeLocked({ kind: 'update', item });
+            upserted++;
+          }
+          tombstonedIds.push(...result.notFoundIds);
         }
-        tombstonedIds.push(...result.notFoundIds);
       }
     }
     // Tombstones: an ID the history window names but the source

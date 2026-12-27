@@ -126,6 +126,41 @@ describe('mail incremental sync', () => {
     expect((await coordinator.getCursors()).historyId).toBe('1005');
   });
 
+  it('the fetch wave is sub-batched: a sub-batch is written through before the next is fetched', async () => {
+    // Dec 26, 2026 (FETCH_WRITE_SUB_BATCH): retained full
+    // payloads are bounded by the sub-batch, not the window.
+    // Observable shape: when the first fetch of sub-batch 2
+    // starts, sub-batch 1's 25 messages are already in the
+    // store; likewise sub-batch 3 sees 50.
+    const { client, store, coordinator, mail } = setup();
+    await coordinator.advanceCursors('mail', { historyId: '1000' });
+    const ids = Array.from({ length: 60 }, (_, i) => `m-${i}`);
+    for (const id of ids) client.messages.set(id, msg(id));
+    client.historyResult = {
+      historyId: '1005',
+      records: [{ messagesAdded: ids.map((id) => ({ id })), messagesDeleted: [], labelsChanged: [] }],
+    };
+    let fetchCount = 0;
+    let storedWhenSubBatch2Started = -1;
+    let storedWhenSubBatch3Started = -1;
+    const baseGet = client.getMessages.bind(client);
+    client.getMessages = async (requested: string[]) => {
+      fetchCount++;
+      if (fetchCount === 26) {
+        storedWhenSubBatch2Started = (await store.listByAccount('tenant-1', 'sub-123', 'mail')).length;
+      }
+      if (fetchCount === 51) {
+        storedWhenSubBatch3Started = (await store.listByAccount('tenant-1', 'sub-123', 'mail')).length;
+      }
+      return baseGet(requested);
+    };
+    const result = await mail.sync(CTX);
+    expect(result.upserted).toBe(60);
+    expect(storedWhenSubBatch2Started).toBe(25);
+    expect(storedWhenSubBatch3Started).toBe(50);
+    expect((await store.listByAccount('tenant-1', 'sub-123', 'mail')).length).toBe(60);
+  });
+
   it('a stale historyId (404) resets through the one-hour anchor, not a 30-day listing', async () => {
     const { client, coordinator, mail } = setup();
     await coordinator.advanceCursors('mail', { historyId: '1000' });

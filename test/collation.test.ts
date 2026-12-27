@@ -1339,6 +1339,31 @@ describe('unsettled pulls: settle admissions on next contact (Dec 26, 2026)', ()
     expect((await coordinator.getCollationState()).pullOutstandingAt).toBeNull();
   });
 
+  it('an admission keeps the OLDEST standing marker, so the settle can age out under frequent admissions', () => {
+    // The Dec 26, 2026 fourpshot wedge: admissions 45 minutes
+    // apart against a one-hour probe bound. When admission
+    // re-stamped the marker every time, it never aged past the
+    // bound and settleUnsettledPull never fired.
+    const first = collationGateDecision(
+      { ...initialCollationState(), pendingNotificationAt: NOW },
+      NOW,
+      DEFAULT_COLLATION_POLICY,
+    );
+    expect(first.state.pullOutstandingAt).toBe(NOW);
+    // A second admission 45 minutes later (window stepped past,
+    // a fresh notification pending) must NOT move the marker.
+    const second = collationGateDecision(
+      { ...first.state, nextPullAt: NOW, pendingNotificationAt: NOW + 45 * MINUTE },
+      NOW + 45 * MINUTE,
+      DEFAULT_COLLATION_POLICY,
+    );
+    expect(second.decision.allowed).toBe(true);
+    expect(second.state.pullOutstandingAt).toBe(NOW);
+    // And the settle is therefore due one probe interval after
+    // the FIRST unrecorded admission, despite the second.
+    expect(unsettledPullDue(second.state, NOW + HOUR, DEFAULT_COLLATION_POLICY)).toBe(true);
+  });
+
   it('the pure transitions clear the marker (success and failure)', () => {
     const admitted = collationGateDecision(
       { ...initialCollationState(), pendingNotificationAt: NOW },
