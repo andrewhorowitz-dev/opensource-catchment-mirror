@@ -1,0 +1,98 @@
+# SonarCloud — repo-template kit (kit v3.13), secretless variant.
+# Adapted from fleet-kit's .github/workflows/sonar.yml (the kit's
+# current evolved copy) for this TypeScript repo, with the kit's
+# stored-token wiring replaced by SonarQube Cloud secretless analysis.
+#
+# Static analysis by SonarQube Cloud (SonarCloud): bugs,
+# vulnerabilities, security hotspots, code smells, and duplication —
+# the layer the linters don't reach. REPORT-ONLY: results publish to
+# sonarcloud.io and the scan never fails this build. Turning the
+# SonarCloud quality gate into a blocking check is a separate owner
+# decision (the Lighthouse precedent), not the standard's default.
+#
+# SECRETLESS (OIDC) — no SONAR_TOKEN secret exists or is used. The
+# sonarqube-auth-action step exchanges this job's GitHub OIDC token
+# for a short-lived (30-minute) SonarQube Cloud token scoped to the
+# one project bound to this repository, exports it as SONAR_TOKEN for
+# the scan step, and outputs the organization + project key it
+# resolved from that binding — the scan consumes those resolved
+# outputs, so the keys never have to be guessed in this repo.
+# Prerequisites, both owner-side and both DONE for this repo
+# (Dec 26, 2026): secretless analysis for GitHub Actions enabled at
+# the SonarQube Cloud organization level, and the project's automatic
+# analysis turned off in favour of this CI-based analysis.
+#
+# INERT UNTIL WIRED — by design (the kit preflight, kept). If
+# sonar-project.properties is missing or still carries template
+# placeholders, the preflight says so in a ::notice:: and the
+# auth/scan steps skip — the run stays green and truthful instead of
+# failing on every push for an expected state. Pull requests from
+# forks skip the same way: GitHub does not grant id-token: write to
+# fork PRs, so secretless auth is unavailable there. Public repos
+# only: SonarCloud's free tier doesn't cover private repos.
+#
+# Fleet-kit-specific steps from the source copy are intentionally NOT
+# carried over: the Blacksmith runner-routing job (this repo's
+# workflows run on ubuntu-latest) and the Gradle cache step (no
+# Gradle/Android tree in this TypeScript repo).
+name: SonarCloud
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+  id-token: write # lets the job request the GitHub OIDC token the auth step exchanges
+
+jobs:
+  sonar:
+    name: SonarCloud analysis (report-only)
+    runs-on: ubuntu-latest
+    # Fail a stuck job at 45 min, not GitHub's 360 (fleet rule, Dec 20, 2026).
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # full history — SonarCloud uses it for blame / new-code detection
+      - name: Preflight — is SonarCloud wired for this repo?
+        id: preflight
+        run: |
+          ready=true
+          if [ ! -f sonar-project.properties ]; then
+            echo "sonar-project.properties is missing at the repo root."
+            ready=false
+          elif grep -q '__SONAR_' sonar-project.properties; then
+            echo "sonar-project.properties still carries template placeholders (__SONAR_...)."
+            ready=false
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "Pull request from a fork (${{ github.event.pull_request.head.repo.full_name }}) — GitHub does not grant id-token: write to fork PRs, so secretless authentication is unavailable for this run."
+            ready=false
+          fi
+          if [ "$ready" = "true" ]; then
+            echo "SonarCloud is wired — the secretless analysis will run."
+          else
+            echo "::notice::SonarCloud analysis skipped for this run — see the preflight output above for the reason. Expected state until the repo is wired; the run stays green by design."
+          fi
+          echo "ready=$ready" >> "$GITHUB_OUTPUT"
+      - name: Authenticate to SonarQube Cloud (secretless, OIDC)
+        if: steps.preflight.outputs.ready == 'true'
+        id: auth
+        uses: SonarSource/sonarqube-auth-action@v1
+      - name: SonarCloud scan (report-only)
+        if: steps.preflight.outputs.ready == 'true'
+        uses: SonarSource/sonarqube-scan-action@v9
+        env:
+          # SONAR_TOKEN is the short-lived token exported by the auth
+          # step above — never a stored secret.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: >
+            -Dsonar.organization=${{ steps.auth.outputs.organization }}
+            -Dsonar.projectKey=${{ steps.auth.outputs.project-key }}
