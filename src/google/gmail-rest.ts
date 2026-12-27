@@ -18,7 +18,7 @@ import {
   type WatchState,
 } from '../feeds/mail/gmail-client.js';
 import { TokenBucket } from '../feeds/mail/throttle.js';
-import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
+import { boundedHttp, DEFAULT_HTTP_TIMEOUT_MS, type KyInstance } from '../core/http.js';
 
 /**
  * Gmail's published per-call quota costs (units). Every call is
@@ -116,24 +116,22 @@ interface HistoryEntryJson {
 
 export class RestGmailClient implements GmailClient {
   private readonly accessToken: () => Promise<string>;
-  private readonly fetchImpl: typeof fetch | undefined;
+  private readonly http: KyInstance;
   private readonly baseUrl: string;
   private readonly pacer: TokenBucket;
   private readonly pullBatchSize: number;
   private readonly pullMaxRecords: number;
   private readonly subBatchPauseMs: number;
-  private readonly timeoutMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(deps: RestGmailClientDeps) {
     this.accessToken = deps.accessToken;
-    this.fetchImpl = deps.fetchFn;
+    this.http = boundedHttp(deps.fetchFn ?? fetch, deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
     this.baseUrl = (deps.baseUrl ?? 'https://gmail.googleapis.com').replace(/\/$/, '');
     this.pacer = deps.pacer ?? new TokenBucket();
     this.pullBatchSize = deps.pullBatchSize ?? DEFAULT_PULL_BATCH_SIZE;
     this.pullMaxRecords = deps.pullMaxRecords ?? DEFAULT_PULL_MAX_RECORDS;
     this.subBatchPauseMs = deps.subBatchPauseMs ?? DEFAULT_PULL_SUBBATCH_PAUSE_MS;
-    this.timeoutMs = deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -144,43 +142,26 @@ export class RestGmailClient implements GmailClient {
     }
   }
 
-  /**
-   * The fetch implementation, retrieved per call and then invoked
-   * as a BARE call — never as a method of this client. workerd's
-   * fetch throws "Illegal invocation: function called with
-   * incorrect `this` reference" when its receiver is not the global
-   * object; storing fetch on the instance and calling
-   * this.fetchFn(...) was the Nov 30, 2026 sync fault — every sync
-   * threw on its first Gmail call, deterministically, while Node's
-   * receiver-insensitive fetch let the whole test suite pass. Same
-   * idiom as the Firestore client, which was live-proven the same
-   * day (the connect flow ran on it).
-   */
-  private fetchFn(): typeof fetch {
-    return this.fetchImpl ?? fetch;
-  }
-
   private async request(operation: string, path: string, init?: { method?: string; body?: unknown }): Promise<unknown> {
     await this.pacer.acquire(OP_UNITS[operation] ?? 5);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${await this.accessToken()}`,
     };
-    const requestInit: RequestInit = {
+    // Per-call timeout (spec §7): the ky instance's timeout option
+    // bounds the call, so the budget measures upstream latency
+    // only — the pacer acquire and the token fetch above are not
+    // charged to it. A timeout rejects with a TimeoutError, which
+    // propagates raw (never wrapped as GmailApiError, so it cannot
+    // be misread as a provider refusal or a dead cursor).
+    const options: { method: string; headers: Record<string, string>; body?: string } = {
       method: init?.method ?? 'GET',
       headers,
-      // Per-call timeout (spec §7): created here, at the fetch,
-      // so the budget measures upstream latency only — the pacer
-      // acquire and the token fetch above are not charged to it.
-      // An abort rejects with a TimeoutError, which propagates
-      // raw (never wrapped as GmailApiError, so it cannot be
-      // misread as a provider refusal or a dead cursor).
-      signal: AbortSignal.timeout(this.timeoutMs),
     };
     if (init?.body !== undefined) {
       headers['Content-Type'] = 'application/json';
-      requestInit.body = JSON.stringify(init.body);
+      options.body = JSON.stringify(init.body);
     }
-    const response = await this.fetchFn()(`${this.baseUrl}${path}`, requestInit);
+    const response = await this.http(`${this.baseUrl}${path}`, options);
     if (!response.ok) {
       const bodyText = await response.text().catch(() => '');
       throw new GmailApiError(operation, response.status, gmailErrorReason(bodyText));

@@ -23,7 +23,7 @@ import {
   type CalendarEvent,
   type CalendarListEntry,
 } from '../feeds/calendar/calendar.js';
-import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
+import { boundedHttp, DEFAULT_HTTP_TIMEOUT_MS, type KyInstance } from '../core/http.js';
 
 export class CalendarApiError extends Error {
   readonly status: number;
@@ -126,27 +126,15 @@ function toCalendarEvent(calendarId: string, item: EventJson): CalendarEvent | u
 
 export class RestCalendarClient implements CalendarClient {
   private readonly accessToken: () => Promise<string>;
-  private readonly fetchImpl: typeof fetch | undefined;
+  private readonly http: KyInstance;
   private readonly baseUrl: string;
-  private readonly timeoutMs: number;
   private readonly channelTtlSeconds: number;
 
   constructor(deps: RestCalendarClientDeps) {
     this.accessToken = deps.accessToken;
-    this.fetchImpl = deps.fetchFn;
+    this.http = boundedHttp(deps.fetchFn ?? fetch, deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
     this.baseUrl = (deps.baseUrl ?? 'https://www.googleapis.com').replace(/\/$/, '');
-    this.timeoutMs = deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     this.channelTtlSeconds = deps.channelTtlSeconds ?? DEFAULT_CHANNEL_TTL_SECONDS;
-  }
-
-  /**
-   * The fetch implementation, retrieved per call and then invoked
-   * as a BARE call — never as a method of this client (workerd's
-   * fetch throws "Illegal invocation" for a non-global receiver;
-   * see gmail-rest.ts and spec §7).
-   */
-  private fetchFn(): typeof fetch {
-    return this.fetchImpl ?? fetch;
   }
 
   private async request(
@@ -157,21 +145,20 @@ export class RestCalendarClient implements CalendarClient {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${await this.accessToken()}`,
     };
-    const requestInit: RequestInit = {
+    // Per-call timeout (spec §7): the ky instance's timeout option
+    // bounds the call so the budget measures upstream latency only.
+    // A timeout rejects with a TimeoutError, propagated raw — never
+    // wrapped as a CalendarApiError, so it cannot be misread as a
+    // provider refusal or a dead cursor.
+    const options: { method: string; headers: Record<string, string>; body?: string } = {
       method: init?.method ?? 'GET',
       headers,
-      // Per-call timeout (spec §7), created at the fetch so the
-      // budget measures upstream latency only. An abort rejects
-      // with a TimeoutError, propagated raw — never wrapped as a
-      // CalendarApiError, so it cannot be misread as a provider
-      // refusal or a dead cursor.
-      signal: AbortSignal.timeout(this.timeoutMs),
     };
     if (init?.body !== undefined) {
       headers['Content-Type'] = 'application/json';
-      requestInit.body = JSON.stringify(init.body);
+      options.body = JSON.stringify(init.body);
     }
-    const response = await this.fetchFn()(`${this.baseUrl}${path}`, requestInit);
+    const response = await this.http(`${this.baseUrl}${path}`, options);
     if (!response.ok) {
       const bodyText = await response.text().catch(() => '');
       throw new CalendarApiError(operation, response.status, calendarErrorReason(bodyText));
