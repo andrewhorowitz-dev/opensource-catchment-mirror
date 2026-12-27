@@ -34,6 +34,19 @@ is collected from them, while their mail collection under the
 mail module statement is unaffected. fourpshot@gmail.com
 remains calendar-enabled.
 
+**Per-account include lists (Dec 27, 2026).** Where the
+operator configures an include list for an account
+(CM_ACCOUNT_CALENDAR_INCLUDES, §19), collection from that
+account is limited to the listed calendars: a calendar the
+list does not name is not collected, however it appears on
+the account, and a calendar newly appearing on the account
+is not collected unless the operator adds it to the list.
+In this deployment, fourpshot@gmail.com's list names its
+Primary, Alexis, Bailey, Maybes, Molly, Family, and Logistics
+calendars only; the other two accounts are named with empty
+lists, so no calendar data is collected from them under this
+rule either.
+
 ## What is cached
 
 For each connected Google account with the calendar feed enabled,

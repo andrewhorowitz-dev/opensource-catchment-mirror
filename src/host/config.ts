@@ -161,6 +161,37 @@ export interface CollectorConfig {
    */
   accountFeedsIssues: readonly string[];
   /**
+   * The per-account calendar include lists (Dec 27, 2026):
+   * for each named account, the ONLY calendar IDs its
+   * calendar collection selects, from
+   * CM_ACCOUNT_CALENDAR_INCLUDES. Keyed by lowercased account
+   * email, like the feed map above. An account the map names
+   * is governed by its list entirely: a calendar on the
+   * account's live calendar list is collected exactly when
+   * its ID is on the list — the name exclusions and the
+   * primary-always-selected guard of the sweep derivation do
+   * not apply to a governed account, and an explicitly empty
+   * list collects no calendars at all. An account the map
+   * does not name keeps the sweep derivation (every visible
+   * calendar minus the name exclusions), so the map governs
+   * exactly the accounts the operator lists in it — the same
+   * shape as the feed map: config says which accounts, and
+   * adding an account to the map is the deliberate act that
+   * puts it under list governance.
+   */
+  accountCalendarIncludes: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Relational descriptions of any malformed
+   * CM_ACCOUNT_CALENDAR_INCLUDES entries (entry positions
+   * only, never a config value). Parsing never throws: the
+   * issues land here and validateConfig turns each into a
+   * HARD failure, for the same reason as the feed map's —
+   * this map decides what is collected per account, and a
+   * typo must fail loudly rather than silently widen or
+   * narrow collection.
+   */
+  accountCalendarIncludesIssues: readonly string[];
+  /**
    * The collation scheduler policy (spec §10.5): how long change
    * notifications collect before a pull, how the window adapts to
    * failures and successes, the max window that caps it (the
@@ -308,7 +339,10 @@ export interface CollectorConfig {
    * This supersedes CM_CALENDAR_IDS — retired the same day:
    * the old list named IDs to ADD to a primary-only selection,
    * and it never carried usable values live, so only the
-   * primary ever synced.
+   * primary ever synced. (Dec 27, 2026: an account named in
+   * accountCalendarIncludes is governed by its include list
+   * instead — this sweep derivation remains the rule for the
+   * accounts the include map does not name.)
    */
   /**
    * The calendar sync pass bounds (Dec 15, 2026, §3.2): the
@@ -418,6 +452,21 @@ export interface CollectorEnv extends Record<string, unknown> {
    * collected for an account.
    */
   CM_ACCOUNT_FEEDS?: string;
+  /**
+   * Per-account calendar include lists (Dec 27, 2026) — a
+   * plain var, never a secret: entries separated by ';', each
+   * entry `email:id,id,...` naming the Google calendar IDs
+   * that account's calendar collection selects — for example
+   * `a@example.com:cal-1,cal-2;b@example.com:` (an entry with
+   * no IDs is an explicit empty list: the account collects no
+   * calendars). An account the value does not name keeps the
+   * sweep derivation (CM_CALENDAR_EXCLUDE_NAMES). Like
+   * CM_ACCOUNT_FEEDS, a malformed value does NOT degrade
+   * silently: the parse issues become hard failures in
+   * validateConfig, because a typo here would otherwise
+   * silently change what is collected for an account.
+   */
+  CM_ACCOUNT_CALENDAR_INCLUDES?: string;
   /**
    * Collation scheduler knobs (spec §10.5) — plain vars, never
    * secrets. Each knob's unit follows its scale: seconds for the
@@ -738,6 +787,87 @@ export function parseAccountFeeds(raw: string | undefined): {
   return { map, issues };
 }
 
+/**
+ * Parse CM_ACCOUNT_CALENDAR_INCLUDES (Dec 27, 2026). The
+ * form: entries separated by ';', each `email:id,id,...` —
+ * the Google calendar IDs that account's calendar collection
+ * selects. An entry with nothing after the colon is an
+ * explicit empty list (the account collects no calendars);
+ * it is well-formed, not a typo shape — the accounts that
+ * hold no calendars of their own are named with empty lists
+ * so their governance is explicit rather than inherited.
+ * The discipline is the feed map's: parsing never throws,
+ * but a malformed entry does not degrade to a default — each
+ * problem is recorded as a relational issue (entry position
+ * only, never the value) and validateConfig makes it a hard
+ * failure, because this map decides what is collected per
+ * account and a silent misread would widen or narrow
+ * collection without anyone seeing it. IDs are matched
+ * exactly (trimmed, case-sensitive): a calendar ID is an
+ * identifier Google minted, not operator prose, so unlike
+ * the name exclusions there is no case folding to forgive —
+ * a mistyped ID matches nothing and reports itself through
+ * the selection's include-unmatched warning instead.
+ */
+export function parseAccountCalendarIncludes(raw: string | undefined): {
+  map: Map<string, readonly string[]>;
+  issues: string[];
+} {
+  const map = new Map<string, readonly string[]>();
+  const issues: string[] = [];
+  if (raw === undefined) return { map, issues };
+  const entries = raw.split(';');
+  entries.forEach((rawEntry, index) => {
+    const entry = rawEntry.trim();
+    if (entry.length === 0) return;
+    const n = index + 1;
+    const colon = entry.indexOf(':');
+    if (colon < 0 || colon !== entry.lastIndexOf(':')) {
+      issues.push(`entry ${n} of CM_ACCOUNT_CALENDAR_INCLUDES is not in the form email:id,id,...`);
+      return;
+    }
+    const email = entry.slice(0, colon).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+      issues.push(`entry ${n} of CM_ACCOUNT_CALENDAR_INCLUDES does not start with an account email`);
+      return;
+    }
+    if (map.has(email)) {
+      issues.push(
+        `entry ${n} of CM_ACCOUNT_CALENDAR_INCLUDES names an account an earlier entry already named`,
+      );
+      return;
+    }
+    const ids: string[] = [];
+    let malformed = false;
+    for (const token of entry.slice(colon + 1).split(',')) {
+      const id = token.trim();
+      if (id.length === 0) continue;
+      if (ids.includes(id)) {
+        issues.push(`entry ${n} of CM_ACCOUNT_CALENDAR_INCLUDES lists the same calendar ID twice`);
+        malformed = true;
+        break;
+      }
+      ids.push(id);
+    }
+    if (!malformed) map.set(email, ids);
+  });
+  return { map, issues };
+}
+
+/**
+ * The calendar include list governing an account, or
+ * undefined when the map does not name the account (the
+ * account keeps the sweep derivation). The lookup normalizes
+ * the email the same way effectiveFeedState's does.
+ */
+export function accountCalendarIncludeList(
+  cfg: CollectorConfig,
+  accountEmail: string | undefined,
+): readonly string[] | undefined {
+  if (accountEmail === undefined) return undefined;
+  return cfg.accountCalendarIncludes.get(accountEmail.trim().toLowerCase());
+}
+
 /** Restrictiveness order over feed states: 'off' restricts most, 'on' least. */
 const FEED_STATE_RESTRICTIVENESS: Record<FeedState, number> = { on: 0, hold: 1, off: 2 };
 
@@ -819,6 +949,7 @@ function collationFromEnv(env: CollectorEnv): CollationPolicy {
 
 export function configFromEnv(env: CollectorEnv): CollectorConfig {
   const accountFeeds = parseAccountFeeds(env.CM_ACCOUNT_FEEDS);
+  const accountCalendarIncludes = parseAccountCalendarIncludes(env.CM_ACCOUNT_CALENDAR_INCLUDES);
   const projectId = env.CM_PROJECT_ID ?? DEFAULT_PROJECT_ID_PLACEHOLDER;
   const sa = (local: string) =>
     projectId === DEFAULT_PROJECT_ID_PLACEHOLDER
@@ -843,6 +974,8 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     knownEmails: parseKnownEmails(env.CM_KNOWN_EMAILS),
     accountFeeds: accountFeeds.map,
     accountFeedsIssues: accountFeeds.issues,
+    accountCalendarIncludes: accountCalendarIncludes.map,
+    accountCalendarIncludesIssues: accountCalendarIncludes.issues,
     collation: collationFromEnv(env),
     debugAuto: {
       threshold: parseBoundedInt(
@@ -1006,6 +1139,11 @@ export function configFingerprint(cfg: CollectorConfig): string {
       )
       .join(';'),
     cfg.accountFeedsIssues.join(';'),
+    [...cfg.accountCalendarIncludes.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([email, ids]) => `${email}:${ids.join(',')}`)
+      .join(';'),
+    cfg.accountCalendarIncludesIssues.join(';'),
     cfg.collation.floorMs,
     cfg.collation.errorStepMs,
     cfg.collation.errorGrowthRatio,
@@ -1237,6 +1375,37 @@ export function validateConfig(
           invariant: 'account_feeds_known_accounts',
           detail:
             'the per-account feed map names an account that is not on the known-accounts list (CM_KNOWN_EMAILS)',
+        });
+      }
+    }
+  }
+
+  // account_calendar_includes_valid (Dec 27, 2026): the
+  // per-account calendar include lists parsed clean. Hard for
+  // the same reason as account_feeds_valid: the lists decide
+  // what is collected for each account, so a typo silently
+  // degrading would widen or narrow collection invisibly.
+  // The parse issues are relational (entry positions), never
+  // values, like every issue on this surface.
+  for (const issue of cfg.accountCalendarIncludesIssues) {
+    hard.push({ invariant: 'account_calendar_includes_valid', detail: issue });
+  }
+
+  // account_calendar_includes_known_accounts (Dec 27, 2026):
+  // every account the include lists name is on the operator's
+  // known-accounts list (CM_KNOWN_EMAILS) — the same universe
+  // the feed map is validated against. A name outside it is a
+  // typo or a stranger; with no known list configured at all,
+  // every named account is unknown. Hard for the same reason
+  // as above.
+  if (cfg.accountCalendarIncludes.size > 0) {
+    const known = new Set(cfg.knownEmails.map((email) => email.toLowerCase()));
+    for (const email of cfg.accountCalendarIncludes.keys()) {
+      if (!known.has(email)) {
+        hard.push({
+          invariant: 'account_calendar_includes_known_accounts',
+          detail:
+            'the per-account calendar include lists name an account that is not on the known-accounts list (CM_KNOWN_EMAILS)',
         });
       }
     }

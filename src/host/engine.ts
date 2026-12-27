@@ -44,6 +44,7 @@ import { RestGmailClient } from '../google/gmail-rest.js';
 import { RestCalendarClient } from '../google/calendar-rest.js';
 import type { GoogleOAuthClient } from '../auth/oauth.js';
 import {
+  accountCalendarIncludeList,
   calendarWebhookAddress,
   effectiveFeedState,
   topicName,
@@ -260,6 +261,17 @@ export function buildAccountEngine(deps: {
     coordinator,
     excludedCalendarNames: cfg.calendarExcludeNames,
     noPushCalendarNames: cfg.calendarNoPushNames,
+    // This account's calendar include list (Dec 27, 2026),
+    // resolved per pass from the account record's email — the
+    // same per-account key the feed map above is indexed by.
+    // An account the include map does not name resolves
+    // undefined and keeps the sweep derivation; a named
+    // account (an explicitly empty list included) is governed
+    // by its list entirely.
+    includedCalendarIds: async () => {
+      const record = await accountRecord();
+      return accountCalendarIncludeList(cfg, record?.email);
+    },
     // Coverage reports against this account's EFFECTIVE
     // calendar state (§19), resolved per read: the state the
     // sync paths below actually run under, with the
@@ -327,13 +339,28 @@ export function buildAccountEngine(deps: {
    * Audit-log a calendar pass's selection warnings (§8.3
    * pattern, Dec 15, 2026): a configured exclusion name that
    * resolved to no calendar at all, or one that named the
-   * primary and was ignored. Identifiers and facts only — the
-   * name is the operator's own configuration value.
+   * primary and was ignored — and, since the include lists
+   * (Dec 27, 2026), a calendar an account's list leaves out
+   * and a listed ID that resolved to nothing. Identifiers and
+   * facts only — the name is the operator's own configuration
+   * value or the calendar's own display name.
    */
   async function auditCalendarSelectionWarnings(
     warnings: CalendarSelectionWarning[] | undefined,
   ): Promise<void> {
     for (const warning of warnings ?? []) {
+      const name =
+        warning.kind === 'exclusion-unmatched' ||
+        warning.kind === 'primary-exclusion-ignored' ||
+        warning.kind === 'calendar-not-included'
+          ? (warning.name ?? undefined)
+          : undefined;
+      const calendarId =
+        warning.kind === 'primary-exclusion-ignored' ||
+        warning.kind === 'calendar-not-included' ||
+        warning.kind === 'include-unmatched'
+          ? warning.calendarId
+          : undefined;
       await stores.audit.append({
         type: 'calendar-selection-warning',
         tenantId,
@@ -342,10 +369,8 @@ export function buildAccountEngine(deps: {
         detail: {
           feed: 'calendar',
           warning: warning.kind,
-          name: warning.name,
-          ...(warning.kind === 'primary-exclusion-ignored'
-            ? { calendarId: warning.calendarId }
-            : {}),
+          ...(name !== undefined ? { name } : {}),
+          ...(calendarId !== undefined ? { calendarId } : {}),
         },
       });
     }

@@ -273,6 +273,22 @@ export interface CalendarModuleDeps {
    */
   excludedCalendarNames?: readonly string[];
   /**
+   * The calendar IDs this account's collection is limited to
+   * (host configuration, CM_ACCOUNT_CALENDAR_INCLUDES —
+   * Dec 27, 2026): the account's positive include list. When
+   * the host wires a list for the account (an empty list
+   * included), the list IS the selection: a calendar is
+   * selected exactly when its ID is on the list, the name
+   * exclusions and the primary-always-selected guard do not
+   * apply, and every calendar the list leaves out reports as
+   * not-included. When no list is wired (undefined), the
+   * sweep derivation above runs unchanged. Like feedState,
+   * the host may pass the list itself or a resolver for it —
+   * the engine resolves the account's list from the account
+   * record's email, which only an async read can supply.
+   */
+  includedCalendarIds?: readonly string[] | (() => Promise<readonly string[] | undefined>);
+  /**
    * Calendar NAMES the host pre-marks as push-unsupported
    * (CM_CALENDAR_NO_PUSH_NAMES): no watch is ever attempted
    * for them and they report pull-only. This is an override,
@@ -368,15 +384,33 @@ export interface SingleCalendarSync {
  * A selection fact an operator needs to see (Dec 15, 2026):
  * the configured exclusions are names typed by a human, and a
  * name that resolves to nothing would otherwise fail exactly
- * the way the old ID list did — silently. The module reports
- * these on the sync and channel outcomes; the engine
+ * the way the old ID list did — silently. The include lists
+ * (Dec 27, 2026) carry the same discipline in the other
+ * direction: a listed ID that resolves to nothing, and a
+ * calendar the list leaves out, both report. The module
+ * reports these on the sync and channel outcomes; the engine
  * audit-logs them (§8.3 pattern).
  */
 export type CalendarSelectionWarning =
   /** The name matched no calendar on the account (misspelled or renamed). */
   | { kind: 'exclusion-unmatched'; name: string }
   /** The name matched the primary calendar, which is always cached: the exclusion was ignored. */
-  | { kind: 'primary-exclusion-ignored'; name: string; calendarId: string };
+  | { kind: 'primary-exclusion-ignored'; name: string; calendarId: string }
+  /**
+   * The account is governed by an include list (Dec 27, 2026)
+   * and this calendar is not on it: it is excluded by default.
+   * This is the new-calendar signal — a calendar that appears
+   * on the account (newly created, newly shared) lands here
+   * until the operator adds its ID to the account's list.
+   */
+  | { kind: 'calendar-not-included'; calendarId: string; name: string | null }
+  /**
+   * The account's include list names an ID that matches no
+   * calendar on the account (mistyped, or the calendar was
+   * deleted or unshared): the listed entry collects nothing
+   * and reports itself rather than failing silently.
+   */
+  | { kind: 'include-unmatched'; calendarId: string };
 
 export interface CalendarSelection {
   selected: CalendarListEntry[];
@@ -513,13 +547,26 @@ export interface CalendarCoverageEntry {
   /**
    * The collection status:
    * 'mirrored' — selected and the feed is collecting.
-   * 'excluded' — left out by the configured name exclusions.
+   * 'excluded' — left out of the selection: by the configured
+   * name exclusions, or — for an account governed by an
+   * include list (Dec 27, 2026) — by not being on the list
+   * (onIncludeList below carries which).
    * 'not-collecting' — selected but the feed is not 'on' at
    * the global layer. 'disabled-by-config' — selected but
    * the account's own per-account feed entry
    * (CM_ACCOUNT_FEEDS) keeps its calendar feed off.
    */
   status: CalendarCoverageStatus;
+  /**
+   * Whether the account's include list carries this calendar
+   * (Dec 27, 2026) — present only when an include list
+   * governs the account (see CalendarCoverage.includeList).
+   * For a governed account this is the whole selection rule:
+   * true collects, false reports 'excluded'. Absent for
+   * sweep-governed accounts, whose entries are selected by
+   * the name-exclusion derivation instead.
+   */
+  onIncludeList?: boolean;
   /** The richer disposition (see CalendarCoverageDisposition). */
   coverageStatus?: CalendarCoverageDisposition;
   /**
@@ -577,6 +624,17 @@ export interface CalendarCoverage {
   calendars: CalendarCoverageEntry[];
   /** Selection warnings from the same computation (unmatched names, the primary guard). */
   warnings: CalendarSelectionWarning[];
+  /**
+   * The account's effective calendar include list (Dec 27,
+   * 2026) — present only when an include list governs the
+   * account (CM_ACCOUNT_CALENDAR_INCLUDES names it). The
+   * calendars the list leaves out are the entries reporting
+   * 'excluded' with onIncludeList false, and each one also
+   * rides the warnings above as calendar-not-included, so a
+   * consumer can read both the rule and its effect from this
+   * one surface. Absent for sweep-governed accounts.
+   */
+  includeList?: { calendarIds: readonly string[] };
   /** Whether the account's recorded grant carries the calendar scope (§14.4). */
   scopeGranted?: boolean;
   /**
@@ -657,17 +715,71 @@ export class CalendarModule implements FeedModule {
   }
 
   /**
-   * Resolve the selection against one live calendar list
-   * (Dec 15, 2026): every calendar on the list, minus the
-   * configured name exclusions; the primary is always
-   * selected — an exclusion naming it is ignored and
-   * reported. An exclusion naming no calendar at all is
-   * reported as unmatched. Name matching is trimmed and
-   * case-insensitive: the list is operator-typed
+   * Resolve the account's wired include list, if any: the
+   * deps accept the list itself or a resolver for it (the
+   * engine's form — the account's list is keyed by an email
+   * only the account record can supply). Undefined means no
+   * list governs this account.
+   */
+  private async resolveIncludedIds(): Promise<readonly string[] | undefined> {
+    const dep = this.deps.includedCalendarIds;
+    return typeof dep === 'function' ? await dep() : dep;
+  }
+
+  /**
+   * Resolve the selection against one live calendar list.
+   *
+   * The sweep derivation (Dec 15, 2026): every calendar on
+   * the list, minus the configured name exclusions; the
+   * primary is always selected — an exclusion naming it is
+   * ignored and reported. An exclusion naming no calendar at
+   * all is reported as unmatched. Name matching is trimmed
+   * and case-insensitive: the list is operator-typed
    * configuration, and a case slip must not silently change
    * the selection.
+   *
+   * The include-list derivation (Dec 27, 2026): when the
+   * caller hands over the account's include list (an empty
+   * list included), the list IS the selection — a calendar
+   * is selected exactly when its ID is on the list. The name
+   * exclusions and the primary guard do not apply: the list
+   * is positive and complete, so a second rule second-guessing
+   * it would only make the effective selection unreadable.
+   * The primary carries no privilege here either — it is
+   * collected when listed, like any other calendar. Every
+   * calendar the list leaves out reports as not-included
+   * (the new-calendar signal: a calendar that appears on the
+   * account is excluded by default and visible until the
+   * operator lists it), and every listed ID that matches no
+   * calendar reports as include-unmatched, so a mistyped or
+   * stale ID is a report, never a silent narrowing.
    */
-  planSelection(entries: readonly CalendarListEntry[]): CalendarSelection {
+  planSelection(
+    entries: readonly CalendarListEntry[],
+    includedIds?: readonly string[],
+  ): CalendarSelection {
+    if (includedIds !== undefined) {
+      const wanted = new Set(includedIds);
+      const matched = new Set<string>();
+      const warnings: CalendarSelectionWarning[] = [];
+      const selected: CalendarListEntry[] = [];
+      for (const entry of entries) {
+        if (wanted.has(entry.id)) {
+          matched.add(entry.id);
+          selected.push(entry);
+        } else {
+          warnings.push({
+            kind: 'calendar-not-included',
+            calendarId: entry.id,
+            name: entry.summary ?? null,
+          });
+        }
+      }
+      for (const id of includedIds) {
+        if (!matched.has(id)) warnings.push({ kind: 'include-unmatched', calendarId: id });
+      }
+      return { selected, warnings };
+    }
     const excluded = new Map<string, string>();
     for (const raw of this.deps.excludedCalendarNames ?? []) {
       const name = raw.trim();
@@ -730,7 +842,8 @@ export class CalendarModule implements FeedModule {
    */
   async calendarCoverage(ctx: FeedContext): Promise<CalendarCoverage> {
     const entries = await this.deps.client.calendarList();
-    const plan = this.planSelection(entries);
+    const includedIds = await this.resolveIncludedIds();
+    const plan = this.planSelection(entries, includedIds);
     const selectedIds = new Set(plan.selected.map((entry) => entry.id));
     const states = await this.deps.stateStore.listCalendarStates(ctx.tenantId, ctx.accountId);
     const stateByCalendar = new Map(states.map((s) => [s.calendarId, s]));
@@ -813,6 +926,7 @@ export class CalendarModule implements FeedModule {
         accessClass,
         primary: entry.primary,
         status,
+        ...(includedIds !== undefined ? { onIncludeList: selected } : {}),
         coverageStatus,
         classDisposition:
           accessClass === 'super-public' || accessClass === 'reference'
@@ -842,6 +956,7 @@ export class CalendarModule implements FeedModule {
     return {
       calendars,
       warnings: plan.warnings,
+      ...(includedIds !== undefined ? { includeList: { calendarIds: [...includedIds] } } : {}),
       scopeGranted: true,
       listState: disabledByConfig
         ? 'disabled-by-config'
@@ -1368,7 +1483,10 @@ export class CalendarModule implements FeedModule {
    * engine audit-logs each one from perCalendar (§8.3).
    */
   async syncAccount(ctx: FeedContext): Promise<CalendarSyncOutcome> {
-    const plan = this.planSelection(await this.deps.client.calendarList());
+    const plan = this.planSelection(
+      await this.deps.client.calendarList(),
+      await this.resolveIncludedIds(),
+    );
     const byId = new Map(plan.selected.map((entry) => [entry.id, entry]));
     const ordered = await this.rotateIds(
       ctx,
@@ -1458,7 +1576,7 @@ export class CalendarModule implements FeedModule {
     selectionWarnings?: CalendarSelectionWarning[];
   }> {
     const { client, stateStore } = this.deps;
-    const plan = this.planSelection(await client.calendarList());
+    const plan = this.planSelection(await client.calendarList(), await this.resolveIncludedIds());
     const calendars = plan.selected;
     const namedNoPush = this.noPushNameSet();
     const registered: string[] = [];

@@ -53,7 +53,7 @@ function stubClient(overrides: Partial<CalendarClient> = {}): CalendarClient {
 
 function makeModule(
   client: CalendarClient,
-  extra: { excludedCalendarNames?: string[]; noPushCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number; feedState?: 'on' | 'hold' | 'off'; passMaxCalendars?: number } = {},
+  extra: { excludedCalendarNames?: string[]; noPushCalendarNames?: string[]; windowBackMs?: number; windowForwardMs?: number; feedState?: 'on' | 'hold' | 'off'; passMaxCalendars?: number; includedCalendarIds?: readonly string[] | (() => Promise<readonly string[] | undefined>) } = {},
 ) {
   const store = new InMemoryTenantStore();
   const stateStore = new InMemoryCalendarStateStore();
@@ -73,6 +73,7 @@ function makeModule(
     ...(extra.windowForwardMs !== undefined ? { windowForwardMs: extra.windowForwardMs } : {}),
     ...(extra.feedState ? { feedState: extra.feedState } : {}),
     ...(extra.passMaxCalendars !== undefined ? { passMaxCalendars: extra.passMaxCalendars } : {}),
+    ...(extra.includedCalendarIds !== undefined ? { includedCalendarIds: extra.includedCalendarIds } : {}),
   });
   return { mod, store, stateStore };
 }
@@ -400,6 +401,146 @@ describe('calendar selection (Dec 15, 2026)', () => {
       'cal-shared',
     ]);
     expect(outcome.selectionWarnings).toEqual([{ kind: 'exclusion-unmatched', name: 'Nope' }]);
+  });
+});
+
+describe('calendar include lists (Dec 27, 2026)', () => {
+  const LIST = [
+    { id: 'cal-primary', primary: true, summary: 'Main', accessRole: 'owner' },
+    { id: 'cal-family', primary: false, summary: 'Family', accessRole: 'owner' },
+    { id: 'cal-shared', primary: false, summary: 'Shared', accessRole: 'writer' },
+    { id: 'cal-bands', primary: false, summary: 'WOHS Bands', accessRole: 'reader' },
+    { id: 'cal-holidays', primary: false, summary: 'Holidays', accessRole: 'freeBusyReader' },
+  ];
+
+  function listClient(synced: string[]) {
+    return stubClient({
+      calendarList: async () => LIST,
+      eventsListWindow: async (calendarId) => {
+        synced.push(calendarId);
+        return { events: [], nextSyncToken: 't' };
+      },
+    });
+  }
+
+  it('planSelection under a list selects exactly the listed IDs and reports every unlisted calendar', () => {
+    const { mod } = makeModule(stubClient(), {});
+    const plan = mod.planSelection(LIST, ['cal-family', 'cal-primary']);
+    expect(plan.selected.map((e) => e.id)).toEqual(['cal-primary', 'cal-family']);
+    expect(plan.warnings).toEqual([
+      { kind: 'calendar-not-included', calendarId: 'cal-shared', name: 'Shared' },
+      { kind: 'calendar-not-included', calendarId: 'cal-bands', name: 'WOHS Bands' },
+      { kind: 'calendar-not-included', calendarId: 'cal-holidays', name: 'Holidays' },
+    ]);
+  });
+
+  it('planSelection reports a listed ID that matches no calendar as include-unmatched', () => {
+    const { mod } = makeModule(stubClient(), {});
+    const plan = mod.planSelection(LIST, ['cal-primary', 'cal-ghost']);
+    expect(plan.selected.map((e) => e.id)).toEqual(['cal-primary']);
+    expect(plan.warnings).toContainEqual({ kind: 'include-unmatched', calendarId: 'cal-ghost' });
+  });
+
+  it('the list governs over the name exclusions: a listed calendar an exclusion names still syncs', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(listClient(synced), {
+      excludedCalendarNames: ['Family'],
+      includedCalendarIds: ['cal-family'],
+      passMaxCalendars: 99,
+    });
+    await mod.syncAccount(CTX);
+    expect(synced).toEqual(['cal-family']);
+  });
+
+  it('the primary carries no privilege under a list: unlisted, it is not selected', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(listClient(synced), {
+      includedCalendarIds: ['cal-shared'],
+      passMaxCalendars: 99,
+    });
+    const outcome = await mod.syncAccount(CTX);
+    expect(synced).toEqual(['cal-shared']);
+    expect(outcome.selectionWarnings).toContainEqual({
+      kind: 'calendar-not-included',
+      calendarId: 'cal-primary',
+      name: 'Main',
+    });
+  });
+
+  it('an explicitly empty list selects nothing and reports every calendar as not-included', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(listClient(synced), { includedCalendarIds: [], passMaxCalendars: 99 });
+    const outcome = await mod.syncAccount(CTX);
+    expect(synced).toEqual([]);
+    expect(outcome.selectionWarnings).toHaveLength(LIST.length);
+    expect(
+      outcome.selectionWarnings?.every((w) => w.kind === 'calendar-not-included'),
+    ).toBe(true);
+  });
+
+  it('the resolver form resolves the account list on the pass', async () => {
+    const synced: string[] = [];
+    const { mod } = makeModule(listClient(synced), {
+      includedCalendarIds: async () => ['cal-bands'],
+      passMaxCalendars: 99,
+    });
+    await mod.syncAccount(CTX);
+    expect(synced).toEqual(['cal-bands']);
+  });
+
+  it('a calendar on one account\u2019s list and not another\u2019s is collected only for the first (the Family rule)', async () => {
+    // The Dec 27, 2026 seed shape: Family is listed for the
+    // primary account only; the other accounts' lists omit
+    // it, so the same registry calendar collects for one
+    // account and reports not-included for the other.
+    const syncedA: string[] = [];
+    const a = makeModule(listClient(syncedA), {
+      includedCalendarIds: ['cal-primary', 'cal-family'],
+      passMaxCalendars: 99,
+    });
+    await a.mod.syncAccount(CTX);
+    expect(syncedA.sort()).toEqual(['cal-family', 'cal-primary']);
+
+    const syncedB: string[] = [];
+    const b = makeModule(listClient(syncedB), {
+      includedCalendarIds: ['cal-primary'],
+      passMaxCalendars: 99,
+    });
+    const outcomeB = await b.mod.syncAccount(CTX);
+    expect(syncedB).toEqual(['cal-primary']);
+    expect(outcomeB.selectionWarnings).toContainEqual({
+      kind: 'calendar-not-included',
+      calendarId: 'cal-family',
+      name: 'Family',
+    });
+  });
+
+  it('calendarCoverage under a list echoes the list and flags each entry onIncludeList', async () => {
+    const { mod } = makeModule(listClient([]), { includedCalendarIds: ['cal-primary', 'cal-family'] });
+    const coverage = await mod.calendarCoverage(CTX);
+    expect(coverage.includeList).toEqual({ calendarIds: ['cal-primary', 'cal-family'] });
+    const byId = new Map(coverage.calendars.map((c) => [c.calendarId, c]));
+    expect(byId.get('cal-primary')).toMatchObject({ status: 'mirrored', onIncludeList: true });
+    expect(byId.get('cal-family')).toMatchObject({ status: 'mirrored', onIncludeList: true });
+    expect(byId.get('cal-shared')).toMatchObject({ status: 'excluded', onIncludeList: false });
+    expect(coverage.warnings).toContainEqual({
+      kind: 'calendar-not-included',
+      calendarId: 'cal-bands',
+      name: 'WOHS Bands',
+    });
+  });
+
+  it('calendarCoverage without a list carries no includeList surface', async () => {
+    const { mod } = makeModule(listClient([]), {});
+    const coverage = await mod.calendarCoverage(CTX);
+    expect(coverage.includeList).toBeUndefined();
+    expect(coverage.calendars.every((c) => c.onIncludeList === undefined)).toBe(true);
+  });
+
+  it('ensureChannels under a list registers channels for listed calendars only', async () => {
+    const { mod } = makeModule(listClient([]), { includedCalendarIds: ['cal-primary', 'cal-shared'] });
+    const outcome = await mod.ensureChannels(CTX, 'https://collector.invalid/calendar/notify');
+    expect(outcome.registered.sort()).toEqual(['cal-primary', 'cal-shared']);
   });
 });
 

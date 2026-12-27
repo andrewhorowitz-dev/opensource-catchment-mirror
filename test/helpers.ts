@@ -49,6 +49,8 @@ export function makeTestConfig(overrides: Partial<CollectorConfig> = {}): Collec
     knownEmails: [],
     accountFeeds: new Map(),
     accountFeedsIssues: [],
+    accountCalendarIncludes: new Map(),
+    accountCalendarIncludesIssues: [],
     collation: DEFAULT_COLLATION_POLICY,
     debugAuto: DEFAULT_DEBUG_AUTO_POLICY,
     recentBuffer: DEFAULT_RECENT_BUFFER_POLICY,

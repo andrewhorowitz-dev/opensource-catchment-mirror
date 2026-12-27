@@ -78,9 +78,13 @@ export function renderHealthHtml(health: CollectorHealth): string {
       }
       parts.push('</tbody></table>');
       for (const warning of account.calendars.warnings) {
-        parts.push(
-          `<p class="warn">Selection warning: ${esc(warning.kind)} — ${esc(warning.name)}</p>`,
-        );
+        const subject =
+          warning.kind === 'calendar-not-included'
+            ? (warning.name ?? warning.calendarId)
+            : warning.kind === 'include-unmatched'
+              ? warning.calendarId
+              : warning.name;
+        parts.push(`<p class="warn">Selection warning: ${esc(warning.kind)} — ${esc(subject)}</p>`);
       }
     }
   }
