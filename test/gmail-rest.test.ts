@@ -9,6 +9,14 @@ interface RecordedCall {
   body: unknown;
 }
 
+/** Header lookup that ignores key casing: Headers normalization
+ * (through the ky Request) lowercases header names, while the
+ * transports set them capitalized — the wire value is what matters. */
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === name.toLowerCase());
+  return key ? headers[key] : undefined;
+}
+
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -48,7 +56,7 @@ describe('RestGmailClient.watch', () => {
     expect(call.url.pathname).toBe('/gmail/v1/users/me/watch');
     expect(call.method).toBe('POST');
     expect(call.body).toEqual({ topicName: 'projects/p/topics/gmail-events', labelIds: ['INBOX'] });
-    expect(call.headers['Authorization']).toBe('Bearer test-token');
+    expect(headerValue(call.headers, 'Authorization')).toBe('Bearer test-token');
   });
 
   it('stopWatch posts to the stop endpoint', async () => {
@@ -350,7 +358,7 @@ describe('RestGmailClient.getMessages', () => {
     expect(messages[1]!.labelIds).toEqual([]);
     expect(messages[1]!.payload).toEqual(full2);
     expect(calls.every((c) => c.url.searchParams.get('format') === 'full')).toBe(true);
-    expect(calls.every((c) => c.headers['Authorization'] === 'Bearer test-token')).toBe(true);
+    expect(calls.every((c) => headerValue(c.headers, 'Authorization') === 'Bearer test-token')).toBe(true);
   });
 
   it('reports a per-message 404 in notFoundIds and still returns the fetched messages', async () => {

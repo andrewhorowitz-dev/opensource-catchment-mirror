@@ -22,7 +22,7 @@ import type {
   ClientTokenStore,
 } from '../host/client-tokens.js';
 import { FEED_IDS, type CachedItem, type FeedId, type FeedState, type TenantId, type AccountId } from '../core/types.js';
-import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
+import { boundedHttp, DEFAULT_HTTP_TIMEOUT_MS, type KyInstance } from '../core/http.js';
 import { itemPath, type TenantStore } from './firestore.js';
 import {
   calendarFeedStatePath,
@@ -212,8 +212,17 @@ export class FirestoreClient {
     return this.deps.now?.() ?? Date.now();
   }
 
-  private fetchFn(): typeof fetch {
-    return this.deps.fetchFn ?? fetch;
+  private httpInstance: KyInstance | null = null;
+
+  /** The bounded ky transport (§7), built once from the deps. */
+  private http(): KyInstance {
+    if (!this.httpInstance) {
+      this.httpInstance = boundedHttp(
+        this.deps.fetchFn ?? fetch,
+        this.deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
+      );
+    }
+    return this.httpInstance;
   }
 
   docName(path: string): string {
@@ -259,12 +268,11 @@ export class FirestoreClient {
       grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion,
     });
-    const res = await this.fetchFn()('https://oauth2.googleapis.com/token', {
+    // Per-call timeout (spec §7): the ky instance's timeout option.
+    const res = await this.http()('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
-      // Per-call timeout (spec §7), created per call.
-      signal: AbortSignal.timeout(this.deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS),
     });
     if (!res.ok) {
       const text = await res.text();
@@ -297,12 +305,12 @@ export class FirestoreClient {
     init: RequestInit,
   ): Promise<Response> {
     const token = await this.getAccessToken();
-    const res = await this.fetchFn()(url, {
-      ...init,
-      // Per-call timeout (spec §7), created per call; the token
-      // fetch above carries its own signal, so this budget
-      // measures the document call only.
-      signal: AbortSignal.timeout(this.deps.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS),
+    // Per-call timeout (spec §7): the ky instance's timeout option;
+    // the token fetch above is bounded separately, so this budget
+    // measures the document call only.
+    const res = await this.http()(url, {
+      method: init.method ?? 'GET',
+      ...(typeof init.body === 'string' ? { body: init.body } : {}),
       headers: {
         ...(init.headers as Record<string, string> | undefined),
         Authorization: `Bearer ${token}`,

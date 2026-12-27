@@ -15,7 +15,7 @@
 
 import type { AccountId, CachedItem } from '../core/types.js';
 import type { ReadErrorCode } from '../core/errors.js';
-import { DEFAULT_HTTP_TIMEOUT_MS } from '../core/http.js';
+import { boundedHttp, DEFAULT_HTTP_TIMEOUT_MS, type KyInstance } from '../core/http.js';
 
 /** The reader API's wire result: an answer, or one of the two errors. */
 export type ReaderReadResult =
@@ -135,30 +135,24 @@ export class HttpReaderApi implements ReaderApi {
    */
   private lastClientId: string | null = null;
 
+  /** The bounded ky transport (§7), built from the injected fetch + timeout. */
+  private readonly http: KyInstance;
+
   constructor(
     private readonly baseUrl: string,
     private readonly readerKey: string,
-    private readonly fetchImpl: typeof fetch = fetch,
+    fetchImpl: typeof fetch = fetch,
     /**
      * Per-call bound on both reader-API calls (§7 discipline):
-     * every external fetch carries an AbortSignal.timeout
-     * signal created per call, so a stalled service surfaces as
-     * a TimeoutError instead of hanging the caller. Defaults to
-     * the shared DEFAULT_HTTP_TIMEOUT_MS; a deployment's reader
-     * jobs may pass their own bound.
+     * every external call is bounded by the ky instance's timeout
+     * option, so a stalled service surfaces as a TimeoutError
+     * instead of hanging the caller. Defaults to the shared
+     * DEFAULT_HTTP_TIMEOUT_MS; a deployment's reader jobs may
+     * pass their own bound.
      */
-    private readonly timeoutMs: number = DEFAULT_HTTP_TIMEOUT_MS,
-  ) {}
-
-  /**
-   * The fetch implementation, retrieved per call and then invoked
-   * as a BARE call — never as a method of this client. workerd's
-   * fetch throws "Illegal invocation" when its receiver is not the
-   * global object (the Nov 30, 2026 sync fault; this client had the
-   * identical latent defect). Same idiom as the Firestore client.
-   */
-  private fetchFn(): typeof fetch {
-    return this.fetchImpl;
+    timeoutMs: number = DEFAULT_HTTP_TIMEOUT_MS,
+  ) {
+    this.http = boundedHttp(fetchImpl, timeoutMs);
   }
 
   /** The cached session, re-authenticating when absent or near expiry. */
@@ -166,9 +160,8 @@ export class HttpReaderApi implements ReaderApi {
     if (this.session && this.session.expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS) {
       return true;
     }
-    const res = await this.fetchFn()(new URL('/authenticate', this.baseUrl).toString(), {
+    const res = await this.http(new URL('/authenticate', this.baseUrl).toString(), {
       method: 'POST',
-      signal: AbortSignal.timeout(this.timeoutMs),
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${this.readerKey}`,
@@ -212,9 +205,8 @@ export class HttpReaderApi implements ReaderApi {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!(await this.ensureSession())) return { kind: 'error', code: 'SOMETHING_WORSE' };
       const session = this.session as { clientId: string; clientToken: string };
-      const res = await this.fetchFn()(new URL('/read', this.baseUrl).toString(), {
+      const res = await this.http(new URL('/read', this.baseUrl).toString(), {
         method: 'POST',
-        signal: AbortSignal.timeout(this.timeoutMs),
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${session.clientToken}`,
