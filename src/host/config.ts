@@ -68,7 +68,15 @@ import {
 export const HOSTNAME_PLACEHOLDER = 'collector.invalid';
 
 export interface CollectorConfig {
-  /** Tenant this deployment serves. */
+  /**
+   * The deployment's configured tenant (the owner isolate).
+   * Since Step 3 this is no longer the ONLY tenant served: the
+   * host also serves every provisioned isolate record
+   * (src/host/isolates.ts) through exactly the same tenant-scoped
+   * machinery. This value remains the fallback tenant for
+   * resolutions that name no record, and the first entry of the
+   * active set.
+   */
   tenantId: TenantId;
   /** GCP project NUMBER of the dedicated collector project. */
   projectNumber: string;

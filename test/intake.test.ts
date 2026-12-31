@@ -226,7 +226,7 @@ describe('intake route gates', () => {
 });
 
 describe('intake notify', () => {
-  it('records a first notify as a pending isolate', async () => {
+  it('records a first notify as a provisioned isolate (Step 3)', async () => {
     const rig = await setup({ CM_INTAKE_ENABLED: 'true' });
     const res = await post(rig, {
       userSub: SUB,
@@ -243,10 +243,34 @@ describe('intake notify', () => {
       email: 'person@example.com',
       streams: ['calendar'],
       label: 'private',
-      status: 'pending',
+      status: 'provisioned',
       notifyCount: 1,
     });
     expect(record!.firstNotifiedAt).toBe(record!.lastNotifiedAt);
+    expect(record!.provisionedAt).toBe(record!.firstNotifiedAt);
+  });
+
+  it('provisions a Step 2 pending record on its next notify, as a recorded change', async () => {
+    const rig = await setup({ CM_INTAKE_ENABLED: 'true' });
+    // A record in Step 2's shape: status 'pending', no provisionedAt.
+    await rig.stores.pendingIsolateStore.putPendingIsolate({
+      tenantId: TENANT_ID,
+      userSub: SUB,
+      email: null,
+      streams: ['calendar'],
+      label: null,
+      status: 'pending',
+      firstNotifiedAt: 100,
+      lastNotifiedAt: 100,
+      notifyCount: 3,
+    });
+    const res = await post(rig, { userSub: SUB, streams: ['calendar'] });
+    expect(await res.json()).toEqual({ kind: 'intake', outcome: 'recorded', tenantId: TENANT_ID });
+    const record = await rig.stores.pendingIsolateStore.getPendingIsolate(TENANT_ID);
+    expect(record!.status).toBe('provisioned');
+    expect(record!.provisionedAt).toBeGreaterThan(100);
+    expect(record!.firstNotifiedAt).toBe(100);
+    expect(record!.notifyCount).toBe(4);
   });
 
   it('answers seen to a repeat notify and only moves the counters', async () => {

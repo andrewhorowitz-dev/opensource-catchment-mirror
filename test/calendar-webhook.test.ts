@@ -281,6 +281,6 @@ describe('handleCalendarWebhook', () => {
     );
     expect(res.status).toBe(200);
     expect(notified).toBe(0);
-    expect(probes).toEqual([{ channelId: 'chan-1', accountId: 'sub-123' }]);
+    expect(probes).toEqual([{ channelId: 'chan-1', accountId: 'sub-123', tenantId: TENANT }]);
   });
 });

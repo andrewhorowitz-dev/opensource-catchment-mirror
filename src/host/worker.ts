@@ -62,6 +62,7 @@ import { fetchGoogleOAuthHttp } from './google-http.js';
 import { debugSyncErrorsEnabled, describeErrorForDebug } from './debug-error.js';
 import {
   buildHealth,
+  buildIsolateSummaries,
   type AccountCollationHealth,
   type AccountConfigHealth,
   type CalendarCoverage,
@@ -79,6 +80,11 @@ import { handlePubSubPush } from './push.js';
 import { handleCalendarWebhook } from './calendar-webhook.js';
 import { handleAuthenticate, handleRead, handleReadStream } from './reader.js';
 import { handleIntakeGet, handleIntakePost } from './intake.js';
+import {
+  activeTenantIds,
+  isolateRecordsByTenant,
+  provisionPendingIsolates,
+} from './isolates.js';
 import { AccessJwtVerifier } from './access-jwt.js';
 import { resolveReaderKey } from './reader-keys.js';
 import { TokenResolutionCache } from './token-cache.js';
@@ -223,7 +229,39 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
       const stub = env.ACCOUNT_SYNC.get(env.ACCOUNT_SYNC.idFromName(`${tenantId}:${accountId}`));
       return { fetch: (input: string, init?: RequestInit) => stub.fetch(input, init) };
     };
-    return { cfg, secrets, stores, oauth, vault, flow, verifier, intakeVerifier, accountStub };
+    // The isolate directory (Step 3): the tenants this deployment
+    // serves — the configured tenant plus every provisioned
+    // isolate — resolved from the isolate records on the reader
+    // bundle. Every tenant-scoped resolution below searches this
+    // set; the tenant always comes from a stored record, never
+    // from the request (§14.2).
+    const activeTenants = (): Promise<TenantId[]> =>
+      activeTenantIds(stores.reader.pendingIsolateStore, cfg.tenantId);
+    // Which active tenant holds an account record. Operator
+    // routes name an accountId only; the account's own registry
+    // record names its tenant. Falls back to the configured
+    // tenant when no active tenant holds the account (the
+    // pre-Step-3 behavior for the configured tenant's surface).
+    const tenantForAccount = async (accountId: AccountId): Promise<TenantId> => {
+      for (const tenantId of await activeTenants()) {
+        const record = await stores.reader.registry.getAccount(tenantId, accountId);
+        if (record) return tenantId;
+      }
+      return cfg.tenantId;
+    };
+    return {
+      cfg,
+      secrets,
+      stores,
+      oauth,
+      vault,
+      flow,
+      verifier,
+      intakeVerifier,
+      accountStub,
+      activeTenants,
+      tenantForAccount,
+    };
   }
 
   async function fetchHandler(request: Request, env: CollectorEnv): Promise<Response> {
@@ -290,12 +328,29 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           const accountId = String(form.get('accountId') ?? '') as AccountId;
           const confirmToken = String(form.get('confirmToken') ?? '');
           const sharedAccount = String(form.get('sharedAccount') ?? 'no') === 'yes';
-          const bound = await w.flow.confirm(accountId, w.cfg.tenantId, sharedAccount, confirmToken);
+          // Per-isolate binding (Step 3): the pending bind lives
+          // under the tenant its invite named — the invite codec
+          // carried that tenantId into the state record, and the
+          // callback stored the pending bind under it. The
+          // confirmation names only the account, so the tenant is
+          // resolved from the pending record itself, searching
+          // the active tenants; no tenant is taken from the
+          // request. With no pending record anywhere, confirm()
+          // refuses under the configured tenant exactly as before.
+          let bindTenant = w.cfg.tenantId;
+          for (const tenantId of await w.activeTenants()) {
+            const pending = await w.stores.reader.registry.getAccount(tenantId, accountId);
+            if (pending?.status === 'pending') {
+              bindTenant = tenantId;
+              break;
+            }
+          }
+          const bound = await w.flow.confirm(accountId, bindTenant, sharedAccount, confirmToken);
           // Arm the account: schedule reconciliation — the
           // collation timer's first fire runs the reconciliation
           // legs and the initial backfill pull (a fresh account is
           // probe-due immediately, §10.5).
-          const stub = w.accountStub(w.cfg.tenantId, bound.accountId);
+          const stub = w.accountStub(bindTenant, bound.accountId);
           await stub.fetch('https://do/schedule-reconciliation', { method: 'POST' });
           return htmlPage(
             'Account bound',
@@ -308,6 +363,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             verifier: w.verifier,
             registry: w.stores.reader.registry,
             tenantId: w.cfg.tenantId,
+            tenantIds: await w.activeTenants(),
             // Seen-delivery record for messageId dedupe (audit
             // item 5): written on the writer bundle (the reader
             // bundle is read-only), read back on each delivery.
@@ -333,15 +389,16 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           // bearer secrets and are never logged raw (§14.5).
           return handleCalendarWebhook(request, {
             tenantId: w.cfg.tenantId,
+            tenantIds: await w.activeTenants(),
             calendarStateStore: w.stores.reader.calendarStateStore,
             notify: async (tenantId, accountId) => {
               const stub = w.accountStub(tenantId, accountId);
               await stub.fetch('https://do/notify', { method: 'POST' });
             },
-            onProbing: async ({ channelId, accountId }) => {
+            onProbing: async ({ channelId, accountId, tenantId }) => {
               await w.stores.writer.auditLog.append({
                 type: 'calendar-probe',
-                tenantId: w.cfg.tenantId,
+                tenantId: tenantId ?? w.cfg.tenantId,
                 ...(accountId !== undefined ? { accountId } : {}),
                 at: Date.now(),
                 detail: { channelIdHash: (await sha256Hex(channelId)).slice(0, 16) },
@@ -357,7 +414,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             clientTokenStore: w.stores.writer.clientTokenStore,
             tokenCache,
             auditLog: w.stores.writer.auditLog,
-            tenantIds: [w.cfg.tenantId],
+            tenantIds: await w.activeTenants(),
             accountStub: w.accountStub,
             readKeyPair: () => readKeyPair(w.secrets),
             debugSyncErrors: debugSyncErrorsEnabled(env),
@@ -370,7 +427,7 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             readerKeyStore: w.stores.reader.readerKeyStore,
             clientTokenStore: w.stores.writer.clientTokenStore,
             tokenCache,
-            tenantIds: [w.cfg.tenantId],
+            tenantIds: await w.activeTenants(),
             accountStub: w.accountStub,
             readKeyPair: () => readKeyPair(w.secrets),
             debugSyncErrors: debugSyncErrorsEnabled(env),
@@ -383,25 +440,53 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             readerKeyStore: w.stores.reader.readerKeyStore,
             clientTokenStore: w.stores.writer.clientTokenStore,
             tokenCache,
-            tenantIds: [w.cfg.tenantId],
+            tenantIds: await w.activeTenants(),
             accountStub: w.accountStub,
             readKeyPair: () => readKeyPair(w.secrets),
             debugSyncErrors: debugSyncErrorsEnabled(env),
           });
         }
         case '/health': {
+          // Per-isolate health (Step 3): the reader key resolves
+          // against every active tenant, and the health built is
+          // the RESOLVED tenant's — the isolate the credential
+          // belongs to, never the configured tenant by default.
+          // The payload also carries the per-isolate summaries
+          // for every isolate the deployment serves.
+          const tenants = await w.activeTenants();
           const resolved = await resolveReaderKey(
             w.stores.reader.readerKeyStore,
-            [w.cfg.tenantId],
+            tenants,
             request.headers.get('authorization'),
             tokenCache,
           );
           if (!resolved) return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          const isolateRecords = await isolateRecordsByTenant(w.stores.reader.pendingIsolateStore);
+          const isolates = await buildIsolateSummaries({
+            registry: w.stores.reader.registry,
+            tenantIds: tenants,
+            labels: new Map(
+              [...isolateRecords.entries()].map(([tenantId, r]) => [tenantId, r.label]),
+            ),
+          });
+          // The §5.2 known set is the deployment's own accounts
+          // for the configured tenant. For any other isolate the
+          // known set is the isolate's own notified email — its
+          // accounts are what its registry says they are, and a
+          // bound account that is not that email surfaces as
+          // unknown on its own isolate's health, fail-loud.
+          const isolateEmail = isolateRecords.get(resolved.tenantId)?.email;
           const health = await buildHealth({
             registry: w.stores.reader.registry,
-            tenantId: w.cfg.tenantId,
+            tenantId: resolved.tenantId,
             ingestionEnabled: w.cfg.ingestionEnabled,
-            knownEmails: overrides.knownEmails ?? knownEmailsFromEnv(env),
+            knownEmails:
+              resolved.tenantId === w.cfg.tenantId
+                ? (overrides.knownEmails ?? knownEmailsFromEnv(env))
+                : isolateEmail
+                  ? [isolateEmail]
+                  : [],
+            isolates,
             debugSyncErrors: debugSyncErrorsEnabled(env),
             configValidation: validateConfig(w.cfg, {
               debugSyncErrors: debugSyncErrorsEnabled(env),
@@ -463,7 +548,8 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          await revokeAccount(w, body.accountId, 'user');
+          const tenantId = await w.tenantForAccount(body.accountId);
+          await revokeAccount(w, body.accountId, 'user', tenantId);
           return Response.json({ kind: 'revoked', accountId: body.accountId });
         }
         case '/cursors/rebaseline': {
@@ -488,7 +574,8 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const tenantId = await w.tenantForAccount(body.accountId);
+          const stub = w.accountStub(tenantId, body.accountId);
           const res = await stub.fetch('https://do/cursor-rebaseline', { method: 'POST' });
           if (!res.ok) return Response.json({ kind: 'error', code: 'REBASELINE_FAILED' }, { status: 502 });
           const payload = (await res.json()) as { historyId?: string };
@@ -519,13 +606,14 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const tenantId = await w.tenantForAccount(body.accountId);
+          const stub = w.accountStub(tenantId, body.accountId);
           const res = await stub.fetch('https://do/collation-hold', { method: 'POST' });
           if (!res.ok) return Response.json({ kind: 'error', code: 'HOLD_FAILED' }, { status: 502 });
           const payload = (await res.json()) as { collation?: unknown };
           await w.stores.writer.auditLog.append({
             type: 'collation-hold',
-            tenantId: w.cfg.tenantId,
+            tenantId,
             accountId: body.accountId,
             at: Date.now(),
             detail: { via: 'operator' },
@@ -551,13 +639,14 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const tenantId = await w.tenantForAccount(body.accountId);
+          const stub = w.accountStub(tenantId, body.accountId);
           const res = await stub.fetch('https://do/collation-release', { method: 'POST' });
           if (!res.ok) return Response.json({ kind: 'error', code: 'RELEASE_FAILED' }, { status: 502 });
           const payload = (await res.json()) as { collation?: unknown };
           await w.stores.writer.auditLog.append({
             type: 'collation-release',
-            tenantId: w.cfg.tenantId,
+            tenantId,
             accountId: body.accountId,
             at: Date.now(),
             detail: { via: 'operator' },
@@ -586,13 +675,14 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const tenantId = await w.tenantForAccount(body.accountId);
+          const stub = w.accountStub(tenantId, body.accountId);
           const res = await stub.fetch('https://do/collation-reset', { method: 'POST' });
           if (!res.ok) return Response.json({ kind: 'error', code: 'RESET_FAILED' }, { status: 502 });
           const payload = (await res.json()) as { collation?: unknown };
           await w.stores.writer.auditLog.append({
             type: 'collation-reset',
-            tenantId: w.cfg.tenantId,
+            tenantId,
             accountId: body.accountId,
             at: Date.now(),
             detail: { via: 'operator' },
@@ -623,13 +713,14 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const tenantId = await w.tenantForAccount(body.accountId);
+          const stub = w.accountStub(tenantId, body.accountId);
           const res = await stub.fetch('https://do/mirror-rebuild', { method: 'POST' });
           if (!res.ok) return Response.json({ kind: 'error', code: 'REBUILD_FAILED' }, { status: 502 });
           const payload = (await res.json()) as { rebuild?: unknown; copiedThisPass?: number; done?: boolean };
           await w.stores.writer.auditLog.append({
             type: 'mirror-rebuild',
-            tenantId: w.cfg.tenantId,
+            tenantId,
             accountId: body.accountId,
             at: Date.now(),
             detail: { via: 'operator' },
@@ -661,7 +752,8 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const tenantId = await w.tenantForAccount(body.accountId);
+          const stub = w.accountStub(tenantId, body.accountId);
           const res = await stub.fetch('https://do/mirror-rebuild-status', { method: 'POST' });
           if (!res.ok) return Response.json({ kind: 'error', code: 'STATUS_FAILED' }, { status: 502 });
           const payload = (await res.json()) as { rebuild?: unknown; mirror?: unknown };
@@ -696,13 +788,14 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           const body = (await request.json().catch(() => ({}))) as { accountId?: AccountId };
           if (!body.accountId) return Response.json({ kind: 'error', code: 'BAD_REQUEST' }, { status: 400 });
-          const stub = w.accountStub(w.cfg.tenantId, body.accountId);
+          const tenantId = await w.tenantForAccount(body.accountId);
+          const stub = w.accountStub(tenantId, body.accountId);
           const res = await stub.fetch('https://do/sync-resume', { method: 'POST' });
           if (!res.ok) return Response.json({ kind: 'error', code: 'RESUME_FAILED' }, { status: 502 });
           const payload = (await res.json()) as { resumed?: boolean; pause?: unknown };
           await w.stores.writer.auditLog.append({
             type: 'sync-resume',
-            tenantId: w.cfg.tenantId,
+            tenantId,
             accountId: body.accountId,
             at: Date.now(),
             detail: { via: 'operator' },
@@ -773,8 +866,8 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
     w: ReturnType<typeof wiring>,
     accountId: AccountId,
     reason: 'user' | 'token-death',
+    tenantId: TenantId = w.cfg.tenantId,
   ): Promise<void> {
-    const tenantId = w.cfg.tenantId;
     const record = await w.stores.writer.registry.getAccount(tenantId, accountId);
     // Stop the Gmail watch first (best effort — the token may already
     // be dead, which is one of the reasons we are here), then freeze
@@ -829,20 +922,31 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
     // (Phase 2, §3.2): the DO call is a no-op for accounts whose
     // calendar feed is not enabled.
     const w = wiring(env);
-    const accounts = await w.stores.reader.registry.listAccounts(w.cfg.tenantId);
-    for (const account of accounts) {
-      if (account.status !== 'bound') continue;
-      const stub = w.accountStub(w.cfg.tenantId, account.accountId);
-      await stub.fetch('https://do/sync', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ kind: 'renew-watch' }),
-      });
-      await stub.fetch('https://do/sync', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ kind: 'renew-calendar-channels' }),
-      });
+    // Step 3 provisioning backstop: any isolate record Step 2 left
+    // 'pending' is provisioned here, so a lost notify heals on the
+    // daily sweep without a caller re-notifying. The writer bundle
+    // owns the write; provisioning binds nothing and starts no
+    // collection (see isolates.ts).
+    await provisionPendingIsolates(w.stores.writer.pendingIsolateStore);
+    // The sweep covers every active isolate (Step 3): each
+    // tenant's bound accounts get their renewals from their own
+    // tenant-scoped Objects, exactly as the single tenant's did.
+    for (const tenantId of await w.activeTenants()) {
+      const accounts = await w.stores.reader.registry.listAccounts(tenantId);
+      for (const account of accounts) {
+        if (account.status !== 'bound') continue;
+        const stub = w.accountStub(tenantId, account.accountId);
+        await stub.fetch('https://do/sync', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ kind: 'renew-watch' }),
+        });
+        await stub.fetch('https://do/sync', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ kind: 'renew-calendar-channels' }),
+        });
+      }
     }
   }
 

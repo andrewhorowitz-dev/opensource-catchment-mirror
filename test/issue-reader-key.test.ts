@@ -318,13 +318,14 @@ describe('issueLabeledReaderKey (additional labels)', () => {
 
 describe('parseIssueArgs (tool command line)', () => {
   it('defaults to the first key’s label with no arguments', () => {
-    expect(parseIssueArgs([])).toEqual({ label: 'claude-reader-1' });
+    expect(parseIssueArgs([])).toEqual({ label: 'claude-reader-1', tenantId: 'andrew' });
     expect(parseIssueArgs([]).label).toBe(FIRST_READER_KEY_LABEL);
   });
 
   it('a lone .json positional stays the SA path and the label stays default', () => {
     expect(parseIssueArgs(['keys/writer.json'])).toEqual({
       label: 'claude-reader-1',
+      tenantId: 'andrew',
       explicitPath: 'keys/writer.json',
     });
   });
@@ -332,13 +333,16 @@ describe('parseIssueArgs (tool command line)', () => {
   it('--label names the key being issued, with or without the SA path', () => {
     expect(parseIssueArgs(['--label', 'claude-reader-2'])).toEqual({
       label: 'claude-reader-2',
+      tenantId: 'andrew',
     });
     expect(parseIssueArgs(['--label', 'claude-reader-2', 'keys/writer.json'])).toEqual({
       label: 'claude-reader-2',
+      tenantId: 'andrew',
       explicitPath: 'keys/writer.json',
     });
     expect(parseIssueArgs(['keys/writer.json', '--label', 'claude-reader-2'])).toEqual({
       label: 'claude-reader-2',
+      tenantId: 'andrew',
       explicitPath: 'keys/writer.json',
     });
   });
@@ -352,6 +356,46 @@ describe('parseIssueArgs (tool command line)', () => {
     expect(() => parseIssueArgs(['--label', 'claude-reader-2', '--label', 'x'])).toThrow(
       /Usage/,
     );
+  });
+
+  it('--tenant names the isolate the key is issued for (Step 3)', () => {
+    expect(parseIssueArgs(['--tenant', 'u-123'])).toEqual({
+      label: 'claude-reader-1',
+      tenantId: 'u-123',
+    });
+    expect(parseIssueArgs(['--tenant', 'u-123', '--label', 'isolate-reader'])).toEqual({
+      label: 'isolate-reader',
+      tenantId: 'u-123',
+    });
+  });
+
+  it('rejects a missing, repeated, or malformed --tenant value', () => {
+    expect(() => parseIssueArgs(['--tenant'])).toThrow(ReaderKeyIssueError);
+    expect(() => parseIssueArgs(['--tenant', 'u-1', '--tenant', 'u-2'])).toThrow(/Usage/);
+    expect(() => parseIssueArgs(['--tenant', 'a/b'])).toThrow(/Usage/);
+    expect(() => parseIssueArgs(['--tenant', ''])).toThrow(/Usage/);
+    expect(() => parseIssueArgs(['--tenant', '--label', 'x'])).toThrow(/Usage/);
+  });
+});
+
+describe('per-isolate issuance (Step 3)', () => {
+  it('issues a key under a named tenant; the configured tenant stays untouched', async () => {
+    const store = new MemoryReaderKeyStore();
+    const owner = await issueFirstReaderKey(store, 1_700_000_000_000);
+    const iso = await issueLabeledReaderKey(store, 'isolate-reader', 1_700_000_100_000, 'u-123');
+    // The isolate's key is stored under the isolate's tenant only,
+    // and resolves to that tenant.
+    expect(await store.listReaderKeys('u-123')).toEqual([iso.record]);
+    expect(await store.listReaderKeys(READER_KEY_TENANT_ID)).toEqual([owner.record]);
+    const resolved = await resolveReaderKey(store, ['andrew', 'u-123'], `Bearer ${iso.key}`);
+    expect(resolved?.tenantId).toBe('u-123');
+    // The same label under the other tenant is a different key —
+    // one live key per label PER TENANT, not per deployment.
+    const other = await issueLabeledReaderKey(store, 'isolate-reader', 1_700_000_200_000);
+    expect(other.record.keyId).not.toBe(iso.record.keyId);
+    await expect(
+      issueLabeledReaderKey(store, 'isolate-reader', 1_700_000_300_000, 'u-123'),
+    ).rejects.toThrow(/already exists/);
   });
 });
 

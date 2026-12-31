@@ -31,7 +31,10 @@
  * construction — the same class the Worker builds from the
  * CM_INGEST_SA_KEY secret — and issuance goes through the repo's own
  * issueReaderKey() (src/host/reader-keys.ts), so only the key's
- * SHA-256 hash is ever stored, at tenants/andrew/readerKeys/{keyId}.
+ * SHA-256 hash is ever stored, at tenants/{tenantId}/readerKeys/{keyId}
+ * — the configured tenant 'andrew' by default, or the isolate named
+ * by --tenant (isolates Step 3: one reader key per isolate, issued
+ * by this same attended pattern).
  *
  * The issued reader key is shown exactly ONCE, at the end, to a live
  * terminal only: the tool refuses to run without a TTY, so the key
@@ -49,14 +52,18 @@
  *
  * Usage (from the repo root):
  *
- *   npx tsx tools/issue-reader-key.ts [--label <label>] [path-to-sa-key.json]
+ *   npx tsx tools/issue-reader-key.ts [--label <label>] [--tenant <tenantId>] [path-to-sa-key.json]
  */
 
 import type { TenantId } from '../src/core/types.js';
 import { issueReaderKey, type ReaderKeyRecord, type ReaderKeyStore } from '../src/host/reader-keys.js';
 import { FirestoreClient, FirestoreReaderKeyStore } from '../src/store/firestore-rest.js';
 
-/** The tenant the deployed collector serves (CM_TENANT_ID). */
+/**
+ * The deployment's configured tenant (CM_TENANT_ID) — the DEFAULT
+ * tenant for issuance. Since Step 3 the collector serves one
+ * isolate per user; --tenant names another isolate's tenantId.
+ */
 export const READER_KEY_TENANT_ID = 'andrew' as TenantId;
 
 /** The dedicated collector project (CM_PROJECT_ID). */
@@ -261,9 +268,15 @@ export async function findIngestWriterSaKey(
 // --- Issuance ---------------------------------------------------------------
 
 /** How a lost key is retired so a replacement can be issued. */
-export const REVOKE_INSTRUCTION =
-  'set revoked=true on the record in the Firestore console ' +
-  '(Firestore Database → tenants/andrew/readerKeys/<keyId>)';
+export function revokeInstruction(tenantId: TenantId): string {
+  return (
+    'set revoked=true on the record in the Firestore console ' +
+    `(Firestore Database → tenants/${tenantId}/readerKeys/<keyId>)`
+  );
+}
+
+/** The configured tenant's revoke instruction (the tool's original tenant). */
+export const REVOKE_INSTRUCTION = revokeInstruction(READER_KEY_TENANT_ID);
 
 /**
  * Issue a reader key under `label` through the repo's own
@@ -282,8 +295,9 @@ export async function issueLabeledReaderKey(
   store: ReaderKeyStore,
   label: string,
   now = Date.now(),
+  tenantId: TenantId = READER_KEY_TENANT_ID,
 ): Promise<{ key: string; record: ReaderKeyRecord }> {
-  const existing = (await store.listReaderKeys(READER_KEY_TENANT_ID)).filter(
+  const existing = (await store.listReaderKeys(tenantId)).filter(
     (r) => r.label === label && !r.revoked,
   );
   if (existing.length > 0) {
@@ -291,18 +305,18 @@ export async function issueLabeledReaderKey(
       `A live reader key labeled "${label}" already exists ` +
         `(keyId ${existing.map((r) => r.keyId).join(', ')}). This tool keeps one ` +
         'live key per label and will not mint a second live one under the same ' +
-        `label. If that key is lost, revoke it first — ${REVOKE_INSTRUCTION} — ` +
+        `label. If that key is lost, revoke it first — ${revokeInstruction(tenantId)} — ` +
         'then re-run.',
     );
   }
-  const { key, record } = await issueReaderKey(store, READER_KEY_TENANT_ID, label, now);
-  const stored = await store.findReaderKeyByHash(READER_KEY_TENANT_ID, record.keyHash);
+  const { key, record } = await issueReaderKey(store, tenantId, label, now);
+  const stored = await store.findReaderKeyByHash(tenantId, record.keyHash);
   if (!stored || stored.keyId !== record.keyId || stored.revoked) {
     throw new ReaderKeyIssueError(
       'A reader-key record WAS written but could not be verified on read-back, so ' +
         'its key was discarded and must not be used. The record is inert — it holds ' +
         'only a hash and the key itself is unrecoverable. Delete it (or set ' +
-        'revoked=true) in the Firestore console (tenants/andrew/readerKeys), then ' +
+        `revoked=true) in the Firestore console (tenants/${tenantId}/readerKeys), then ` +
         're-run to issue a verified key.',
     );
   }
@@ -312,13 +326,15 @@ export async function issueLabeledReaderKey(
 /**
  * Issue under the first key's label — the tool's original behavior,
  * kept as the default: issueLabeledReaderKey with
- * FIRST_READER_KEY_LABEL.
+ * FIRST_READER_KEY_LABEL, for the configured tenant unless one is
+ * named (Step 3: per-isolate issuance, --tenant).
  */
 export async function issueFirstReaderKey(
   store: ReaderKeyStore,
   now = Date.now(),
+  tenantId: TenantId = READER_KEY_TENANT_ID,
 ): Promise<{ key: string; record: ReaderKeyRecord }> {
-  return issueLabeledReaderKey(store, FIRST_READER_KEY_LABEL, now);
+  return issueLabeledReaderKey(store, FIRST_READER_KEY_LABEL, now, tenantId);
 }
 
 /** The fail-closed TTY gate, kept separate so it is unit-testable. */
@@ -339,26 +355,37 @@ export function requireInteractiveTerminal(proc: {
 export interface IssueArgs {
   /** Label the issued key carries; the first key's label when --label is absent. */
   label: string;
+  /**
+   * The tenant (isolate) the key is issued for (Step 3); the
+   * configured tenant when --tenant is absent.
+   */
+  tenantId: TenantId;
   /** Explicit service-account JSON path, when one was named. */
   explicitPath?: string;
 }
 
 const USAGE_MESSAGE =
-  'Usage: npx tsx tools/issue-reader-key.ts [--label <label>] [path-to-sa-key.json] — ' +
+  'Usage: npx tsx tools/issue-reader-key.ts [--label <label>] [--tenant <tenantId>] ' +
+  '[path-to-sa-key.json] — ' +
   'the optional positional argument is a service-account JSON file, content-checked ' +
   'like any candidate; --label names the key being issued (default ' +
-  `"${FIRST_READER_KEY_LABEL}").`;
+  `"${FIRST_READER_KEY_LABEL}"); --tenant names the isolate the key is issued for ` +
+  `(default "${READER_KEY_TENANT_ID}").`;
+
+/** A tenantId is an opaque slug: letters, digits, '-' and '_', no path separators. */
+const TENANT_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 /**
  * Parse the tool's arguments (everything after the script name).
  * The label comes only from --label — never from the environment —
  * and the one positional argument keeps its original meaning: a
  * service-account JSON file. Anything unrecognized fails closed
- * with the usage text; a key is never issued under a label the
- * operator did not plainly name.
+ * with the usage text; a key is never issued under a label or for
+ * a tenant the operator did not plainly name.
  */
 export function parseIssueArgs(args: readonly string[]): IssueArgs {
   let label: string | undefined;
+  let tenantId: string | undefined;
   let explicitPath: string | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] as string;
@@ -368,6 +395,13 @@ export function parseIssueArgs(args: readonly string[]): IssueArgs {
         throw new ReaderKeyIssueError(USAGE_MESSAGE);
       }
       label = value;
+      i += 1;
+    } else if (arg === '--tenant') {
+      const value = args[i + 1];
+      if (tenantId !== undefined || value === undefined || value.startsWith('--')) {
+        throw new ReaderKeyIssueError(USAGE_MESSAGE);
+      }
+      tenantId = value;
       i += 1;
     } else if (arg.startsWith('--')) {
       throw new ReaderKeyIssueError(USAGE_MESSAGE);
@@ -380,9 +414,11 @@ export function parseIssueArgs(args: readonly string[]): IssueArgs {
   }
   const resolvedLabel = (label ?? FIRST_READER_KEY_LABEL).trim();
   if (resolvedLabel.length === 0) throw new ReaderKeyIssueError(USAGE_MESSAGE);
+  const resolvedTenant = (tenantId ?? READER_KEY_TENANT_ID).trim();
+  if (!TENANT_ID_SHAPE.test(resolvedTenant)) throw new ReaderKeyIssueError(USAGE_MESSAGE);
   return explicitPath === undefined
-    ? { label: resolvedLabel }
-    : { label: resolvedLabel, explicitPath };
+    ? { label: resolvedLabel, tenantId: resolvedTenant as TenantId }
+    : { label: resolvedLabel, tenantId: resolvedTenant as TenantId, explicitPath };
 }
 
 // --- Live entry point --------------------------------------------------------
@@ -443,12 +479,12 @@ async function main(): Promise<void> {
   let saKeyJsonForRedaction = '';
   try {
     requireInteractiveTerminal(proc);
-    const { label, explicitPath } = parseIssueArgs(proc.argv.slice(2));
+    const { label, tenantId, explicitPath } = parseIssueArgs(proc.argv.slice(2));
     const home = proc.env.HOME;
     if (!home) throw new ReaderKeyIssueError('HOME is not set; cannot locate Downloads.');
     proc.stdout.write(
       'Catchment Mirror — issue a reader key\n' +
-        `Tenant "andrew", label "${label}". Only the key's hash is stored.\n\n`,
+        `Tenant "${tenantId}", label "${label}". Only the key's hash is stored.\n\n`,
     );
     const fs = await nodeDownloadsFs(home);
     const found = await findIngestWriterSaKey(fs, explicitPath);
@@ -468,14 +504,14 @@ async function main(): Promise<void> {
       slotName: 'CM_INGEST_SA_KEY',
     });
     const store = new FirestoreReaderKeyStore(client);
-    const { key, record } = await issueLabeledReaderKey(store, label);
+    const { key, record } = await issueLabeledReaderKey(store, label, Date.now(), tenantId);
     proc.stdout.write(
-      `Stored: tenants/${READER_KEY_TENANT_ID}/readerKeys/${record.keyId} (hash only).\n\n` +
+      `Stored: tenants/${tenantId}/readerKeys/${record.keyId} (hash only).\n\n` +
         '================================================================\n' +
         'READER KEY — shown exactly once. It is not stored anywhere in\n' +
         'readable form. If it is lost: revoke this keyId first (set\n' +
         'revoked=true on its record in the Firestore console, under\n' +
-        `tenants/andrew/readerKeys), then run this tool again with ` +
+        `tenants/${tenantId}/readerKeys), then run this tool again with ` +
         `--label ${record.label}.\n` +
         `keyId: ${record.keyId}\n` +
         `label: ${record.label}\n\n` +
