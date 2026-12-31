@@ -45,6 +45,8 @@ export function makeTestConfig(overrides: Partial<CollectorConfig> = {}): Collec
     },
     ingestionEnabled: true,
     intakeEnabled: false,
+    accessTeamDomain: null,
+    intakeAccessAud: null,
     mailState: 'on',
     calendarState: 'off',
     knownEmails: [],

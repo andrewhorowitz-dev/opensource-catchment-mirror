@@ -111,6 +111,17 @@ export interface CollectorConfig {
    */
   intakeEnabled: boolean;
   /**
+   * The Access witness configuration for the intake route
+   * (§11.5): the Access team domain whose certs endpoint signs
+   * the JWTs, and the intake Access application's AUD tag an
+   * intake JWT's aud must name. Either null (the var unset or
+   * blank) leaves the witness unconfigured, and an unconfigured
+   * witness refuses every intake request — the route never runs
+   * on an unwitnessed path.
+   */
+  accessTeamDomain: string | null;
+  intakeAccessAud: string | null;
+  /**
    * The per-feed run states (Dec 12, 2026, §19): the operative
    * switch for each feed's sync, pull, and renewal legs, set by
    * the operator through the CM_MAIL_STATE / CM_CALENDAR_STATE
@@ -447,6 +458,23 @@ export interface CollectorEnv extends Record<string, unknown> {
    */
   CM_INTAKE_ENABLED?: string;
   /**
+   * The Cloudflare Access team domain (e.g.
+   * 'wandering-dust-4a62.cloudflareaccess.com') whose certs
+   * endpoint signs the intake route's Access JWTs (§11.5) — a
+   * plain var, never a secret. Absent or blank leaves the intake
+   * witness unconfigured, and the route refuses (fail closed).
+   */
+  CM_ACCESS_TEAM_DOMAIN?: string;
+  /**
+   * The intake Access application's AUD tag (§11.5) — a plain
+   * var, never a secret: an intake JWT is witnessed only when
+   * its aud names this application (a token minted for any other
+   * Access application on the same team domain does not pass).
+   * Absent or blank leaves the witness unconfigured, and the
+   * route refuses (fail closed).
+   */
+  CM_INTAKE_ACCESS_AUD?: string;
+  /**
    * Per-feed run states (Dec 12, 2026, §19) — plain vars, never
    * secrets: 'on' | 'hold' | 'off' (case-insensitive). Absent or
    * unrecognized falls back to the pre-var behavior — mail 'on',
@@ -654,6 +682,19 @@ function parseBoundedInt(raw: string | undefined, fallback: number, min: number)
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < min) return fallback;
   return value;
+}
+
+/**
+ * Parse a plain string var that names a configuration value
+ * (not a knob with a designed default): the trimmed value, or
+ * null when the var is absent or blank after trimming. Null is
+ * the unconfigured state — callers fail closed on it. Parsing
+ * never throws.
+ */
+function nonBlankVar(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /** Parse a seconds-valued var into milliseconds, with fallback. */
@@ -987,6 +1028,8 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
     },
     ingestionEnabled: env.CM_INGESTION_ENABLED !== 'false',
     intakeEnabled: env.CM_INTAKE_ENABLED === 'true',
+    accessTeamDomain: nonBlankVar(env.CM_ACCESS_TEAM_DOMAIN),
+    intakeAccessAud: nonBlankVar(env.CM_INTAKE_ACCESS_AUD),
     mailState: feedStateVar(env.CM_MAIL_STATE, 'on'),
     calendarState: feedStateVar(env.CM_CALENDAR_STATE, 'off'),
     knownEmails: parseKnownEmails(env.CM_KNOWN_EMAILS),
