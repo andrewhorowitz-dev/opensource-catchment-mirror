@@ -1,0 +1,37 @@
+# Gatekeeper service Worker (fleet-hooks breakup Step 1).
+#
+# Deploys run through deploy/deploy_gatekeeper.py against the
+# Cloudflare API (this repo's convention: nothing deploys from
+# CI). This file records the intended shape for operators; the
+# deploy script asserts the live binding-name set against it.
+name = "gatekeeper"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+# The fleet-config-gatekeeper Hyperdrive config, re-bound here
+# (not recreated): its origin carries the gate-store credentials,
+# so no GK_SQL_* bindings exist.
+[[hyperdrive]]
+binding = "GK_HYPERDRIVE"
+id = "20033068a66147d69600fc4b62fa9693"
+
+[vars]
+GK_STORE = "sql"
+GK_CHECKIN_WINDOW_HOURS = "24"
+GB_FIREBASE_URL = "https://gb-firebase-zsg2eghhxq-ue.a.run.app"
+GB_INTEGRITY_URL = "https://gb-integrity-44jmqgh4qq-ue.a.run.app"
+
+# Secrets (deposited, never in this repo):
+#   GB_FIREBASE_TOKEN           — Secret Manager gb-firebase-bearer
+#   GB_INTEGRITY_TOKEN          — Secret Manager gb-integrity-bearer
+#   GATE_CLIENT_READER_SA_JSON  — Secret Manager (fleet-config-516603)
+#   GK_INTERNAL_TOKEN           — generated at deploy; also on fleet-hooks
+#   GATEKEEPER_SIGNER_SA_JSON   — Andrew deposits (enroll/sign-cert)
+#   GK_OWNER_TOKEN              — Andrew creates (owner faces)
+
+[triggers]
+crons = ["*/15 * * * *"]
