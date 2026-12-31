@@ -7,11 +7,12 @@
  * The route is the fleet registry's notify landing. Its
  * credential boundary is the Cloudflare Access application in
  * front of the path (Service Auth, the fleet caller token) —
- * the worker route additionally requires the Access client-id
- * header as the in-Worker witness that the request came
- * through that application, and the whole route is gated
- * fail-closed behind CM_INTAKE_ENABLED, which a deployment
- * flips on only once the Access coverage exists.
+ * the worker route additionally verifies the Access JWT
+ * (Cf-Access-Jwt-Assertion; see access-jwt.ts) as the
+ * in-Worker witness that the request came through that
+ * application, and the whole route is gated fail-closed
+ * behind CM_INTAKE_ENABLED, which a deployment flips on only
+ * once the Access coverage exists.
  *
  * The notify is idempotent by construction: the merge lives in
  * the store module (mergeIntakeNotify), repeats answer

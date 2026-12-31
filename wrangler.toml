@@ -70,6 +70,14 @@ CM_INGESTION_ENABLED = "false"
 # path (Service Auth, the fleet caller token) — flip this only
 # once that coverage exists.
 CM_INTAKE_ENABLED = "false"
+# The intake route's Access witness (§11.5): the Access team
+# domain whose certs endpoint signs the JWTs the route verifies,
+# and the intake Access application's AUD tag an intake JWT's
+# aud must name. Both are plain values, never secrets. Leave
+# unset (or blank) and the witness is unconfigured — the route
+# refuses every request, fail closed.
+# CM_ACCESS_TEAM_DOMAIN = "your-team.cloudflareaccess.com"
+# CM_INTAKE_ACCESS_AUD = "the-intake-applications-aud-tag"
 # Per-feed run states (§19): on | hold | off. The defaults are the
 # pre-var behavior — mail runs, calendar does not — so a fresh
 # deployment caches no calendar data until the operator flips

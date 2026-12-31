@@ -79,6 +79,7 @@ import { handlePubSubPush } from './push.js';
 import { handleCalendarWebhook } from './calendar-webhook.js';
 import { handleAuthenticate, handleRead, handleReadStream } from './reader.js';
 import { handleIntakeGet, handleIntakePost } from './intake.js';
+import { AccessJwtVerifier } from './access-jwt.js';
 import { resolveReaderKey } from './reader-keys.js';
 import { TokenResolutionCache } from './token-cache.js';
 import { loadReadKeyPair, type ReadKeyPair } from '../core/read-encrypt.js';
@@ -90,6 +91,8 @@ export interface CollectorWorkerDeps {
   oauthHttp?: GoogleOAuthHttp;
   /** Pub/Sub verifier override (tests). */
   verifier?: { verify(authorization: string | null): Promise<{ email: string }> };
+  /** Intake Access-JWT verifier override (tests). */
+  accessVerifier?: { verify(token: string | null): Promise<unknown> };
   /** Operator's own account emails for the §5.2 health monitor. */
   knownEmails?: readonly string[];
   retentionPolicy?: RetentionPolicy;
@@ -129,6 +132,20 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
   // token-cache.ts for the tradeoff and what is NOT cached
   // (stream liveness, negative results).
   const tokenCache = new TokenResolutionCache();
+  // The intake Access-JWT verifiers (§11.5): one per
+  // (team domain, AUD) pair, kept for the isolate's life so the
+  // JWKS cache inside each verifier survives across requests
+  // instead of refetching the Access certs per call.
+  const accessVerifiers = new Map<string, AccessJwtVerifier>();
+  function accessVerifierFor(teamDomain: string, audience: string): AccessJwtVerifier {
+    const cacheKey = `${teamDomain}|${audience}`;
+    let verifier = accessVerifiers.get(cacheKey);
+    if (!verifier) {
+      verifier = new AccessJwtVerifier({ teamDomain, audience });
+      accessVerifiers.set(cacheKey, verifier);
+    }
+    return verifier;
+  }
   // The stored read-encryption pair (§11.2), loaded lazily and
   // memoized per deposited value: key loading involves a WebCrypto
   // import + a correspondence check, and the pair changes only
@@ -193,12 +210,20 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
         audience: pushEndpoint(cfg),
         expectedEmail: cfg.serviceAccounts.pubsubPush,
       });
+    // The intake witness (§11.5): null when the deployment has
+    // not configured the Access team domain + intake AUD — an
+    // unconfigured witness refuses every intake request.
+    const intakeVerifier =
+      overrides.accessVerifier ??
+      (cfg.accessTeamDomain && cfg.intakeAccessAud
+        ? accessVerifierFor(cfg.accessTeamDomain, cfg.intakeAccessAud)
+        : null);
     const accountStub = (tenantId: TenantId, accountId: AccountId) => {
       if (!env.ACCOUNT_SYNC) throw new Error('ACCOUNT_SYNC binding is not configured');
       const stub = env.ACCOUNT_SYNC.get(env.ACCOUNT_SYNC.idFromName(`${tenantId}:${accountId}`));
       return { fetch: (input: string, init?: RequestInit) => stub.fetch(input, init) };
     };
-    return { cfg, secrets, stores, oauth, vault, flow, verifier, accountStub };
+    return { cfg, secrets, stores, oauth, vault, flow, verifier, intakeVerifier, accountStub };
   }
 
   async function fetchHandler(request: Request, env: CollectorEnv): Promise<Response> {
@@ -695,9 +720,12 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           }
           // Fleet intake (§11.5): the credential boundary is the
           // Cloudflare Access application in front of this path
-          // (Service Auth, the fleet caller token) — the route
-          // requires the Access client-id header as the in-Worker
-          // witness that the request came through it, and the
+          // (Service Auth, the fleet caller token). Access
+          // consumes the caller's client-id/secret headers at the
+          // edge and forwards only its signed JWT, so the
+          // in-Worker witness verifies the Cf-Access-Jwt-Assertion
+          // header — signature, issuer, expiry, and the intake
+          // application's AUD — and refuses on any failure. The
           // whole route is gated fail-closed behind
           // CM_INTAKE_ENABLED, flipped on only once that Access
           // coverage exists. The record holds identity + stream
@@ -705,7 +733,16 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
           if (!w.cfg.intakeEnabled) {
             return Response.json({ kind: 'error', code: 'INTAKE_DISABLED' }, { status: 503 });
           }
-          if (!request.headers.get('cf-access-client-id')) {
+          let witnessed = false;
+          if (w.intakeVerifier) {
+            try {
+              await w.intakeVerifier.verify(request.headers.get('cf-access-jwt-assertion'));
+              witnessed = true;
+            } catch {
+              witnessed = false;
+            }
+          }
+          if (!witnessed) {
             return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
           }
           if (request.method === 'POST') {
