@@ -44,6 +44,7 @@ export function makeTestConfig(overrides: Partial<CollectorConfig> = {}): Collec
       pubsubPush: 'cm-pubsub-push@x.iam.gserviceaccount.com',
     },
     ingestionEnabled: true,
+    intakeEnabled: false,
     mailState: 'on',
     calendarState: 'off',
     knownEmails: [],

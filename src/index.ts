@@ -70,6 +70,8 @@ export * from './host/reader-keys.js';
 export * from './host/client-tokens.js';
 export * from './host/push.js';
 export * from './host/reader.js';
+export * from './host/intake.js';
+export * from './store/pending-isolates.js';
 export * from './host/health.js';
 export * from './host/engine.js';
 export * from './host/debug-error.js';

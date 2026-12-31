@@ -18,6 +18,10 @@ import type { StoreBundle } from '../host/stores.js';
 import { InMemoryTenantStore, type TenantStore } from './firestore.js';
 import { InMemoryCalendarStateStore, type CalendarStateStore } from './calendar-state.js';
 import { InMemoryPushDeliveryStore, type PushDeliveryStore } from './push-deliveries.js';
+import {
+  InMemoryPendingIsolateStore,
+  type PendingIsolateStore,
+} from './pending-isolates.js';
 
 export interface MemoryStores extends StoreBundle {
   tenantStore: TenantStore;
@@ -29,6 +33,7 @@ export interface MemoryStores extends StoreBundle {
   clientTokenStore: ClientTokenStore;
   calendarStateStore: CalendarStateStore;
   pushDeliveryStore: PushDeliveryStore;
+  pendingIsolateStore: PendingIsolateStore;
 }
 
 export function createMemoryStores(): MemoryStores {
@@ -42,5 +47,6 @@ export function createMemoryStores(): MemoryStores {
     clientTokenStore: new MemoryClientTokenStore(),
     calendarStateStore: new InMemoryCalendarStateStore(),
     pushDeliveryStore: new InMemoryPushDeliveryStore(),
+    pendingIsolateStore: new InMemoryPendingIsolateStore(),
   };
 }

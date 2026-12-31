@@ -19,6 +19,9 @@
  *   POST /collation/release release an account's manual pull hold (operator-key auth)
  *   POST /collation/reset   reset an account's collation state to fresh (operator-key auth)
  *   POST /sync/resume       clear an account's hard-class sync pause (operator-key auth)
+ *   POST /intake            fleet new-user notify (§11.5; Access service-auth at the edge,
+ *                           CM_INTAKE_ENABLED-gated)
+ *   GET  /intake            pending-isolate read-back (§11.5; same gates)
  *
  * Plus the daily scheduled watch-renewal sweep (§3.1, extended to
  * calendar channels in Phase 2), which reaches each account's
@@ -75,6 +78,7 @@ import { setSpanAttributes } from './tracing.js';
 import { handlePubSubPush } from './push.js';
 import { handleCalendarWebhook } from './calendar-webhook.js';
 import { handleAuthenticate, handleRead, handleReadStream } from './reader.js';
+import { handleIntakeGet, handleIntakePost } from './intake.js';
 import { resolveReaderKey } from './reader-keys.js';
 import { TokenResolutionCache } from './token-cache.js';
 import { loadReadKeyPair, type ReadKeyPair } from '../core/read-encrypt.js';
@@ -684,6 +688,30 @@ export function createCollectorWorker(overrides: CollectorWorkerDeps = {}) {
             resumed: payload.resumed === true,
             ...(payload.pause !== undefined ? { pause: payload.pause } : {}),
           });
+        }
+        case '/intake': {
+          if (request.method !== 'POST' && request.method !== 'GET') {
+            return new Response('method not allowed', { status: 405 });
+          }
+          // Fleet intake (§11.5): the credential boundary is the
+          // Cloudflare Access application in front of this path
+          // (Service Auth, the fleet caller token) — the route
+          // requires the Access client-id header as the in-Worker
+          // witness that the request came through it, and the
+          // whole route is gated fail-closed behind
+          // CM_INTAKE_ENABLED, flipped on only once that Access
+          // coverage exists. The record holds identity + stream
+          // names only; no collection starts here.
+          if (!w.cfg.intakeEnabled) {
+            return Response.json({ kind: 'error', code: 'INTAKE_DISABLED' }, { status: 503 });
+          }
+          if (!request.headers.get('cf-access-client-id')) {
+            return Response.json({ kind: 'error', code: 'UNAUTHORIZED' }, { status: 401 });
+          }
+          if (request.method === 'POST') {
+            return handleIntakePost(request, { store: w.stores.writer.pendingIsolateStore });
+          }
+          return handleIntakeGet(request, { store: w.stores.reader.pendingIsolateStore });
         }
         default:
           return new Response('not found', { status: 404 });

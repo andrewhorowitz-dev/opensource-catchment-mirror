@@ -101,6 +101,16 @@ export interface CollectorConfig {
    */
   ingestionEnabled: boolean;
   /**
+   * The fleet intake route's epoch switch (§11.5, isolates
+   * Step 2): when false, POST/GET /intake refuse with
+   * INTAKE_DISABLED. Unlike the ingestion switch this one is
+   * fail-closed by default — CM_INTAKE_ENABLED must be exactly
+   * 'true' — because the route's credential boundary is the
+   * Cloudflare Access application in front of the path, and a
+   * deployment flips this on only once that coverage exists.
+   */
+  intakeEnabled: boolean;
+  /**
    * The per-feed run states (Dec 12, 2026, §19): the operative
    * switch for each feed's sync, pull, and renewal legs, set by
    * the operator through the CM_MAIL_STATE / CM_CALENDAR_STATE
@@ -429,6 +439,13 @@ export interface CollectorEnv extends Record<string, unknown> {
   CM_READER_SA?: string;
   CM_PUBSUB_PUSH_SA?: string;
   CM_INGESTION_ENABLED?: string;
+  /**
+   * The fleet intake route's switch (§11.5) — a plain var, never
+   * a secret: exactly 'true' enables POST/GET /intake; anything
+   * else (including absent) leaves the route refusing. Flip it
+   * only once the path's Cloudflare Access coverage exists.
+   */
+  CM_INTAKE_ENABLED?: string;
   /**
    * Per-feed run states (Dec 12, 2026, §19) — plain vars, never
    * secrets: 'on' | 'hold' | 'off' (case-insensitive). Absent or
@@ -969,6 +986,7 @@ export function configFromEnv(env: CollectorEnv): CollectorConfig {
       pubsubPush: env.CM_PUBSUB_PUSH_SA ?? sa('cm-pubsub-push'),
     },
     ingestionEnabled: env.CM_INGESTION_ENABLED !== 'false',
+    intakeEnabled: env.CM_INTAKE_ENABLED === 'true',
     mailState: feedStateVar(env.CM_MAIL_STATE, 'on'),
     calendarState: feedStateVar(env.CM_CALENDAR_STATE, 'off'),
     knownEmails: parseKnownEmails(env.CM_KNOWN_EMAILS),
