@@ -245,10 +245,37 @@ export interface ConfigHealth {
   feeds?: { mail: FeedState; calendar: FeedState };
 }
 
+/**
+ * One isolate's summary line on the health surface (Step 3,
+ * Dec 31, 2026): the per-isolate reporting the isolates
+ * programme adds to /health. Counts only — the requesting
+ * isolate's full per-account health stays the payload's main
+ * body; every other isolate is summarized from its registry
+ * alone (no Durable Object probes), so reporting on N isolates
+ * costs N registry listings, never N health builds.
+ */
+export interface IsolateHealth {
+  tenantId: TenantId;
+  /** Registry label (e.g. 'private' for the owner's rows), when one is recorded. */
+  label: string | null;
+  /** Provisioning state; the configured tenant is provisioned by deployment. */
+  status: 'provisioned';
+  /** Accounts on this isolate's registry (bound + pending). */
+  authorizedUserCount: number;
+  /** Bound accounts on this isolate's registry. */
+  boundAccountCount: number;
+}
+
 export interface CollectorHealth {
   tenantId: TenantId;
   /** Ingestion epoch (§13.4): false = the cache is closed. */
   ingestionEnabled: boolean;
+  /**
+   * Per-isolate reporting (Step 3): one summary per isolate the
+   * deployment serves, configured tenant first. Present when
+   * the host wires the isolate directory in.
+   */
+  isolates?: IsolateHealth[];
   /** Config coherence — present when the host wires the validation in. */
   config?: ConfigHealth;
   /**
@@ -287,6 +314,11 @@ export interface HealthDeps {
   /** The config-coherence validation of the effective config, when computed. */
   configValidation?: ConfigValidation;
   /**
+   * Per-isolate summaries (Step 3), computed by the host via
+   * buildIsolateSummaries and carried verbatim when present.
+   */
+  isolates?: IsolateHealth[];
+  /**
    * The effective per-feed states (§19) from the host's
    * config, surfaced on the health payload's config section
    * so a switched-off feed is visible at a glance.
@@ -313,6 +345,42 @@ export interface HealthDeps {
     debug?: string;
     debugAuto?: boolean;
   }>;
+}
+
+/**
+ * Build the per-isolate summary lines for /health (Step 3):
+ * one entry per tenant in `tenantIds` (configured first, as the
+ * host passes them), labeled from the isolate records when a
+ * record exists for the tenant. Registry counts only — see
+ * IsolateHealth. A tenant whose registry listing fails reports
+ * zero counts rather than failing the whole health surface: the
+ * summary is reporting, and the requesting isolate's own build
+ * below remains the surface that must answer truthfully.
+ */
+export async function buildIsolateSummaries(deps: {
+  registry: AccountRegistry;
+  tenantIds: readonly TenantId[];
+  labels: ReadonlyMap<string, string | null>;
+}): Promise<IsolateHealth[]> {
+  const out: IsolateHealth[] = [];
+  for (const tenantId of deps.tenantIds) {
+    let accounts: Awaited<ReturnType<AccountRegistry['listAccounts']>> = [];
+    try {
+      accounts = await deps.registry.listAccounts(tenantId);
+    } catch {
+      accounts = [];
+    }
+    out.push({
+      tenantId,
+      label: deps.labels.get(tenantId) ?? null,
+      status: 'provisioned',
+      authorizedUserCount: accounts.filter(
+        (a) => a.status === 'bound' || a.status === 'pending',
+      ).length,
+      boundAccountCount: accounts.filter((a) => a.status === 'bound').length,
+    });
+  }
+  return out;
 }
 
 export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
@@ -415,6 +483,7 @@ export async function buildHealth(deps: HealthDeps): Promise<CollectorHealth> {
   return {
     tenantId: deps.tenantId,
     ingestionEnabled: deps.ingestionEnabled,
+    ...(deps.isolates ? { isolates: deps.isolates } : {}),
     ...(tenantUsage ? { usage: tenantUsage } : {}),
     ...(deps.configValidation
       ? {

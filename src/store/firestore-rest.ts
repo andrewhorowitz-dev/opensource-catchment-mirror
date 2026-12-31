@@ -1094,28 +1094,44 @@ export class FirestorePushDeliveryStore implements PushDeliveryStore {
 export class FirestorePendingIsolateStore implements PendingIsolateStore {
   constructor(private readonly client: FirestoreClient) {}
 
-  async getPendingIsolate(tenantId: string): Promise<PendingIsolate | undefined> {
-    const f = await this.client.getDoc(pendingIsolatePath(tenantId));
-    if (!f) return undefined;
-    // Defense in depth, as in the sibling stores: a doc whose
-    // identity fields disagree with its path is not this key's
-    // record, and a malformed field is no value.
+  /**
+   * Map one stored document to an isolate record, or undefined
+   * when it is not the record its path names. Defense in depth,
+   * as in the sibling stores: a doc whose identity fields
+   * disagree with its path is not this key's record, and a
+   * malformed field is no value. A document with no recognizable
+   * status reads as 'pending' — Step 2's records predate the
+   * Step 3 status, and 'pending' is the state that still needs
+   * provisioning.
+   */
+  private fromFields(
+    tenantId: string,
+    f: Record<string, unknown>,
+  ): PendingIsolate | undefined {
     if (f.tenantId !== tenantId || typeof f.userSub !== 'string') return undefined;
     const streams = Array.isArray(f.streams)
       ? f.streams.filter((s): s is string => typeof s === 'string')
       : [];
     const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    const provisionedAt = num(f.provisionedAt);
     return {
       tenantId,
       userSub: f.userSub,
       email: typeof f.email === 'string' ? f.email : null,
       streams,
       label: typeof f.label === 'string' ? f.label : null,
-      status: 'pending',
+      status: f.status === 'provisioned' ? 'provisioned' : 'pending',
       firstNotifiedAt: num(f.firstNotifiedAt),
       lastNotifiedAt: num(f.lastNotifiedAt),
       notifyCount: num(f.notifyCount),
+      ...(provisionedAt > 0 ? { provisionedAt } : {}),
     };
+  }
+
+  async getPendingIsolate(tenantId: string): Promise<PendingIsolate | undefined> {
+    const f = await this.client.getDoc(pendingIsolatePath(tenantId));
+    if (!f) return undefined;
+    return this.fromFields(tenantId, f);
   }
 
   async putPendingIsolate(record: PendingIsolate): Promise<void> {
@@ -1129,7 +1145,21 @@ export class FirestorePendingIsolateStore implements PendingIsolateStore {
       firstNotifiedAt: record.firstNotifiedAt,
       lastNotifiedAt: record.lastNotifiedAt,
       notifyCount: record.notifyCount,
+      provisionedAt: record.provisionedAt ?? null,
     });
+  }
+
+  async listPendingIsolates(): Promise<PendingIsolate[]> {
+    const docs = await this.client.listCollection('pendingIsolates');
+    const out: PendingIsolate[] = [];
+    for (const doc of docs) {
+      // The tenantId is the document's last path segment; a doc
+      // whose fields disagree with it is skipped by fromFields.
+      const tenantId = doc.name.split('/').pop() ?? '';
+      const record = this.fromFields(tenantId, doc.fields);
+      if (record) out.push(record);
+    }
+    return out;
   }
 }
 

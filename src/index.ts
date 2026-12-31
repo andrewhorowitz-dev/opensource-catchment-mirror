@@ -71,6 +71,7 @@ export * from './host/client-tokens.js';
 export * from './host/push.js';
 export * from './host/reader.js';
 export * from './host/intake.js';
+export * from './host/isolates.js';
 export * from './store/pending-isolates.js';
 export * from './host/health.js';
 export * from './host/engine.js';

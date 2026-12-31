@@ -35,6 +35,17 @@ import type { CalendarStateStore } from '../store/calendar-state.js';
 
 export interface CalendarWebhookDeps {
   tenantId: TenantId;
+  /**
+   * All tenants whose channel registrations may verify a
+   * notification (Step 3), searched in order — configured tenant
+   * first. A channel ID is a high-entropy bearer secret the
+   * collector issued to ONE tenant's registration, so the tenant
+   * whose store holds the verified registration owns the
+   * delivery; the search never widens what verifies, it only
+   * finds which tenant's registration this is. When absent,
+   * only tenantId is searched (the pre-Step-3 shape).
+   */
+  tenantIds?: readonly TenantId[];
   calendarStateStore: CalendarStateStore;
   /** Stamp the account's Durable Object (the /notify route). */
   notify: (tenantId: TenantId, accountId: AccountId) => Promise<void>;
@@ -43,7 +54,12 @@ export interface CalendarWebhookDeps {
    * caller audit-logs it; the channel ID arrives here so the
    * caller can hash it — it is never logged raw (§14.5).
    */
-  onProbing?: (info: { channelId: string; accountId?: AccountId }) => Promise<void> | void;
+  onProbing?: (info: {
+    channelId: string;
+    accountId?: AccountId;
+    /** The tenant whose store held the channel ID, when one did (Step 3). */
+    tenantId?: TenantId;
+  }) => Promise<void> | void;
 }
 
 function ok(): Response {
@@ -82,23 +98,39 @@ export async function handleCalendarWebhook(
     return ok();
   }
 
-  const found = await deps.calendarStateStore.findByChannelId(deps.tenantId, channelId);
+  // Registration lookup (Step 3): walk the active tenants in
+  // order; the first tenant whose store holds this channel ID
+  // owns the delivery, and verification (channel + resource ID)
+  // runs against THAT tenant's registration only.
+  let found: Awaited<ReturnType<CalendarStateStore['findByChannelId']>>;
+  let tenantId: TenantId = deps.tenantId;
+  for (const candidate of deps.tenantIds ?? [deps.tenantId]) {
+    found = await deps.calendarStateStore.findByChannelId(candidate, channelId);
+    if (found !== undefined) {
+      tenantId = candidate;
+      break;
+    }
+  }
   const verified =
     found !== undefined &&
     found.state.channel !== undefined &&
     found.state.channel.resourceId === resourceId;
 
-  if (!verified) {
+  if (!verified || found === undefined) {
     // Probing (§8.2): no stamp, an audit record by the caller, and
     // the same minimal response as a verified delivery.
-    await deps.onProbing?.({ channelId, ...(found ? { accountId: found.accountId } : {}) });
+    await deps.onProbing?.({
+      channelId,
+      ...(found ? { accountId: found.accountId, tenantId } : {}),
+    });
     return ok();
   }
+  const reg = found;
 
   // Sequence dedupe (audit item 5): a verified notification whose
   // message number is at or below the channel's recorded mark is a
   // replay — ack it with the same minimal 200 and stamp nothing.
-  const channel = found.state.channel;
+  const channel = reg.state.channel;
   if (
     messageNumber !== undefined &&
     channel?.lastMessageNumber !== undefined &&
@@ -114,7 +146,7 @@ export async function handleCalendarWebhook(
   // non-200 would only make Google retry a delivery whose work is
   // already backstopped.
   try {
-    await deps.notify(deps.tenantId, found.accountId);
+    await deps.notify(tenantId, reg.accountId);
   } catch {
     /* the hourly probe is the backstop */
   }
@@ -125,7 +157,7 @@ export async function handleCalendarWebhook(
   if (messageNumber !== undefined && channel !== undefined) {
     try {
       await deps.calendarStateStore.putCalendarState({
-        ...found.state,
+        ...reg.state,
         channel: { ...channel, lastMessageNumber: messageNumber },
       });
     } catch {

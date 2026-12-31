@@ -51,7 +51,21 @@ export interface PushVerifier {
 export interface PubSubPushDeps {
   verifier: PushVerifier;
   registry: AccountRegistry;
+  /**
+   * The tenant to resolve the mailbox under. A single-tenant
+   * deployment passes exactly one; Step 3 passes every active
+   * isolate via tenantIds below.
+   */
   tenantId: TenantId;
+  /**
+   * All tenants to resolve the mailbox under (Step 3), searched
+   * in order — configured tenant first. The mailbox is resolved
+   * per tenant and the account's OWN tenant governs the stamp
+   * and the dedupe record: tenancy comes from the stored
+   * registry record, never from the push body (§14.2). When
+   * absent, only tenantId is searched (the pre-Step-3 shape).
+   */
+  tenantIds?: readonly TenantId[];
   /**
    * Stamp a notification arrival on the account's Object
    * (§10.5). The handler swallows its failures (see the module
@@ -106,10 +120,23 @@ export async function handlePubSubPush(request: Request, deps: PubSubPushDeps): 
     return OK();
   }
 
-  // 3. Resolve to a bound account. Unknown or unbound mailboxes get
-  //    the identical 200 with nothing stamped (no oracle).
-  const account = await deps.registry.findByEmail(deps.tenantId, emailAddress);
-  if (!account || account.status !== 'bound') return OK();
+  // 3. Resolve to a bound account, per tenant (Step 3): the
+  //    search walks the active tenants in order and the first
+  //    tenant holding a BOUND record for the mailbox owns the
+  //    delivery. Unknown or unbound mailboxes get the identical
+  //    200 with nothing stamped (no oracle).
+  const tenantIds = deps.tenantIds ?? [deps.tenantId];
+  let account: Awaited<ReturnType<AccountRegistry['findByEmail']>>;
+  let tenantId: TenantId = deps.tenantId;
+  for (const candidate of tenantIds) {
+    const found = await deps.registry.findByEmail(candidate, emailAddress);
+    if (found && found.status === 'bound') {
+      account = found;
+      tenantId = candidate;
+      break;
+    }
+  }
+  if (!account) return OK();
 
   // 4. Dedupe (audit item 5): a delivery whose messageId is already
   //    recorded for this account is a redelivery — acknowledge it
@@ -119,7 +146,7 @@ export async function handlePubSubPush(request: Request, deps: PubSubPushDeps): 
   let seenIds: string[] | undefined;
   if (messageId !== undefined && deps.deliveries) {
     try {
-      seenIds = await deps.deliveries.getSeenMessageIds(deps.tenantId, account.accountId);
+      seenIds = await deps.deliveries.getSeenMessageIds(tenantId, account.accountId);
     } catch {
       seenIds = undefined;
     }
@@ -135,7 +162,7 @@ export async function handlePubSubPush(request: Request, deps: PubSubPushDeps): 
   let stamped = true;
   if (deps.notify) {
     try {
-      await deps.notify(deps.tenantId, account.accountId);
+      await deps.notify(tenantId, account.accountId);
     } catch {
       // The probe backstop covers a lost stamp.
       stamped = false;
@@ -151,7 +178,7 @@ export async function handlePubSubPush(request: Request, deps: PubSubPushDeps): 
   if (messageId !== undefined && deps.deliveries && seenIds !== undefined && stamped) {
     try {
       await deps.deliveries.putSeenMessageIds(
-        deps.tenantId,
+        tenantId,
         account.accountId,
         appendSeenMessageId(seenIds, messageId),
       );

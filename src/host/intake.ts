@@ -18,8 +18,10 @@
  * the store module (mergeIntakeNotify), repeats answer
  * outcome 'seen', and both outcomes are acks — the caller's
  * resend-on-sign-in discipline depends on a lost ack being
- * safe to resend. Nothing here provisions an isolate or starts
- * collection; Step 3 owns that.
+ * safe to resend. Since Step 3 the merge also provisions the
+ * isolate (status 'provisioned'); provisioning binds no account
+ * and starts no collection — account binding remains the
+ * invite-gated OAuth flow.
  */
 
 import {

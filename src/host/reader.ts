@@ -77,7 +77,12 @@ export interface ReaderDeps {
    * the production Worker always wires the writer bundle's log.
    */
   auditLog?: AuditLog;
-  /** All tenants this deployment may serve (Andrew only, today). */
+  /**
+   * All tenants this deployment may serve (Step 3: the configured
+   * tenant plus every provisioned isolate, from isolates.ts).
+   * Resolution searches them in order; the tenant comes from the
+   * matched record, never from the request.
+   */
   tenantIds: readonly TenantId[];
   /** Resolve the account's Durable Object stub. */
   accountStub: (tenantId: TenantId, accountId: AccountId) => {
