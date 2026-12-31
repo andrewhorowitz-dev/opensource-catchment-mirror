@@ -13,6 +13,7 @@ import type { CalendarStateStore } from '../store/calendar-state.js';
 import type { PushDeliveryStore } from '../store/push-deliveries.js';
 import type { ReaderKeyStore } from './reader-keys.js';
 import type { ClientTokenStore } from './client-tokens.js';
+import type { PendingIsolateStore } from '../store/pending-isolates.js';
 
 export interface StoreBundle {
   tenantStore: TenantStore;
@@ -27,4 +28,6 @@ export interface StoreBundle {
   calendarStateStore: CalendarStateStore;
   /** Seen Pub/Sub delivery IDs per account, for push dedupe (audit item 5). */
   pushDeliveryStore: PushDeliveryStore;
+  /** Pending-isolate records for the fleet intake route (§11.5). */
+  pendingIsolateStore: PendingIsolateStore;
 }

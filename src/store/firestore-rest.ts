@@ -33,6 +33,11 @@ import {
   type CalendarWindowEdges,
 } from './calendar-state.js';
 import { pushDeliveriesPath, type PushDeliveryStore } from './push-deliveries.js';
+import {
+  pendingIsolatePath,
+  type PendingIsolate,
+  type PendingIsolateStore,
+} from './pending-isolates.js';
 import { importPKCS8, SignJWT } from 'jose';
 
 const webCrypto = (globalThis as unknown as { crypto: Crypto }).crypto;
@@ -1084,6 +1089,50 @@ export class FirestorePushDeliveryStore implements PushDeliveryStore {
   }
 }
 
+// --- Pending isolate store ---------------------------------------------------------
+
+export class FirestorePendingIsolateStore implements PendingIsolateStore {
+  constructor(private readonly client: FirestoreClient) {}
+
+  async getPendingIsolate(tenantId: string): Promise<PendingIsolate | undefined> {
+    const f = await this.client.getDoc(pendingIsolatePath(tenantId));
+    if (!f) return undefined;
+    // Defense in depth, as in the sibling stores: a doc whose
+    // identity fields disagree with its path is not this key's
+    // record, and a malformed field is no value.
+    if (f.tenantId !== tenantId || typeof f.userSub !== 'string') return undefined;
+    const streams = Array.isArray(f.streams)
+      ? f.streams.filter((s): s is string => typeof s === 'string')
+      : [];
+    const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    return {
+      tenantId,
+      userSub: f.userSub,
+      email: typeof f.email === 'string' ? f.email : null,
+      streams,
+      label: typeof f.label === 'string' ? f.label : null,
+      status: 'pending',
+      firstNotifiedAt: num(f.firstNotifiedAt),
+      lastNotifiedAt: num(f.lastNotifiedAt),
+      notifyCount: num(f.notifyCount),
+    };
+  }
+
+  async putPendingIsolate(record: PendingIsolate): Promise<void> {
+    await this.client.patchDoc(pendingIsolatePath(record.tenantId), {
+      tenantId: record.tenantId,
+      userSub: record.userSub,
+      email: record.email,
+      streams: record.streams,
+      label: record.label,
+      status: record.status,
+      firstNotifiedAt: record.firstNotifiedAt,
+      lastNotifiedAt: record.lastNotifiedAt,
+      notifyCount: record.notifyCount,
+    });
+  }
+}
+
 // --- Factory ---------------------------------------------------------------------
 
 export function createFirestoreStores(deps: FirestoreClientDeps): {
@@ -1096,6 +1145,7 @@ export function createFirestoreStores(deps: FirestoreClientDeps): {
   clientTokenStore: FirestoreClientTokenStore;
   calendarStateStore: FirestoreCalendarStateStore;
   pushDeliveryStore: FirestorePushDeliveryStore;
+  pendingIsolateStore: FirestorePendingIsolateStore;
 } {
   const client = deps.client ?? new FirestoreClient(deps);
   return {
@@ -1108,5 +1158,6 @@ export function createFirestoreStores(deps: FirestoreClientDeps): {
     clientTokenStore: new FirestoreClientTokenStore(client),
     calendarStateStore: new FirestoreCalendarStateStore(client),
     pushDeliveryStore: new FirestorePushDeliveryStore(client),
+    pendingIsolateStore: new FirestorePendingIsolateStore(client),
   };
 }
