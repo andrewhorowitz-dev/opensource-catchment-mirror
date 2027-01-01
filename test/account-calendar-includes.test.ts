@@ -28,7 +28,7 @@ import {
   validateConfig,
 } from '../src/host/config.js';
 
-const KNOWN = 'fourpshot@gmail.com,andrewhorowitz3@gmail.com,andrew@andrewdhorowitz.com';
+const KNOWN = 'fourpshot@gmail.com,andrewhorowitz3@gmail.com,andrew@andrewlabresearchstudio.com';
 
 describe('CM_ACCOUNT_CALENDAR_INCLUDES parsing and validation', () => {
   it('a valid map parses: per-account ID lists land in order', () => {
@@ -136,7 +136,7 @@ describe('CM_ACCOUNT_CALENDAR_INCLUDES parsing and validation', () => {
       CM_KNOWN_EMAILS: KNOWN,
       CM_ACCOUNT_CALENDAR_INCLUDES:
         'fourpshot@gmail.com:cal-primary,cal-alexis,cal-bailey,cal-maybes,cal-molly,cal-family,cal-logistics' +
-        ';andrewhorowitz3@gmail.com:;andrew@andrewdhorowitz.com:',
+        ';andrewhorowitz3@gmail.com:;andrew@andrewlabresearchstudio.com:',
     });
     expect(cfg.accountCalendarIncludesIssues).toEqual([]);
     expect(validateConfig(cfg).hard).toEqual([]);
@@ -150,7 +150,7 @@ describe('CM_ACCOUNT_CALENDAR_INCLUDES parsing and validation', () => {
       'cal-logistics',
     ]);
     expect(accountCalendarIncludeList(cfg, 'andrewhorowitz3@gmail.com')).toEqual([]);
-    expect(accountCalendarIncludeList(cfg, 'andrew@andrewdhorowitz.com')).toEqual([]);
+    expect(accountCalendarIncludeList(cfg, 'andrew@andrewlabresearchstudio.com')).toEqual([]);
     // The fourpshot-only Family rule: the shared calendar's
     // ID is on fourpshot's list and on no other account's.
     const withFamily = [...cfg.accountCalendarIncludes.entries()]
