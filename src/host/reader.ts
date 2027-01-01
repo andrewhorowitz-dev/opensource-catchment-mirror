@@ -26,6 +26,13 @@
  *   WORK_IN_PROGRESS  → 503 { kind: 'error', code: 'WORK_IN_PROGRESS' } + Retry-After
  *   SOMETHING_WORSE   → 503 { kind: 'error', code: 'SOMETHING_WORSE' }
  *
+ * A plain read's answer is one bounded page (board 999): when
+ * the page fills before the feed runs out, the answer carries
+ * `truncated: true` and a `nextCursor` the caller hands back
+ * to resume. Callers may narrow the page themselves with
+ * `limit`, resume it with `cursor`, and filter it server-side
+ * with `from` / `subject` / `since`.
+ *
  * A closed cache (ingestion off, §13.4) refuses reads as
  * SOMETHING_WORSE rather than serving frozen data as live.
  * Authentication failures are one identical 401 — no tenant, key,
@@ -196,6 +203,13 @@ interface DataRequestBody {
   thin?: boolean;
   encrypt?: boolean;
   clientPublicKey?: string;
+  /** Plain-read page size (board 999): caps the answer's items for this page. */
+  limit?: number;
+  /** Plain-read resume cursor from a truncated answer (board 999). */
+  cursor?: string;
+  /** Plain-read contract filters (board 999): header substrings, mail. */
+  from?: string;
+  subject?: string;
 }
 
 /**
@@ -250,6 +264,23 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
 
   if (!body.feed || !body.accountId) return BAD_REQUEST();
 
+  // The bounded-read knobs (board 999): page size, resume
+  // cursor, and the contract filters. A knob present with the
+  // wrong shape is a plain 400 — never silently dropped, since
+  // a dropped filter would serve a wider answer than the
+  // caller asked for, dressed as the one it wanted.
+  if (
+    (body.limit !== undefined &&
+      (typeof body.limit !== 'number' || !Number.isFinite(body.limit) || body.limit <= 0)) ||
+    (body.since !== undefined &&
+      (typeof body.since !== 'number' || !Number.isFinite(body.since))) ||
+    (body.cursor !== undefined && typeof body.cursor !== 'string') ||
+    (body.from !== undefined && typeof body.from !== 'string') ||
+    (body.subject !== undefined && typeof body.subject !== 'string')
+  ) {
+    return BAD_REQUEST();
+  }
+
   const encryptFields = await encryptForwardFields(deps, body, tokenRecord.clientId);
   if (encryptFields instanceof Response) return encryptFields;
 
@@ -262,17 +293,36 @@ export async function handleRead(request: Request, deps: ReaderDeps): Promise<Re
       // Encryption fields cross only when the caller opted in and
       // its key validated; the Object seals the answer's items.
       ...(encryptFields ?? {}),
+      // The bounded-read knobs cross only when the caller sent
+      // them; the Object applies them as it cuts the page.
+      ...(body.limit !== undefined ? { limit: body.limit } : {}),
+      ...(body.cursor !== undefined ? { cursor: body.cursor } : {}),
+      ...(body.from !== undefined ? { from: body.from } : {}),
+      ...(body.subject !== undefined ? { subject: body.subject } : {}),
+      ...(body.since !== undefined ? { since: body.since } : {}),
     }),
   });
   const payload = (await res.json().catch(() => ({}))) as {
     kind?: string;
     items?: unknown[];
+    truncated?: boolean;
+    nextCursor?: string;
     code?: string;
     debug?: string;
     debugAuto?: boolean;
   };
   if (payload.kind === 'answer') {
-    return Response.json({ kind: 'answer', items: payload.items ?? [] });
+    // A page that filled before the feed ran out says so and
+    // carries its resume cursor (board 999) — the fields cross
+    // verbatim, so a truncated answer is never dressed here as
+    // a complete one either.
+    return Response.json({
+      kind: 'answer',
+      items: payload.items ?? [],
+      ...(payload.truncated === true
+        ? { truncated: true, nextCursor: payload.nextCursor }
+        : {}),
+    });
   }
   if (payload.code === 'WORK_IN_PROGRESS') {
     return Response.json(
