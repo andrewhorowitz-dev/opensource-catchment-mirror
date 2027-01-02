@@ -137,7 +137,7 @@ export function mergeIntakeNotify(
   now: number,
 ): { record: PendingIsolate; outcome: 'recorded' | 'seen' } {
   const tenantId = tenantIdForSub(notify.userSub);
-  const incoming = [...new Set(notify.streams)].sort();
+  const incoming = [...new Set(notify.streams)].sort((x, y) => x.localeCompare(y));
   if (!existing) {
     return {
       record: {
@@ -155,7 +155,7 @@ export function mergeIntakeNotify(
       outcome: 'recorded',
     };
   }
-  const merged = [...new Set([...existing.streams, ...incoming])].sort();
+  const merged = [...new Set([...existing.streams, ...incoming])].sort((x, y) => x.localeCompare(y));
   const grew = merged.length !== existing.streams.length;
   const provisioned = provisionIsolateRecord(existing, now);
   return {
