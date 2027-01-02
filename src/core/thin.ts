@@ -39,8 +39,13 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/** One header out of a Gmail MIME part's [{name, value}] header list. */
-function headerValue(headers: unknown, name: string): string | undefined {
+/**
+ * One header out of a Gmail MIME part's [{name, value}] header list.
+ * Exported for the read contract's from/subject filters
+ * (bounded-read.ts), which read the same headers the thin
+ * projection does — one walk, shared by both.
+ */
+export function headerValue(headers: unknown, name: string): string | undefined {
   if (!Array.isArray(headers)) return undefined;
   for (const header of headers) {
     const rec = asRecord(header);

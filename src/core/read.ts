@@ -1,5 +1,6 @@
 /**
- * The read contract, implemented (spec §11, as amended by §11.4).
+ * The read contract, implemented (spec §11, as amended by §11.4
+ * and by the bounded-read amendment, board 999).
  *
  * Callers see one interface and no layers. Every read is served
  * from the account Object's MIRROR — the complete Durable Object
@@ -19,11 +20,26 @@
  * were the account's data. (WORK_IN_PROGRESS survives in the
  * error vocabulary for the stream's fill wait, §11.1; this path
  * no longer produces it, because this path no longer fills.)
+ *
+ * BOUNDED ANSWERS (board 999): a read no longer enumerates the
+ * mirror into one array. openRead runs the gates below and then
+ * hands back the mirror's one-at-a-time iteration (optionally
+ * resumed from a cursor, optionally filtered per item); the
+ * caller cuts the answer into a page with the bounded writer
+ * (bounded-read.ts), which serializes per item into a stream
+ * under hard item/byte budgets and labels a filled page
+ * truncated with its resume cursor. The gates are unchanged —
+ * only the enumeration is bounded.
  */
 
 import type { CachedItem, FeedId } from './types.js';
 import type { AccountCoordinator } from './coordinator.js';
 import { somethingWorse } from './errors.js';
+import {
+  decodeReadCursor,
+  filterReadItems,
+  type ReadFilters,
+} from './bounded-read.js';
 
 export interface ReadServiceDeps {
   coordinator: AccountCoordinator;
@@ -41,15 +57,42 @@ export interface ReadServiceDeps {
   now?: () => number;
 }
 
+export interface ReadRequest {
+  /**
+   * The resume cursor a previous bounded answer handed back:
+   * iteration resumes strictly after the item it names. A
+   * cursor this contract did not issue is refused
+   * (SOMETHING_WORSE) — never guessed at, never ignored.
+   */
+  cursor?: string;
+  /** Contract filters, applied per item during iteration. */
+  filters?: ReadFilters;
+}
+
 export class ReadService {
   constructor(private readonly deps: ReadServiceDeps) {}
 
   /**
-   * Read the caller's own mirrored items for a feed, per the
-   * contract. Throws ReadContractError (SOMETHING_WORSE).
+   * Open a read of the caller's own mirrored items for a feed,
+   * per the contract: run the gates, then return the bounded
+   * item source for the caller to page from (bounded-read.ts).
+   * The gates throw ReadContractError (SOMETHING_WORSE) before
+   * any item is served; once this returns, items flow.
    */
-  async read(feed: FeedId): Promise<CachedItem[]> {
+  async openRead(feed: FeedId, req: ReadRequest = {}): Promise<AsyncIterable<CachedItem>> {
     const { coordinator } = this.deps;
+
+    let afterId: string | undefined;
+    if (req.cursor !== undefined) {
+      afterId = decodeReadCursor(req.cursor);
+      if (afterId === undefined) {
+        throw somethingWorse('the read cursor is not one this contract issued — refusing to guess');
+      }
+    }
+    const source = (): AsyncIterable<CachedItem> => {
+      const iterated = coordinator.mirrorIterate(feed, { afterId });
+      return req.filters ? filterReadItems(iterated, req.filters) : iterated;
+    };
 
     // The hard-class pause (§10.7): while the account's sync is
     // paused, the mirror is served as it stands — the labeled
@@ -61,9 +104,8 @@ export class ReadService {
     if (pause) {
       const state = await coordinator.getMirrorState(feed);
       if (state.coverageStart !== null) {
-        const items = await coordinator.mirrorList(feed);
         await coordinator.recordBufferOutcome(feed, 'served');
-        return items;
+        return source();
       }
       const signals = await coordinator.getSignals();
       throw somethingWorse(
@@ -100,8 +142,21 @@ export class ReadService {
       );
     }
 
-    const items = await coordinator.mirrorList(feed);
     await coordinator.recordBufferOutcome(feed, 'served');
+    return source();
+  }
+
+  /**
+   * The whole answer as one array — the pre-999 shape, kept for
+   * callers whose mirrors are small by construction (the test
+   * suites). It drains openRead, so the gates are identical; it
+   * is NOT a serving path: on a large mirror the array is the
+   * memory the bounded writer exists to avoid, and the Object's
+   * /read route never calls this.
+   */
+  async read(feed: FeedId, req: ReadRequest = {}): Promise<CachedItem[]> {
+    const items: CachedItem[] = [];
+    for await (const item of await this.openRead(feed, req)) items.push(item);
     return items;
   }
 }

@@ -1183,6 +1183,35 @@ export class AccountCoordinator {
   }
 
   /**
+   * The mirror's items for one feed, yielded ONE AT A TIME in
+   * key order (board 999): the enumeration the bounded read
+   * paths run on, so serving a feed never holds the feed's
+   * whole payload set in memory at once — only the key strings
+   * accumulate (listMirrorKeys), and each item is loaded,
+   * yielded, and released before the next is fetched. An item
+   * deleted between the key listing and its fetch is skipped,
+   * exactly as mirrorList skips it.
+   *
+   * `afterId` resumes strictly after the named item — the
+   * cursor a bounded read hands back when its page filled
+   * before the feed ran out. The named item need not still
+   * exist: iteration resumes at the first key past it, so a
+   * cursor stays valid across deletions.
+   */
+  async *mirrorIterate(
+    feed: FeedId,
+    opts: { afterId?: string } = {},
+  ): AsyncGenerator<CachedItem> {
+    const keys = await this.listMirrorKeys(feed);
+    const afterKey = opts.afterId !== undefined ? this.mirrorItemKey(feed, opts.afterId) : undefined;
+    for (const key of keys) {
+      if (afterKey !== undefined && key <= afterKey) continue;
+      const item = await this.storage.get<CachedItem>(key);
+      if (item) yield item;
+    }
+  }
+
+  /**
    * One feed's (id, sourceUpdatedAt) pairs — the rebuild
    * verification's fingerprint input — gathered one item at a
    * time, so verifying a large mirror never holds the whole

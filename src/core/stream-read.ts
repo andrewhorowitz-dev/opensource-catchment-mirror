@@ -343,9 +343,18 @@ export class StreamReadService {
      */
     const sweep = async (): Promise<{ sent: number; windowSize: number }> => {
       await checkEnding();
-      const items = await coordinator.mirrorList(feed);
+      // The sweep iterates the mirror one item at a time
+      // (mirrorIterate, board 999): materializing the whole feed
+      // into an array before framing was the same defect as the
+      // plain read's — a large feed's payload set in one
+      // allocation, and the stream cut as STREAM_CUT when it
+      // exceeded what the isolate could build. Delivery order
+      // is unchanged (key order, as the array was), and the
+      // window size is counted as items pass.
       let sent = 0;
-      for (const item of items) {
+      let windowSize = 0;
+      for await (const item of coordinator.mirrorIterate(feed)) {
+        windowSize++;
         if (item.sourceUpdatedAt <= since) continue;
         if (emitted.get(item.id) === item.sourceUpdatedAt) continue;
         emitted.set(item.id, item.sourceUpdatedAt);
@@ -356,7 +365,7 @@ export class StreamReadService {
         await sink.item(opts.thin ? projectThinItem(item) : item);
         sent++;
       }
-      return { sent, windowSize: items.length };
+      return { sent, windowSize };
     };
 
     // The mirror-completeness gate (§11.4): the mirror vouches

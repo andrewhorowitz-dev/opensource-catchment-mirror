@@ -67,6 +67,7 @@ import { collationJitterMs, probeDueAt } from './collation.js';
 import { withPullDeadline } from './watchdog.js';
 import { nextReconciliationDelayMs } from './jitter.js';
 import { ReadService } from './read.js';
+import { createBoundedAnswer, READ_MAX_ITEMS, type ReadFilters } from './bounded-read.js';
 import { MirrorRebuild } from './rebuild.js';
 import { StreamReadService, type SessionEnding } from './stream-read.js';
 import {
@@ -80,7 +81,7 @@ import { streamReadResponse } from './stream-response.js';
 import { StreamStatsTracker } from './stream-stats.js';
 import { isReadContractError } from './errors.js';
 import type { RetentionPolicy } from './retention.js';
-import type { AccountId, FeedId, TenantId } from './types.js';
+import type { AccountId, CachedItem, FeedId, TenantId } from './types.js';
 import { GoogleOAuthClient, type GoogleOAuthHttp } from '../auth/oauth.js';
 import { TokenVault, TokenDeadError } from '../auth/token-vault.js';
 import { DEFAULT_PULL_BATCH_SIZE } from '../google/gmail-rest.js';
@@ -1151,6 +1152,11 @@ export class AccountSyncDO implements DurableObject {
             encrypt?: boolean;
             clientPublicKey?: string;
             clientId?: string;
+            limit?: number;
+            cursor?: string;
+            from?: string;
+            subject?: string;
+            since?: number;
           };
           if (!body.feed) return Response.json({ error: 'feed required' }, { status: 400 });
           // Encryption opt-in (§11.2): the reader layer validated
@@ -1181,11 +1187,38 @@ export class AccountSyncDO implements DurableObject {
           }
           const { readService } = this.wiring();
           try {
-            const items = await readService.read(body.feed);
-            if (!encryption) return Response.json({ kind: 'answer', items });
-            const sealed: unknown[] = [];
-            for (const item of items) sealed.push(await encryption.sealItem(item));
-            return Response.json({ kind: 'answer', items: sealed });
+            // The bounded answer (board 999): the gates run in
+            // openRead; the page is then cut by the bounded
+            // writer, which serializes per item into a stream —
+            // the whole feed is never materialized as one array
+            // or one string, sealed or plain. The request's
+            // limit narrows the page (never past the writer's
+            // hard budget); its filters apply per item during
+            // iteration; its cursor resumes a truncated page.
+            const filters: ReadFilters = {
+              ...(typeof body.from === 'string' && body.from ? { from: body.from } : {}),
+              ...(typeof body.subject === 'string' && body.subject
+                ? { subject: body.subject }
+                : {}),
+              ...(typeof body.since === 'number' && Number.isFinite(body.since)
+                ? { since: body.since }
+                : {}),
+            };
+            const source = await readService.openRead(body.feed, {
+              filters,
+              ...(typeof body.cursor === 'string' ? { cursor: body.cursor } : {}),
+            });
+            const answer = await createBoundedAnswer(source, {
+              ...(typeof body.limit === 'number' && Number.isFinite(body.limit) && body.limit > 0
+                ? { maxItems: Math.min(READ_MAX_ITEMS, Math.floor(body.limit)) }
+                : {}),
+              ...(encryption
+                ? { mapItem: (item: CachedItem) => encryption.sealItem(item) }
+                : {}),
+            });
+            return new Response(answer.stream, {
+              headers: { 'content-type': 'application/json' },
+            });
           } catch (err) {
             if (isReadContractError(err)) {
               // TEMPORARY diagnostic (Nov 30, 2026): while the
